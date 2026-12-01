@@ -1,0 +1,135 @@
+// Serves one stored object over HTTP with RFC 9110 range semantics: the caller
+// decides access, the bucket is opened through the s3 client with the Range
+// signed into the request, and the body is relayed from the bucket's connection
+// through stream.spec_relay, so at most two reads are in flight whatever its size.
+/// The caller's access decision, made before the store is reached. `Granted`
+/// names the object key the caller may read. `Denied` is answered 403 and
+/// sends nothing to the store.
+pub type Access: send = Granted(String) | Denied
+
+/// `room` bounds the relayed stream; `open_ms` bounds dialling the store and
+/// reading its head, and should end before the route's handler deadline so a
+/// slow store is answered 504; `idle_ms` bounds each body read.
+pub type Limits: send {
+    room: std.stream.Bounds,
+    open_ms: u64,
+    idle_ms: u64
+}
+
+// The range a GET asks for: one Range field that parses, unless If-Range
+// (RFC 9110 §13.1.5) holds anything but a strong entity tag, which this
+// helper treats as a false condition, serving the whole object. A strong tag
+// is compared once the object's tag is known.
+fn wanted(req: std.http.Request) -> std.http_range.Want {
+    if std.http.method(req) != b"GET" || std.http.field_at(req, b"range", 1) != None {
+        return Whole
+    }
+    let Some(value) = std.http.field(req, b"range") else {
+        return Whole
+    }
+    let Some(want) = std.http_range.parse_range(value) else {
+        return Whole
+    }
+    match std.http.field(req, b"if-range") {
+        Some(tag) if list.len(tag) == 0 || tag[0] != b'"' => Whole,
+        _ => want,
+    }
+}
+
+// False when If-Range names a tag other than the object's.
+fn current(req: std.http.Request, tag: s3.ETag) -> bool {
+    match std.http.field(req, b"if-range") {
+        Some(value) => s3.strong_match(tag, value),
+        None => true,
+    }
+}
+
+fn failure(e: s3.Error) -> u16 {
+    let reason = match e {
+        NotFound => return 404,
+        Fatal(r) => r,
+        Retriable(r) => r,
+        Uncertain(r) => r,
+        _ => return 502,
+    }
+    match reason {
+        Deadline => 504,
+        Http(h) => std.http_client.gateway_status(h),
+        _ => 502,
+    }
+}
+
+fn copy_field(mut fields: List[(Bytes, Bytes)], upstream: std.http_client.Connection, name: Bytes) {
+    let head = std.http_client.head(upstream)
+    for i in 0u64 .. std.http_client.field_count(head) {
+        let (field, value) = option.unwrap(std.http_client.field_at(head, i))
+        if std.http1.equal_ascii(field, name) {
+            list.push(mut fields, (std.http.copy_bytes(name), std.http.copy_bytes(value)))
+            return
+        }
+    }
+}
+
+fn relay(req: std.http.Request, part: s3.Part, take upstream: Box[std.http_client.Connection],
+    limits: Limits) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let mut fields: List[(Bytes, Bytes)] = list.with_capacity(5)
+    copy_field(mut fields, upstream, b"content-type")
+    copy_field(mut fields, upstream, b"last-modified")
+    if part.etag.len != 0 {
+        let mut etag: Bytes = list.new()
+        s3.push_tag(mut etag, part.etag)
+        list.push(mut fields, (std.http.copy_bytes(b"etag"), take etag))
+    }
+    list.push(mut fields, (std.http.copy_bytes(b"accept-ranges"), std.http.copy_bytes(b"bytes")))
+    if part.status == 206 {
+        list.push(mut fields, (b"content-range", std.http_range.content_range(part.size, Some((
+            part.first, part.end)))))
+    }
+    Ok(Stream(std.stream.spec_relay(req, part.status, limits.room, take fields, box.unbox(
+        take upstream), limits.idle_ms)?))
+}
+
+/// Answers a GET for one object. `Denied` is 403 before any store request. A
+/// single satisfiable Range is 206 with its Content-Range, an unsatisfiable
+/// one 416 with `Content-Range: bytes */size`; no Range, an ignored one, or an
+/// If-Range that does not match the object's strong tag is 200 with the whole
+/// object. A missing object is 404; a store that fails before its head is 504
+/// past `open_ms`, else 502. The body is relayed from the store's connection
+/// (`stream.spec_relay`); the route needs a `stream_bytes` allowance.
+pub fn serve(req: std.http.Request, objects: s3.Opener, take access: Access, limits: Limits) ->
+    Result[std.http.Outcome, std.http.HandlerError] waits {
+    let Granted(take key) = take access else {
+        return std.http.empty_reply(403, false)
+    }
+    let deadline = order.min(std.http.handler_deadline(req), s3.opener_deadline_ms(objects,
+        limits.open_ms))
+    let mut want = wanted(req)
+    loop {
+        match s3.open(objects, key, want, deadline) {
+            Ok(Ready(part, take upstream)) => {
+                if want == Whole || current(req, part.etag) {
+                    return relay(req, part, take upstream, limits)
+                }
+            },
+            Ok(Unsatisfiable) => {
+                if want == Whole {
+                    return std.http.empty_reply(502, false)
+                }
+                let meta = match s3.stat(objects, key, deadline) {
+                    Ok(meta) => meta,
+                    Error(e) => return std.http.empty_reply(failure(e), false),
+                }
+                if current(req, meta.etag) {
+                    let mut reply = std.http.response(416, list.new(), false)?
+                    std.http.header(mut reply, b"content-range", std.http_range.content_range(
+                        meta.size, None))?
+                    return Ok(Reply(take reply))
+                }
+            },
+            Error(e) => return std.http.empty_reply(failure(e), false),
+        }
+        // If-Range named another version: the condition is false and the
+        // whole object is served (RFC 9110 §13.1.5).
+        want = Whole
+    }
+}

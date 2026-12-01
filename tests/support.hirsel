@@ -1,0 +1,43 @@
+// Shared by the package laws: a verdict as a test result, and the simulated
+// network a `(network)` law runs on.
+pub fn holds(verdict: bool) -> Result[(), ()] {
+    if verdict {
+        Ok(())
+    } else {
+        Error(())
+    }
+}
+
+type LawNetwork: send {
+    port: Served[NetOp],
+    clock: Clock,
+    window: u64,
+    seed: u64
+}
+
+fn law_clock(take input: std.sim.world.World) waits {
+    let mut world = take input
+    std.sim.world.run(mut world)
+}
+
+fn law_network(take input: LawNetwork) waits {
+    let LawNetwork(port: take port, clock: time, window: window, seed) = take input
+    let config = std.sim.net.Config(queue_bytes: window, fragment_bytes: window, latency_ns: 0)
+    let mut plan = std.sim.world.plan(seed)
+    let _ = std.sim.net.serve(std.sim.net.new(config), mut plan, time, take port)
+}
+
+// A simulated network with its virtual clock, as the std contract walker gave a
+// `(network)` law: runs `law` on it, then stops the network and the clock.
+pub fn on_network(tasks: Tasks, law: scoped fn(Net, Clock, Tasks) -> bool waits) -> Result[(),
+    ()] waits {
+    let (world, time) = std.sim.world.new(1, 0, 0)
+    let (network, port) = provide.net(bytes 65536)
+    let driver = task.spawn(tasks, bytes 65536, take world, law_clock)
+    let server = task.spawn(tasks, bytes 4194304, LawNetwork(port: take port, clock: time,
+        window: 8, seed: 1), law_network)
+    let verdict = law(network, time, tasks)
+    result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    holds(verdict)
+}

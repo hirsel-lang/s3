@@ -1,0 +1,117 @@
+// One simulated S3 bucket for laws: a virtual world, the task that drives its
+// clock, and s3.sim serving bucket.s3.test (cuttable) and bucket.spare.test
+// (never cut) at 127.0.0.1:8080 and 127.0.0.2:8080 with AWS's SigV4
+// documentation credential.
+pub type Bucket {
+    network: Net,
+    endpoint: sim.Endpoint,
+    time: Clock,
+    server: Task[sim.Report],
+    driver: Task[()],
+    stop: Sender[()]
+}
+
+// What a law varies about its bucket. `spec(seed)` gives the defaults: no
+// cut, faults or holds, the seed's plan, no added latency, 16 MiB request
+// bodies and a 32 MiB service task.
+pub type Spec {
+    seed: u64,
+    cut: Option[sim.Cut],
+    faults: List[sim.Fault],
+    holds: List[sim.Hold],
+    plan: std.sim.world.Plan,
+    // Every request no hold selects is decided this much virtual time after it arrives.
+    latency_ns: u64,
+    // The largest request body the bucket accepts.
+    max_body: u64,
+    server_bytes: u64
+}
+
+type Driver: send {
+    world: std.sim.world.World,
+    stop: Receiver[()],
+    real: Clock
+}
+
+pub fn spec(seed: u64) -> Spec {
+    Spec(seed, cut: None, faults: list.new(), holds: list.new(), plan: std.sim.world.plan(seed),
+        latency_ns: 0, max_body: 16777216, server_bytes: 33554432)
+}
+
+// Starts the virtual world, its clock driver and the bucket. `finish` stops
+// all three.
+pub fn start(tasks: Tasks, real: Clock, take s: Spec) -> Bucket {
+    let (world, time) = std.sim.world.new(s.seed, 0, 1369353600000)
+    let (stop, stopping): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let driver = task.spawn(tasks, bytes 65536, Driver(world: take world, stop: take stopping,
+        real), drive)
+    let (endpoint, take server) = serve(tasks, time, take s)
+    Bucket(network: sim.endpoint_network(endpoint), endpoint, time, server: take server,
+        driver: take driver, stop: take stop)
+}
+
+// Serves the bucket on a clock the caller already drives: a second bucket in
+// another law's world, or a world the law pauses itself.
+pub fn serve(tasks: Tasks, time: Clock, take s: Spec) -> (sim.Endpoint, Task[sim.Report]) {
+    let Spec(cut, faults: take faults, holds: take holds, plan: take plan, latency_ns, max_body,
+        server_bytes, ..) = take s
+    let address = Addr(ip: V4(127, 0, 0, 1), port: 8080)
+    let mut link = std.sim.net.defaults()
+    link.latency_ns = latency_ns
+    let mut net_model = std.sim.net.new(link)
+    let mut primary: List[Ip] = list.with_capacity(1)
+    list.push(mut primary, address.ip)
+    std.sim.net.resolve_as(mut net_model, string.from("bucket.s3.test"), take primary)
+    std.sim.net.handshake_as(mut net_model, string.from("bucket.s3.test"), Ok(Handshake(
+        protocol: Some(0), peer: (0, 0, 0, 0))))
+    let mut spare: List[Ip] = list.with_capacity(1)
+    list.push(mut spare, V4(127, 0, 0, 2))
+    std.sim.net.resolve_as(mut net_model, string.from("bucket.spare.test"), take spare)
+    let verify = result.unwrap(secret.narrow(signing_key(), "verify"))
+    let config = sim.Config(address, cut: cut, network: take net_model, after_resolve: None,
+        credential: string.from("AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request"),
+        signing_key: take verify, faults: take faults, holds: take holds, exists_status: 412,
+        fragment_bytes: 4096, max_body)
+    sim.start_service(tasks, take config, take plan, time, 1048576, server_bytes)
+}
+
+// Stops the clock driver and the bucket, and answers what the bucket saw.
+pub fn finish(take b: Bucket) -> sim.Report waits {
+    let Bucket(server: take server, driver: take driver, stop: take stop, ..) = take b
+    result.unwrap(channel.send(stop, ()))
+    let report = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    take report
+}
+
+// Advances virtual time until the law stops it and no virtual timer is
+// left. `clock.idle` also answers None while a client waits on its real
+// disk, so before the stop None means only that the driver waits a real
+// millisecond and asks again. After the stop, clients the law dropped may
+// still be backing off on virtual time; the driver ends only once they are
+// done, since a frozen clock would keep their tasks, and so the server, alive.
+fn drive(take input: Driver) waits {
+    let Driver(world: take initial, stop: take stop, real) = take input
+    let mut world = take initial
+    // Unbounded: drives the simulated world until the law stops it.
+    loop forever {
+        if std.sim.world.step(mut world) {
+            continue
+        }
+        if let Ok(()) = channel.try_receive(stop) {
+            return
+        }
+        host.sleep_until(real, clock.deadline_after_ms(host.mono_ns(real), 1))
+    }
+}
+
+fn signing_key() -> Secret {
+    // AWS's documentation example key, derived for 20130524/us-east-1/s3.
+    let raw: Inline[u8, 32] =[219, 184, 147, 172, 192, 16, 150, 73, 24, 241, 253, 67, 58, 221, 135,
+        199, 14, 139, 13, 182, 190, 48, 193, 251, 234, 254, 250, 94, 198, 186, 131, 120]
+    let mut owned: Bytes = list.with_capacity(32)
+    for i in 0u64 .. 32 {
+        list.push(mut owned, raw[i])
+    }
+    result.unwrap(secret.seal(take owned, "mac"))
+}

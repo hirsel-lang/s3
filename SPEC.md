@@ -1,0 +1,540 @@
+# S3
+
+This chapter specifies `hirsel.ai/s3`: an Amazon S3 client, AWS Signature Version 4 signing, an object route over HTTP, and a simulated S3 service for laws.
+
+**References.** The wire protocol follows the [Amazon S3 API Reference](https://docs.aws.amazon.com/AmazonS3/latest/API/Welcome.html).
+Request signing follows [AWS Signature Version 4 for API requests](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv-create-signed-request.html).
+Presigned URLs follow [Authenticating Requests: Using Query Parameters](https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-query-string-auth.html).
+Conditional writes follow [Add preconditions to S3 operations with conditional requests](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-requests.html).
+Byte ranges, `If-Match`, `If-None-Match` and `If-Range` follow [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110) §13 and §14.
+The range type, its parser and its span rule live in [`std.http_range`](https://github.com/hirsel-lang/hirsel/blob/main/core/std/api/http_range.md).
+
+**Naming.** A dependent that does not alias the package writes `s3.start`, `s3.Client` and so on for the root module.
+The other modules are `s3.sigv4`, `s3.serve`, `s3.range_reads`, `s3.wire_request`, `s3.xml_reply`, `s3.sim`, `s3.sim_node`, `s3.sim_wire`, `s3.sim_history` and `s3.bucket`.
+
+**Rule numbers.** S3-n are the package's rules.
+
+### S3-1: The client
+
+A `Bucket` names an endpoint, AWS region, bucket name, key prefix and
+addressing style. `Path` puts the bucket in the request path. `Virtual`
+prepends it to the endpoint's DNS name. Keys are relative to the configured
+prefix. Use an HTTPS endpoint and a Net grant covering its DNS name, connect
+addresses and TLS verification name. The access key secret stays in a
+`Secret` with the `kdf` use. PUTs and upload parts carry CRC32C. The client
+signs with `UNSIGNED-PAYLOAD` and leaves TLS GET integrity to the record layer.
+
+`start` takes `cred.Credentials`, an optional checked `cred.RefreshSource`,
+a trust policy, a clock, Random and Tasks capabilities, a lane count and
+the admission budget per lane. Pass zero for the default of eight lanes.
+Eight lanes reached 96% of the peak in the 512 MiB Tigris sweep.
+Each lane owns a connection
+and all of its HTTP buffers. The resolver refreshes DNS at 300-second
+intervals, favors addresses with throughput at or above the median, and
+breaks ties by the fewest open lanes. Failed connects cool down for 100 ms.
+A lane closes a connection after four seconds idle and limits reuse to
+one second idle for conditional PUT and multipart complete. Dropping the
+client cancels its tasks and closes their connections.
+
+`start_simulated` takes an endpoint created by `s3.sim.start_service`.
+`simulated` reports whether the client was started with that endpoint.
+`bucket_config` returns the configured bucket and prefix along with its
+endpoint settings. `endpoint_secure` reports whether the configured scheme
+is HTTPS.
+`set_prefix` points the client's later requests at another key prefix of
+the same bucket and returns the previous one. The prefix only names keys:
+the credentials, endpoint and lanes stay the client's, and openers made
+earlier keep their prefix.
+
+Ordinary calls share one reply channel per client, paid for by `start`, so a
+call charges nothing to the caller's limit for its reply. Each request carries
+a ticket that never repeats on its client, and a call takes only the reply
+with its own ticket, or the failure of the lane holding its request. A call
+cancelled while a lane holds its request leaves that reply behind. A later call
+discards it, and discards anything still queued when it starts. A batch
+(`fetch_ranges`, `parts`, `fetch_parts`) draws one ticket per job.
+
+`isolated_request` pre-encodes an object path for the supplied prefix and key. Use it with the client that prepared it. `fetch_isolated` and `store_if_isolated` send each request with its own reply channel and use the pre-encoded storage instead of the client's path buffer, so cancellation cleanup can call them inside a finalizer grant. The supplied deadline covers queue admission and the reply. If it passes after the lane accepted the request, the lane owns the request storage and the prepared request expires. An isolated conditional PUT reports that outcome as uncertain. `ISOLATED_REPLY_BYTES` is the charge for one reply channel.
+
+`read_range` and `read_ranges` accept a read-only `Opener`. They send buffered GETs through the existing object lanes. Each outstanding request has a private reply channel. Batched results follow input order and dispatch uses at most the requested stream count or available lane count, whichever is smaller. A timeout after admission leaves the buffer with the worker.
+
+`client_wall_ms` returns wall time in milliseconds from the client's clock. `deadline_after_ms` uses its monotonic clock for request deadlines.
+
+`split` moves the request state and the worker lifetime out of a client.
+`Requests` can move to another task, where `attach(requests, None)` makes it a client again. On the opening task, pass the original Workers to `attach` to restore the split client.
+The original task keeps `Workers` until the request task has stopped.
+`matches_lanes` checks the effective lane count and per-lane grant. It treats
+a requested count of zero as the default.
+
+`Meta` carries the object size, an inline ETag, optional CRC64/NVME and an
+optional 16-byte put-id. An ETag holds up to 64 octets and its length. A
+longer ETag is malformed. Writes return `Created(meta)` or `Exists` where
+the operation uses a no-clobber precondition.
+
+| Operation | Result |
+| --- | --- |
+| `fetch(key, take into, deadline_ns)` | Appends the object and returns metadata plus the original buffer. A known body that exceeds spare capacity gives `TooLarge` before reading it. |
+| `fetch_if_changed(key, unchanged, take into, deadline_ns)` | Uses `If-None-Match`. Returns `None` on HTTP 304, or the new metadata and body on success. |
+| `bucket_location(deadline_ns)` | Reads the location constraint of the configured bucket. |
+| `fetch_range(key, lo, hi, take into, deadline_ns)` | Appends the requested half-open interval. Metadata includes the full object's size. |
+| `pause_retry(attempt, deadline_ns)` | Waits with bounded transport backoff and jitter between attempts of a multi-request operation. Attempt 0 is the first retry. |
+| `fetch_parts(key, take buffers, deadline_ns)` | Reads contiguous ranges sized by each buffer’s spare capacity, with a single ETag pinned across the lanes. Appends bytes to the original buffers in order and leaves unused buffers as supplied. |
+| `store(key, take body, deadline_ns)` | Overwrites a key and returns metadata and the caller's buffer. |
+| `store_no_clobber(key, take body, deadline_ns)` | Conditionally creates the key and returns `Created` or `Exists` with the caller's buffer. |
+| `store_if(key, pre, take body, deadline_ns)` | Sends `If-Match` for `Match(etag)` or `If-None-Match: *` for `Absent`. Returns `Applied(meta)` or `Mismatch` with the original body. |
+| `store_if_retry(key, pre, take body, deadline_ns)` | Also retries uncertain responses within the same attempt budget. An exhausted budget after possible delivery returns `Uncertain`. Resolve `Mismatch` by reading the object. |
+| `store_if_issue(key, pre, take body, deadline_ns)` | Returns `PendingStore` as soon as the lane accepts the retrying PUT. A precondition refusal or closed lane returns the original body and error. |
+| `store_if_finish(take pending)` | On the issuing client, waits for that PUT's result and returns the original body. The lane runs the retries even if the caller drops the pending result. |
+| `list(mut out, prefix, after, deadline_ns)` | Appends one lexical page to a bounded list. `Page.after` is the last returned key. Append it to the `after` text with `push_key(mut after, Page.after)` to get the next page if `Page.truncated` is true. |
+| `erase(key, deadline_ns)` | Deletes a key. An absent key is success. |
+| `upload(key, mode, deadline_ns)` | Begins a multipart upload and assigns the put-id. |
+| `parts(mut upload, take bodies, deadline_ns)` | Uploads a batch concurrently, numbers parts in input order across calls, and returns the buffers. If a batch fails, its part numbers can be reused by retrying it. |
+| `complete(take upload, deadline_ns)` | Publishes the multipart object. In `NoClobber` mode it sends `If-None-Match: *`. |
+| `complete_unresolved(upload, deadline_ns)` | Sends completion and returns any uncertain outcome to the caller. The caller retains the upload handle. |
+| `abort(take upload, deadline_ns)` | Stops a multipart upload. An absent upload is success. |
+| `pending_uploads(mut out, prefix, deadline_ns)` | Appends handles for up to 16 multipart uploads still pending under the prefix and returns true when more remain. Abort them and list again. |
+| `pending_uploads_page(mut out, prefix, after, deadline_ns)` | Lists pending upload handles with their relative object keys. Pass the returned cursor to continue. `None` marks the final page. |
+
+#### Request counters
+
+Use `request_monitor(client)` to hold a read handle while the client runs in
+another task. `request_counts(monitor, kind)` sums the per-lane totals published
+when jobs finish, plus any completed background credential checks. The counters
+start at zero for each client and follow it through `split` and `attach`.
+
+`ObjectRequest(op)` includes the startup location GET as `S3GetBucketLocation`.
+`ReconcileWrite` counts HEAD probes separately from the job that issued them.
+`ValidateCredentials` counts the signed bucket HEAD for a credential check.
+Jobs count operations handed to a lane, or credential checks. Attempts count
+each exchange, including failures before sending. Retries count additional
+attempts for the same job and kind. Starts count requests that may have sent
+bytes. Responses count accepted response heads, including error statuses.
+Successes count usable exchange results. For a streamed object, that means
+the head and handoff succeeded. The counters measure client activity and
+cannot establish what the provider received or billed.
+
+#### Opening an object for a relay
+
+See [HTTP response outcomes](https://github.com/hirsel-lang/hirsel/blob/main/docs/spec/http.md#http-10-outcomes) for the object
+route rules.
+
+`opener(client)` returns an `Opener`, a handle any task can use while the
+client lives; `share_opener` copies it, for instance into each connection's
+state of an HTTP server. Each call is answered on its own channel, and a
+caller that stops waiting leaves the lane serving others.
+`opener_deadline_ms(opener, ms)` is the deadline `ms` from now.
+
+For `open` and `stat`, `deadline_ns` covers admission to the lane and the
+reply wait. If admission times out, the caller keeps the request. Once the
+lane accepts a request, it owns cleanup and skips a read that has expired
+while queued. An admission or reply timeout returns `Error(Retriable(Deadline))`.
+
+`open(opener, key, want, deadline_ns)` sends a signed GET and returns at the
+store's head, with the body unread on the connection it hands back:
+`Ready(part, connection)` or `Unsatisfiable` for the store's 416. `Want` is `std.http_range.Want`, 
+RFC 9110 §14.1.2's byte range: `Whole`, `From(first)`, `Span(first, last)`
+with `last` inclusive, or the suffix `Last(n)`; its Range field is signed
+with the request. `Part` holds the status, the half-open span
+[first, end), the whole object's size and its ETag. A 206 whose
+Content-Range is not the span `std.http_range.range_span(want, size)` gives, or a 200 without
+Content-Length, is `Fatal(Malformed)`. `stat(opener, key, deadline_ns)`
+returns the object's `Meta` from a HEAD. `std.http_range.range_span(want, size)` is the span a
+range selects, or `None` when it is unsatisfiable.
+[`s3.serve`](#s3-6-serving-an-object-over-http) serves an object by range with these.
+
+`push_key(mut out, key)` appends a listed key's text. `push_tag(mut out, etag)` appends an
+ETag's field value, quotes included; each grows `out` by the key's or tag's length.
+`strong_match(etag, value)` is RFC 9110 §8.8.3.2's strong comparison.
+
+A retried multipart initiation can leave a pending upload if the first
+reply was lost. It publishes no object. The owner of the prefix can
+abort those pending uploads during recovery: `pending_uploads` lists them and
+`abort` stops each one.
+
+#### Deadlines and retries
+
+Deadlines are absolute monotonic nanoseconds on the Clock the client was
+started with. `deadline_after_ms(client, ms)` returns the deadline `ms`
+milliseconds from now on that clock. Each operation can make five
+attempts before its deadline. A conditional write can issue a HEAD within
+an attempt to determine whether it committed. Retries use exponential
+backoff and draw jitter from the supplied Random capability.
+
+`Fatal` covers terminal server statuses or malformed protocol data.
+`Retriable` reports the cause when the attempt or time budget runs out.
+`Uncertain` means a conditional write or completion may have committed.
+`TooLarge` covers caller capacity and response bounds. `NotFound` is a
+missing object and `Precondition` means a pinned version changed.
+
+| Phase and response | Action |
+| --- | --- |
+| DNS, connect, TLS or a reset before any request byte committed | Retry. |
+| Request bytes committed, then reset, timeout or EOF before a response head | Retry reads and idempotent writes. Resolve conditional PUT and complete by HEAD. |
+| HTTP 500, 502 or 504, or XML `InternalError` | Retry or resolve as above. |
+| HTTP 429, or HTTP 503 / XML `SlowDown` | Use throttle backoff for idempotent operations. Resolve conditional PUT and complete by HEAD. |
+| HTTP 400 `RequestTimeout` | Retry. |
+| HTTP 400 `RequestTimeTooSkewed` | Correct the signing time and retry once. |
+| HTTP 403 `ExpiredToken` | Refresh and validate new credentials, then retry once. |
+| HTTP 304 or 412 on a no-clobber request | Return `Exists`. Use HEAD when an earlier attempt was uncertain. |
+| HTTP 409 on a pinned range | Retry. |
+| HTTP 404 | Return `NotFound`. Erase and abort succeed. |
+| Other 4xx | Return `Fatal`. |
+| HTTP 200 with an S3 XML error body, except GET object data | Classify by its error code. |
+| GET interrupted after bytes arrive | Preserve the bytes and resume with `Range` and `If-Match` using the original ETag. |
+
+`store_if` retries before request delivery, on HTTP 409 and on HTTP 400
+`RequestTimeout`. HTTP 412 returns `Mismatch`. A lost reply after delivery
+may have started, HTTP 429 and HTTP 5xx return `Uncertain` for the caller to
+resolve. `Match` requires a strong ETag.
+
+Plain PUT, no-clobber PUT and multipart initiation send the operation's 128-bit random put-id
+as `x-amz-meta-hirsel-put-id`. When resolving a write, HEAD returns
+`Created` for the same put-id and `Exists` for a different or missing
+put-id on the identified object. A missing object permits another attempt.
+
+On plain HTTP, a connection reset while sending a conditional PUT's fixed
+body leaves the message incomplete. The client retries it as a request that
+could not apply. A reset while reading the reply retains uncertainty.
+
+For dynamic credentials, build a checked source with `cred.refresh_source`.
+Its settings select when to refresh and the initial retry delay. The client
+requires a successful signed HEAD and an unexpired replacement before swapping
+credentials. It retains the current credentials until a replacement succeeds
+or the current credentials expire. Static credentials enter through
+`cred.from_secret`.
+
+`request_lanes(requests)` returns the active lane count and each lane's byte grant. A caller can size a consumer of a transferred `Requests` endpoint before attaching it.
+
+`range_lanes` gives the number of lanes available through an opener. `read_range_joined` reads on one of those lanes. Once the lane accepts the read, the caller waits for the lane to return the buffer, including during cancellation cleanup. The read uses the supplied request deadline.
+
+### S3-2: Range reads
+
+`content_range` parses a response of the form `bytes first-last/size` and rejects reversed or out-of-bounds ranges. `decimal` parses an unsigned 64-bit decimal field.
+
+`read_batch` issues buffered reads in groups of up to `width` requests and collects replies in input order. It reserves one pending slot per active lane. With zero lanes it returns `Precondition` and the supplied buffer for each request.
+
+### S3-3: Request helpers
+
+The object client uses this module to map operations to HTTP methods, encode
+paths and headers, interpret responses, and accumulate request counts. Use
+[the client](#request-counters) to read counts from a running client.
+
+### S3-4: XML replies
+
+The object client uses these helpers to locate and decode the XML fields
+in S3 response bodies. `decode_xml(mut out, data)` appends `data` with its entities decoded,
+reserving `byte_len(data)` first; a malformed entity is `Fatal(Malformed)` and leaves `out` at
+its entry length.
+
+### S3-5: Signature Version 4
+
+`s3.sigv4` signs Signature Version 4 requests, either with an
+Authorization header or as a query-string presigned URL. Open one
+sendable `Signer` per sealed access key, region and service. The root Secret
+requires the `kdf` use. The key chain derives a `mac`-only signing key for
+the UTC day. Opening during the first 15 minutes of a day also prepares the
+previous day's key.
+
+The cache owner loops over `wait_for_change`. That function waits on the
+wall clock until midnight to derive the new key, or until 00:15 to discard
+the previous key. After each change, send each lane a `share_keys(signer)` snapshot
+and drop the replaced snapshot. Each snapshot adds a holder using
+`secret.share` and has no derivation authority.
+
+Use `write_date` to format the timestamp for `x-amz-date`. Call
+`authorize` with the same timestamp and the unadjusted wall clock reading.
+Pass the AWS-encoded URI and sorted encoded query. Supply the headers
+to sign, sorted by lowercase name, with repeated fields combined. Include
+`host` and `x-amz-date`. A temporary credential's session token is public
+and must be included as `x-amz-security-token`.
+
+The `Tls` and `Plaintext` payload modes use `UNSIGNED-PAYLOAD`. For S3,
+send that value in `x-amz-content-sha256`. `Plaintext` also requires a
+signed CRC32C or CRC64NVME checksum header. The `Sha256` mode signs a
+supplied SHA-256 payload digest.
+
+`authorize` writes the header value to a caller-provided buffer and uses
+caller-provided scratch space for canonicalization. It returns `NoSpace`
+if either buffer has insufficient capacity. `sign` accepts an already
+prepared string to sign. Both operations allocate no storage and reject a
+timestamp with no eligible cached key.
+
+`share_signer` gives another lane a signer with the same root, scope and
+keys. `refresh` updates the cache for the current wall time without waiting.
+
+Access key IDs may contain ASCII letters, digits, underscores and hyphens.
+
+#### Presigned URLs
+
+```hirsel
+pub type UrlMethod: send = Get | Put
+pub type Presign: send { method: UrlMethod, origin: String, uri: String, query: String,
+    expires: u64, token: String }
+pub fn presign(keys: SigningKeys, mut out: Bytes, mut scratch: Bytes, now_ms: u64,
+    timestamp_ms: u64, access_key: String, p: Presign) -> Result[(), Error]
+```
+
+`presign` lets a key holder hand a client a short-lived URL for one `GET`
+or `PUT` of an object on any S3-compatible store. The client needs no keys.
+It shares `authorize`'s key selection, credential scope and signing steps,
+and writes the full URL into `out`:
+`origin`, `uri`, `?`, then `X-Amz-Algorithm`, `X-Amz-Credential`,
+`X-Amz-Date`, `X-Amz-Expires`, `X-Amz-Security-Token` when `token` is
+non-empty, `X-Amz-SignedHeaders=host`, the caller's `query`, and finally
+`X-Amz-Signature`. Only `host` is signed and the payload hash is the literal
+`UNSIGNED-PAYLOAD`, so a `PUT` body is not bound to the signature.
+
+- `origin` is `https://` or `http://` followed by the authority the client
+  sends as `Host`, including a non-default port.
+- `uri` is the encoded path, as for `authorize`.
+- `query` holds extra parameters, such as `partNumber=1&uploadId=...` for
+  one part of a multipart upload. They must already be sorted and encoded,
+  and each name must start with a lowercase ASCII letter, so they sort after
+  the `X-Amz-*` parameters. Pass `""` for none.
+- `token` is a temporary credential's session token, or `""`. `presign`
+  encodes it.
+- `expires` is the lifetime in seconds from `timestamp_ms`, in
+  `1..=604800` (7 days). Any other value returns `InvalidExpiry` and is
+  never clamped.
+
+`presign` returns `KeyUnavailable` when no cached key covers
+`timestamp_ms` and `InvalidRequest` for a bad access key, origin, path or
+query. It returns `NoSpace` if `scratch` or `out` lacks capacity, and
+allocates nothing. The URL can outlive the day's signing key: the store
+checks it against `X-Amz-Date` and `X-Amz-Expires`.
+
+```hirsel
+fn download_url(keys: s3.sigv4.SigningKeys, now: u64, access_key: String) -> Result[Bytes,
+    s3.sigv4.Error] {
+    let p = s3.sigv4.Presign(method: Get, origin: "https://bucket.store.example",
+        uri: "/reports/2026.csv", query: "", expires: 900, token: "")
+    let mut scratch: Bytes = list.with_capacity(512)
+    let mut url: Bytes = list.with_capacity(1024)
+    s3.sigv4.presign(keys, mut url, mut scratch, now, now, access_key, p)?
+    // https://bucket.store.example/reports/2026.csv?X-Amz-Algorithm=AWS4-HMAC-SHA256
+    // &X-Amz-Credential=...&X-Amz-Expires=900&X-Amz-SignedHeaders=host&X-Amz-Signature=...
+    Ok(url)
+}
+```
+
+### S3-6: Serving an object over HTTP
+
+`serve(request, opener, take access, limits)` answers one GET for one stored
+object under RFC 9110 range semantics and relays its body from the store's
+connection, so a large object never sits in memory. `serve` needs a route allowance to return a stream.
+Set `stream_bytes` on the registered `router.Route`. For example,
+`stream_bytes: Some(32768)` grants 32 KiB. Size the allowance for the stream reservation. A missing allowance returns 500 with that instruction.
+
+The route decides access first and passes it as a value:
+`Granted(key)` names the object the caller may read, and `Denied` is
+answered 403 before anything is sent to the store. A route that tells an
+unauthenticated caller 401 answers that itself and does not call `serve`.
+
+A GET with exactly one `Range` field holding one `bytes=` range
+(`first-last`, `first-` or `-suffix`) is ranged. Any other Range, including
+several ranges, is ignored and the whole object is served. `If-Range` with
+the object's strong ETag keeps the range; with another tag, a weak tag or a
+date, the whole object is served.
+
+| Case | Answer |
+| --- | --- |
+| A satisfiable range | 206 with `Content-Range: bytes first-last/size` |
+| No range, or one ignored | 200 with the whole object |
+| A range past the object | 416 with `Content-Range: bytes */size` |
+| No such key | 404 |
+| The store fails before its head | 504 for a deadline, else 502 |
+| `Denied` | 403, with no store request |
+
+A 200 or 206 carries `Accept-Ranges: bytes`, the store's ETag and its
+`Content-Type` and `Last-Modified`, and no other store field.
+`Limits.room` bounds the relayed stream; `open_ms` bounds opening the
+object and should end before the route's handler deadline; `idle_ms`
+bounds each body read.
+
+`serve` reads the Range field with `std.http_range.parse_range` ([std.http_range](https://github.com/hirsel-lang/hirsel/blob/main/core/std/api/http_range.md)).
+
+```hirsel
+type Blobs: send {
+    opener: s3.Opener,
+    token: String
+}
+
+fn blob(req: std.http.Request, scratch: Region, mut out: std.http.Responder, s: Blobs) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let access: s3.serve.Access = match (std.http.field(req, b"authorization"), std.http.capture(req, "key")) {
+        (Some(token), Some(key)) if token == string.as_bytes(s.token) => Granted(string.from(key)),
+        _ => Denied,
+    }
+    let room = std.stream.Bounds(event_max: 65536, producer_bytes: 262144, producer_steps: 1000000)
+    s3.serve.serve(req, s.opener, take access, s3.serve.Limits(room, open_ms: 2000, idle_ms: 10000))
+}
+```
+
+### S3-7: Simulated S3
+
+`s3.sim.serve(tasks, net, config, plan, clock, take port)` serves a bucket
+at one simulated address. Pass the `Net` paired with the port and run
+`std.sim.world.run` alongside the server. The returned report describes the
+final object map, successful object writes, accepted connections and withdrawn
+replies. `fragment_trace` hashes the lengths of accepted response fragments in
+the order the server delivered them. `head_writes` records each applied write
+to `head` or a key ending in `/head`, in application order. Each record has
+the request's connection number, preconditions, resulting ETag and exact
+body. Applied writes remain in the report when the reply is lost.
+
+`start_service` creates the provider port, gives it to the simulator task and
+returns its typed endpoint and task handle. Pass that endpoint to
+`s3.start_simulated` when a caller needs to know that it is using this
+simulator. `proof_key(root)` derives the key that proves its answers, and
+`proof_message(mut out, authorization)` appends the message a proof authenticates: the context
+line and the request's exact Authorization value. `endpoint_network` exposes the same Net for wire-level tests.
+An `Endpoint` can be passed to another task to start another client against
+the same bucket.
+
+`Config.holds` selects requests by HTTP method and decoded key, using a
+one-based `from` and a `count` across all clients. Bucket listings use method
+`LIST` and the empty key. A matching request waits after receipt. Other
+connections keep running. `Requested(method, key, nth)` waits for receipt and
+`Applied(method, key, nth)` waits for that same ordinal to succeed. `At(ns)`
+uses the sim clock and `Never` keeps the request parked. When released, a
+hold applies its `Then` action. `Apply` runs the request. `Drop` closes the
+connection without deciding it. `ApplyLoseReply` decides it and resets the
+connection before the reply. `DenyAccess` returns HTTP 403 with S3 code
+`AccessDenied` without applying the request.
+
+`requested(endpoint, method, key, nth)` lets a law wait for receipt before
+it starts another actor. `Report.requests` lists the server's decisions in
+order, including reads, refusals and applied requests whose replies were
+lost. Each record carries the connection number, method, key, status,
+whether the operation applied and its decision time on the sim clock.
+A reset before dispatch has status zero. A held request dropped without a
+decision leaves no record.
+`Report.connects` records each served Net connect address and its virtual time,
+including refused and unreachable attempts.
+
+Requests use HTTP/1.1 with a fixed content length and one request per
+connection. The bucket is selected by the endpoint, so the path is the
+object key. Use an S3-canonical URI-encoded path and query. SigV4 uses header
+authentication for one access key and credential scope. Seal a prederived
+test signing key with the `verify` or `mac` policy. The mock accepts a
+signed SHA-256 payload hash or `UNSIGNED-PAYLOAD`. It provides no host network
+access.
+
+PUT and multipart completion support `If-None-Match` and `If-Match`. GET
+supports a single range, optionally pinned with `If-Match`. HEAD
+returns the object's length, ETag and user metadata. A matching `If-None-Match` on GET returns 304. The bucket location fixture returns `global`, and its encryption fixture returns `AES256`. ListObjectsV2 orders keys
+lexically and supports prefix, start-after, max-keys and continuation tokens.
+ETags are opaque. The mock uses the first 128 bits of SHA-256 and permits small multipart parts
+for bounded tests. The configured body limit also applies to the assembled
+object.
+
+A nonempty fault list is indexed by a plan draw at each accepted connection.
+Each connection gets a separate fragment stream from the next draw. Use a
+scripted plan to prescribe fault choices. A reset before the body leaves the
+bucket unchanged. A reset after the body hides the response after dispatch.
+`MalformedComplete` returns a 200 with a code-less error body before publication.
+Stall delays delivery until an absolute virtual time. The caller's deadline
+can withdraw the reply first. `CutResponse(n)` returns the response head
+and at most `n` body bytes before a reset. `RequireResume(n)` checks the
+next GET starts at byte `n` and pins the stored ETag. An optional second network script takes
+effect after the first resolve.
+
+The client contract tests run against the standard object client, including a crash
+recovery check that stops a reference manifest writer after each wire operation and
+recovers the highest published generation. An acknowledged generation is a lower bound.
+An issued manifest whose reply was lost can survive if its bytes and packs are complete.
+
+Run the contract with the package laws: `hirsel test . --locked` runs `tests/sim.hirsel`.
+
+### S3-8: Simulated S3 nodes
+
+Several simulated nodes can share one bucket. Each node dials the service
+at its own address on the service's `Net`, and the service tells nodes apart
+by that address.
+
+```hirsel
+pub fn join(n: Net, address: Addr) -> Result[(), NetError] waits
+pub fn cut(n: Net, address: Addr) -> Result[(), NetError] waits
+pub fn restore(n: Net, address: Addr) -> Result[(), NetError] waits
+```
+
+`join` makes `address` accepted by the service on `n` as well as its
+configured address. A node's connections draw faults the same way as
+connections to the configured address.
+
+`cut` cuts the node that dials `address`, so other nodes keep reaching the
+bucket. Its new connections are reset, and its open connections are reset
+as if each were dropped by a `Drop` hold. Each request a hold has parked for
+it is discarded without being applied, even if its release condition is met
+later. The configured address can be cut as well. `restore` lets new
+connections through `address` in again. Connections the cut reset stay
+reset.
+
+Each call returns once the service has applied the change. An address that
+is not an IPv4 or IPv6 socket address returns `Error(Denied)`.
+
+`nodes`, `joined`, `severed`, `admit` and `command` are the hooks
+`s3.sim.serve` uses to keep this table; tests call the three functions above.
+`command(mut nodes, mut out, call, root, path)` returns `None` for a control
+call on another path, `Some(false)` with `out` unchanged for an invalid
+change, and `Some(true)` after applying a valid one and appending the
+connections it severs to `out`.
+
+### S3-9: Simulated wire helpers
+
+SigV4 authentication and order their fields.
+
+The text helpers follow the [output buffer](https://github.com/hirsel-lang/hirsel/blob/main/core/std/API.md#output-buffers)
+rule and append to a caller's `mut out`: `piece(mut out, data, lo, hi)`
+appends a UTF-8 byte range, `decode(mut out, text)` appends percent-decoded
+text and returns `false` with `out` unchanged when an escape or the decoded
+UTF-8 is malformed, `hex(mut out, digest)` appends 64 lower-case digits,
+`etag(mut out, data)` appends the quoted 32-digit tag of a body, and
+`sorted_keys(mut out, m)` appends a map's keys in ascending order after what
+`out` already holds.
+
+### S3-10: Simulated head history
+
+The [S3 simulator](#s3-7-simulated-s3) calls `record(mut writes, request, key, fields, tag,
+data)` when it applies a write. For `head` and keys ending in `/head`, it
+appends an owned `HeadWrite` with the connection number, key, conditional
+request headers, resulting ETag and exact bytes. The report keeps application
+order, including writes whose responses never reached the client.
+
+### S3-11: Simulated bucket
+
+`s3.bucket` gives a law one [simulated S3](#s3-7-simulated-s3) bucket with its
+virtual world already running. `start(tasks, real, take spec)` creates the
+world from `spec.seed`, spawns the task that drives its clock, and serves the
+bucket. The returned `Bucket` carries the bucket's `endpoint` and `network`,
+the virtual clock `time` that clients of the bucket must use, and the tasks
+`finish` stops. `finish(take bucket)` stops the clock driver and the server
+and returns the server's `Report`.
+
+The driver steps the world whenever a virtual timer is due. When none is due,
+it checks for the stop and otherwise waits one real millisecond on `real`, so
+clients that also wait on real disks keep making progress. After the stop it
+keeps stepping until no virtual timer is left, so clients the law dropped can
+finish their backoff and the server can end.
+
+`serve(tasks, time, take spec)` serves the same bucket on a virtual clock the
+caller already drives, for a second bucket in another law's world or a world
+the law pauses itself. It returns the endpoint and the server task; join the
+task after the clients are gone. It ignores `spec.seed`.
+
+`spec(seed)` gives the defaults. A law changes only the fields it varies.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `cut` | `None` | A `s3.sim.Cut` on `bucket.s3.test` |
+| `faults` | empty | The `s3.sim.Fault`s the plan picks from |
+| `holds` | empty | The `s3.sim.Hold`s the server applies |
+| `plan` | `std.sim.world.plan(seed)` | The plan that decides faults |
+| `latency_ns` | 0 | Propagation time of every request on the link |
+| `max_body` | 16 MiB | The largest request body the server accepts |
+| `server_bytes` | 32 MiB | The server task's memory |
+
+The bucket answers at `bucket.s3.test` (127.0.0.1:8080, which a `cut` may
+cut) and at `bucket.spare.test` (127.0.0.2:8080, never cut). Clients sign
+with AWS's SigV4 documentation credential `AKIAIOSFODNN7EXAMPLE` and secret
+`wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY` in `us-east-1`. The server answers
+a lost create race with 412 and splits replies into 4096-byte fragments.

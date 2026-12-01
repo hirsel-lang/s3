@@ -1,0 +1,1112 @@
+const scope: String = "20130524/us-east-1/s3/aws4_request"
+
+const access: String = "AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request"
+
+const stamp: String = "20130524T000000Z"
+
+const host_name: String = "s3.test"
+
+type Wire: send {
+    network: Net,
+    time: Clock,
+    key: Secret,
+    address: Addr
+}
+
+type Field {
+    name: String,
+    value: String
+}
+
+type WireReply {
+    status: u16,
+    fields: Map[String, String],
+    data: Bytes
+}
+
+fn live_clock(take input: std.sim.world.World) waits {
+    let mut world = take input
+    std.sim.world.run(mut world)
+}
+
+fn digest_text(digest: Inline[u8, 32]) -> String {
+    let alphabet = string.as_bytes("0123456789abcdef")
+    let mut dst: Bytes = list.with_capacity(64)
+    for i in 0u64 .. 32 {
+        list.push(mut dst, alphabet[int.widen(digest[i] >> 4)])
+        list.push(mut dst, alphabet[int.widen(digest[i] & 15)])
+    }
+    result.unwrap(string.from_utf8(take dst))
+}
+
+fn signing_key() -> Secret {
+    // AWS's documentation example key, derived for scope with Python hmac.
+    let raw: Inline[u8, 32] =[219, 184, 147, 172, 192, 16, 150, 73, 24, 241, 253, 67, 58, 221, 135,
+        199, 14, 139, 13, 182, 190, 48, 193, 251, 234, 254, 250, 94, 198, 186, 131, 120]
+    let mut owned: Bytes = list.with_capacity(32)
+    for i in 0u64 .. 32 {
+        list.push(mut owned, raw[i])
+    }
+    result.unwrap(secret.seal(take owned, "mac"))
+}
+
+fn fixture(tasks: Tasks, seed: u64, choices: List[u64], dialect: u16) -> (Wire, Task[sim.Report],
+    Task[()]) {
+    let (take wire, _, take server, take driver) = wire_fixture(tasks, seed, choices, dialect,
+        list.new())
+    (take wire, take server, take driver)
+}
+
+fn wire_fixture(tasks: Tasks, seed: u64, choices: List[u64], dialect: u16, take holds: List[
+    sim.Hold]) -> (Wire, sim.Endpoint, Task[sim.Report], Task[()]) {
+    let address = net.localhost(8080)
+    let mut first = std.sim.net.new(std.sim.net.defaults())
+    let mut second = std.sim.net.new(std.sim.net.defaults())
+    let mut ips: List[Ip] = list.new()
+    list.push(mut ips, V4(127, 0, 0, 2))
+    std.sim.net.resolve_as(mut first, string.from(host_name), take ips)
+    let mut real_ips: List[Ip] = list.new()
+    list.push(mut real_ips, address.ip)
+    std.sim.net.resolve_as(mut second, string.from(host_name), take real_ips)
+    std.sim.net.handshake_as(mut second, string.from(host_name), Error(Certificate(NameMismatch)))
+    let mut faults: List[sim.Fault] = list.new()
+    list.push(mut faults, Clean)
+    list.push(mut faults, ResetBeforeBody)
+    list.push(mut faults, ResetAfterBody)
+    list.push(mut faults, Stall(100000))
+    list.push(mut faults, InternalError)
+    list.push(mut faults, SlowDown)
+    list.push(mut faults, CompleteError)
+    list.push(mut faults, Clean)
+    let mut words: List[u64] = list.with_capacity(2 * list.len(choices))
+    for choice in choices {
+        list.push(mut words, choice << 61)
+        list.push(mut words, seed)
+    }
+    let mut scripts: List[List[u64]] = list.new()
+    list.push(mut scripts, take words)
+    let plan = std.sim.world.plan_from(std.sim.world.Script(tail_seed: seed, streams: take scripts),
+        0)
+    let key = signing_key()
+    let verify = result.unwrap(secret.narrow(key, "verify"))
+    let config = sim.Config(address: address, cut: None, network: take first, after_resolve: Some(
+        take second), credential: string.from(access), signing_key: take verify,
+        faults: take faults, holds: take holds, exists_status: dialect, fragment_bytes: 64,
+        max_body: 65536)
+    let (world, time) = std.sim.world.new(seed, 0, 0)
+    let driver = task.spawn(tasks, bytes 65536, take world, live_clock)
+    let (endpoint, take server) = sim.start_service(tasks, take config, take plan, time, 131072,
+        8388608)
+    (Wire(network: sim.endpoint_network(endpoint), time: time, key: take key, address: address),
+        endpoint, take server, take driver)
+}
+
+fn header(name: String, value: String) -> std.http_client.Header {
+    std.http_client.Header(name: clone(name), value: Public(string.into_bytes(clone(value))))
+}
+
+fn wire_request(method: String, path: String, size: u64, metadata: List[Field], digest: String,
+    tag: String) -> std.http_client.Request {
+    let mut auth = string.from("AWS4-HMAC-SHA256 Credential=")
+    string.push(mut auth, access)
+    string.push(mut auth, ", SignedHeaders=host;x-amz-date")
+    for field in metadata {
+        if string.starts_with(field.name, "x-amz-") {
+            string.push(mut auth, ";")
+            string.push(mut auth, field.name)
+        }
+    }
+    string.push(mut auth, ", Signature=")
+    string.push(mut auth, tag)
+    let mut fields: List[std.http_client.Header] = list.new()
+    list.push(mut fields, header("Authorization", auth))
+    list.push(mut fields, header("x-amz-date", stamp))
+    list.push(mut fields, header("x-amz-content-sha256", digest))
+    for field in metadata {
+        list.push(mut fields, header(field.name, field.value))
+    }
+    std.http_client.Request(method: clone(method), target: clone(path), headers: take fields,
+        body: Fixed(size))
+}
+
+fn fetch_wire(w: Wire, req: std.http_client.Request, payload: Bytes, until: u64) -> Result[
+    WireReply, std.http_client.Error] waits {
+    let owned = std.http_client.dial(w.network, w.address, host_name, w.time, req, until)?
+    let mut conn = take owned
+    std.http_client.write(mut conn, payload)?
+    std.http_client.finish_request(mut conn, 65536)?
+    let (status, fields) = {
+        let head = std.http_client.head(conn)
+        let mut headers: Map[String, String] = map.new()
+        for i in 0u64 .. std.http_client.field_count(head) {
+            let (name, value) = option.unwrap(std.http_client.field_at(head, i))
+            let mut lower = result.unwrap(string.from_utf8(clone(name)))
+            string.make_ascii_lower(mut lower)
+            map.insert(mut headers, take lower, result.unwrap(string.from_utf8(clone(value))))
+        }
+        (std.http_client.status(head), take headers)
+    }
+    let mut data: Bytes = list.with_capacity(65537)
+    while std.http_client.read(mut conn, mut data)? != 0 {}
+    Ok(WireReply(status: status, fields: take fields, data: take data))
+}
+
+fn sequence(tape: String) -> List[u64] {
+    let raw = string.as_bytes(tape)
+    let mut out: List[u64] = list.with_capacity(list.len(raw))
+    for i in 0u64 .. list.len(raw) {
+        list.push(mut out, int.widen(raw[i] - b'0'))
+    }
+    take out
+}
+
+// Python hashlib/hmac oracle for the published AWS example key and scope.
+// The signed Content-SHA256 covers the payload without relying on the mock.
+@test
+fn signed_put_round_trip(tasks: Tasks) -> Result[(), ()] waits {
+    laws_support.holds(signed_put_round_trip_holds(tasks))
+}
+
+fn signed_put_round_trip_holds(tasks: Tasks) -> bool waits {
+    let (client, server, driver) = fixture(tasks, 31, sequence("0000"), 412)
+    let digest = "239f59ed55e737c77147cf55ad0c1b030b6d7ee748a7426952f9b852d5a935e5"
+    let tag = "28c9b4ca9ca564ce22d0066566ea8d04c33ca6e7053d740f7fef1b943fdf1d79"
+    let req = wire_request("PUT", "/signed", 7, list.new(), digest, tag)
+    let rejected = result.unwrap(fetch_wire(client, req, string.as_bytes("Payload"), 1000))
+    let accepted = result.unwrap(fetch_wire(client, req, string.as_bytes("payload"), 1000))
+    let read = wire_request("HEAD", "/signed", 0, list.new(),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "8c16dd84c91293ff063fec00b0d33f66eb539b757bf73041fac4fe05e586f5c2")
+    let head = result.unwrap(fetch_wire(client, read, string.as_bytes(""), 1000))
+    let observed = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    let object = map.get(observed.objects, "signed")
+    if let Some(saved) = object {
+        return rejected.status == 403 && accepted.status == 200 && head.status == 200 && list.len(
+            head.data) == 0 && observed.writes == 1 && saved.data == string.as_bytes("payload")
+    }
+    false
+}
+
+fn signed_request(w: Wire, method: String, path: String, fields: List[Field], payload: Bytes) ->
+    std.http_client.Request {
+    let mut signing: String = clone(method)
+    string.push(mut signing, "\n")
+    if let Some((base, query)) = string.split_once(path, "?") {
+        string.push(mut signing, base)
+        string.push(mut signing, "\n")
+        string.push(mut signing, query)
+    } else {
+        string.push(mut signing, path)
+        string.push(mut signing, "\n")
+    }
+    string.push(mut signing, "\nhost:s3.test\nx-amz-date:20130524T000000Z\n")
+    let mut names = string.from("host;x-amz-date")
+    for f in fields {
+        if string.starts_with(f.name, "x-amz-") {
+            string.push(mut names, ";")
+            string.push(mut names, f.name)
+            string.push(mut signing, f.name)
+            string.push(mut signing, ":")
+            string.push(mut signing, f.value)
+            string.push(mut signing, "\n")
+        }
+    }
+    string.push(mut signing, "\n")
+    string.push(mut signing, names)
+    string.push(mut signing, "\nUNSIGNED-PAYLOAD")
+    let mut message = string.from("AWS4-HMAC-SHA256\n")
+    string.push(mut message, stamp)
+    string.push(mut message, "\n")
+    string.push(mut message, scope)
+    string.push(mut message, "\n")
+    string.push(mut message, digest_text(sha256.hash(string.as_bytes(signing))))
+    let tag = result.unwrap(secret.hmac_sha256(w.key, string.as_bytes(message)))
+    wire_request(method, path, list.len(payload), fields, "UNSIGNED-PAYLOAD", digest_text(tag))
+}
+
+fn call(w: Wire, method: String, path: String, fields: List[Field], payload: String, until: u64) ->
+    Result[WireReply, std.http_client.Error] waits {
+    let data = string.as_bytes(payload)
+    fetch_wire(w, signed_request(w, method, path, fields, data), data, until)
+}
+
+fn plain(w: Wire, method: String, path: String, payload: String) -> WireReply waits {
+    result.unwrap(call(w, method, path, list.new(), payload, 1000000))
+}
+
+fn wire_semantics(tasks: Tasks) -> bool waits {
+    let (w, server, driver) = fixture(tasks, 17, sequence("00000000000"), 412)
+    let mut addresses: List[Ip] = list.with_capacity(1)
+    let until = At(w.time, 1000)
+    let first = result.unwrap(host.resolve(w.network, host_name, mut addresses, until))
+    let old = match addresses[0] {
+        V4(127, 0, 0, 2) => true,
+        _ => false
+    }
+    list.clear(mut addresses)
+    let second = result.unwrap(host.resolve(w.network, host_name, mut addresses, until))
+    let new_address = match addresses[0] {
+        V4(127, 0, 0, 1) => true,
+        _ => false
+    }
+    let req = signed_request(w, "HEAD", "/match", list.new(), string.as_bytes(""))
+    let tls_failed = match std.http_client.https(w.network, w.address, host_name, host_name, System,
+        w.time, req, 1000) {
+        Error(Connect(Tls(Certificate(NameMismatch)))) => true,
+        _ => false
+    }
+    let written = plain(w, "PUT", "/match", "old")
+    let mut fields: List[Field] = list.new()
+    add(mut fields, "if-match", "\"stale\"")
+    let stale = result.unwrap(call(w, "PUT", "/match", fields, "bad", 1000))
+    list.clear(mut fields)
+    add(mut fields, "if-match", header_value(written, "etag"))
+    let valid = result.unwrap(call(w, "PUT", "/match", fields, "new", 1000))
+    let before_delete = plain(w, "GET", "/match", "")
+    let deleted = plain(w, "DELETE", "/match", "")
+    let absent = plain(w, "HEAD", "/match", "")
+    let upload_id = begin_parts(w, "/abort", "dddddddddddddddddddddddddddddddd")
+    let body = first_part(w, "/abort", upload_id, "partial")
+    let path = complete_path("/abort", upload_id)
+    let aborted = plain(w, "DELETE", path, "")
+    let after_abort = plain(w, "POST", path, body)
+    let observed = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    first == 1 && second == 1 && old && new_address && tls_failed && written.status == 200 &&
+        stale.status == 412 && valid.status == 200 && before_delete.data == string.as_bytes(
+        "new") && deleted.status == 204 && absent.status == 404 && aborted.status == 204 &&
+        after_abort.status == 404 && observed.writes == 2 && map.len(observed.objects) == 0
+}
+
+fn add(mut fields: List[Field], name: String, value: String) {
+    list.push(mut fields, Field(name: clone(name), value: clone(value)))
+}
+
+fn header_value(response: WireReply, name: String) -> String {
+    if let Some(value) = map.get(response.fields, name) {
+        return clone(value)
+    }
+    string.from("")
+}
+
+fn xml_field(xml: String, start: String, stop: String) -> String {
+    let (_, rest) = option.unwrap(string.split_once(xml, start))
+    let (value, _) = option.unwrap(string.split_once(rest, stop))
+    clone(value)
+}
+
+fn join_path(first: String, second: String) -> String {
+    let mut joined: String = clone(first)
+    string.push(mut joined, second)
+    take joined
+}
+
+fn begin_parts(w: Wire, key: String, id: String) -> String waits {
+    let mut fields: List[Field] = list.new()
+    add(mut fields, "x-amz-meta-hirsel-put-id", id)
+    let init_path = join_path(key, "?uploads=")
+    let started = result.unwrap(call(w, "POST", init_path, fields, "", 1000000))
+    assert(started.status == 200)
+    let xml = result.unwrap(string.from_utf8(clone(started.data)))
+    xml_field(xml, "<UploadId>", "</UploadId>")
+}
+
+fn complete_path(key: String, upload: String) -> String {
+    let mut out = join_path(key, "?uploadId=")
+    string.push(mut out, upload)
+    take out
+}
+
+fn first_part(w: Wire, key: String, upload: String, payload: String) -> String waits {
+    let mut path = join_path(key, "?partNumber=1&uploadId=")
+    string.push(mut path, upload)
+    let saved = plain(w, "PUT", path, payload)
+    assert(saved.status == 200)
+    let mut xml = string.from("<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>")
+    string.push(mut xml, header_value(saved, "etag"))
+    string.push(mut xml, "</ETag></Part></CompleteMultipartUpload>")
+    take xml
+}
+
+type ManifestMode: key = Fenced | EarlyManifest | FirstGeneration | Unfenced
+
+type Progress {
+    acked: u64,
+    issued: u64
+}
+
+fn manifest_key(gen: u64) -> String {
+    let mut out = string.from("/MANIFEST-0000000000000000000")
+    string.push_u64(mut out, gen)
+    take out
+}
+
+fn pack_key(gen: u64) -> String {
+    let mut out = string.from("/p-")
+    string.push_u64(mut out, gen)
+    take out
+}
+
+fn issued_manifest(gen: u64) -> String {
+    let pack = pack_key(gen)
+    join_path("checkpoint=", pack)
+}
+
+fn publish_manifest(w: Wire, gen: u64) -> Result[WireReply, std.http_client.Error] waits {
+    let mut fields: List[Field] = list.new()
+    add(mut fields, "if-none-match", "*")
+    call(w, "PUT", manifest_key(gen), fields, issued_manifest(gen), 1000000)
+}
+
+fn competing_manifest(w: Wire, mode: ManifestMode) waits {
+    let mut fields: List[Field] = list.new()
+    if mode != Unfenced {
+        add(mut fields, "if-none-match", "*")
+    }
+    let retry = result.unwrap(call(w, "PUT", manifest_key(1), fields, "checkpoint=/p-unissued",
+        1000000))
+    assert(retry.status == 412 || retry.status == 200)
+}
+
+fn reference_writer(w: Wire, cut: u64, mode: ManifestMode) -> Progress waits {
+    let mut progress = Progress(acked: 0, issued: 0)
+    let mut step = 0u64
+    for gen in 1u64 .. 3 {
+        if step == cut {
+            return progress
+        }
+        let path = pack_key(gen)
+        let upload_id = begin_parts(w, path, "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
+        step += 1
+        if step == cut {
+            return progress
+        }
+        let xml = first_part(w, path, upload_id, path)
+        step += 1
+        if step == cut {
+            return progress
+        }
+        if mode != EarlyManifest {
+            let complete = plain(w, "POST", complete_path(path, upload_id), xml)
+            assert(complete.status == 200)
+        } else {
+            progress.issued = gen
+            let manifest = result.unwrap(publish_manifest(w, gen))
+            assert(manifest.status == 200)
+            progress.acked = gen
+        }
+        step += 1
+        if step == cut {
+            return progress
+        }
+        if mode == EarlyManifest {
+            let complete = plain(w, "POST", complete_path(path, upload_id), xml)
+            assert(complete.status == 200)
+        } else {
+            progress.issued = gen
+            if let Ok(response) = publish_manifest(w, gen) {
+                assert(response.status == 200)
+                progress.acked = gen
+            }
+        }
+        step += 1
+        if gen == 1 {
+            if step == cut {
+                return progress
+            }
+            competing_manifest(w, mode)
+            step += 1
+        }
+    }
+    progress
+}
+
+type Recovered {
+    gen: u64,
+    manifest: Bytes,
+    pack: Bytes
+}
+
+fn reference_recovery(w: Wire, mode: ManifestMode) -> Recovered waits {
+    let page = plain(w, "GET", "/?list-type=2&prefix=MANIFEST-", "")
+    let xml = result.unwrap(string.from_utf8(clone(page.data)))
+    let mut cursor = 0u64
+    let mut generation = 0u64
+    while let Some(at) = string.find(xml, cursor, "<Key>") {
+        let first = at + 5
+        let last = option.unwrap(string.find(xml, first, "</Key>"))
+        let gen_text = string.slice(xml, first + 9, last)
+        let parsed: Result[u64, ParseError] = int.parse(gen_text)
+        generation = result.unwrap(parsed)
+        cursor = last + 6
+        if mode == FirstGeneration {
+            break
+        }
+    }
+    if generation == 0 {
+        return Recovered(gen: 0, manifest: list.new(), pack: list.new())
+    }
+    let manifest_response = plain(w, "GET", manifest_key(generation), "")
+    let value = result.unwrap(string.from_utf8(clone(manifest_response.data)))
+    let (_, wanted) = option.unwrap(string.split_once(value, "checkpoint="))
+    let pack = plain(w, "GET", wanted, "")
+    let WireReply(data: take manifest, ..) = take manifest_response
+    let WireReply(data: take data, ..) = take pack
+    Recovered(gen: generation, manifest: take manifest, pack: take data)
+}
+
+fn recovery_case(tasks: Tasks, writer: fn(Wire, u64, ManifestMode) -> Progress waits, recover: fn(
+    Wire, ManifestMode) -> Recovered waits, cut: u64, octet: String, mode: ManifestMode) ->
+    bool waits {
+    let (w, server, clock_driver) = fixture(tasks, 55, sequence(octet), 412)
+    let progress = writer(w, cut, mode)
+    let recovered = recover(w, mode)
+    let stored = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take clock_driver))
+    let highest = if let Some(_) = map.get(stored.objects, "MANIFEST-00000000000000000002") {
+        2u64
+    } else if let Some(_) = map.get(stored.objects, "MANIFEST-00000000000000000001") {
+        1u64
+    } else {
+        0u64
+    }
+    if recovered.gen != highest || recovered.gen < progress.acked || recovered.gen >
+        progress.issued {
+        return false
+    }
+    if recovered.gen == 0 {
+        return true
+    }
+    if recovered.gen == 1 {
+        return recovered.manifest == string.as_bytes("checkpoint=/p-1") && recovered.pack ==
+            string.as_bytes("/p-1")
+    }
+    recovered.manifest == string.as_bytes("checkpoint=/p-2") && recovered.pack == string.as_bytes(
+        "/p-2")
+}
+
+fn l4(tasks: Tasks, writer: fn(Wire, u64, ManifestMode) -> Progress waits, recover: fn(Wire,
+    ManifestMode) -> Recovered waits, mode: ManifestMode) -> bool waits {
+    for cut in 0u64 .. 10 {
+        if !recovery_case(tasks, writer, recover, cut, "000000000000", mode) {
+            return false
+        }
+    }
+    // A kill after the second PUT loses its reply. The pre-body reset leaves
+    // the first generation authoritative. The post-body reset keeps generation 2.
+    recovery_case(tasks, writer, recover, 9, "000000001000", mode) && recovery_case(tasks, writer,
+        recover, 9, "000000002000", mode)
+}
+
+fn object_fixture(tasks: Tasks, seed: u64, tape: String, dialect: u16) -> (s3.Client, Clock, Task[
+    sim.Report], Task[()]) waits {
+    let address = net.localhost(8080)
+    let mut net_model = std.sim.net.new(std.sim.net.defaults())
+    let mut ips: List[Ip] = list.with_capacity(1)
+    list.push(mut ips, address.ip)
+    std.sim.net.resolve_as(mut net_model, string.from("bucket.s3.test"), take ips)
+    object_network_fixture(tasks, seed, tape, dialect, address, take net_model, None)
+}
+
+fn object_network_fixture(tasks: Tasks, seed: u64, tape: String, dialect: u16, address: Addr,
+    take net_model: std.sim.net.Network, cut: Option[sim.Cut]) -> (s3.Client, Clock, Task[
+    sim.Report], Task[()]) waits {
+    let (take client, time, _, take server, take driver) = object_service_fixture(tasks, seed, tape,
+        dialect, address, take net_model, cut, list.new())
+    (take client, time, take server, take driver)
+}
+
+fn object_service_fixture(tasks: Tasks, seed: u64, tape: String, dialect: u16, address: Addr,
+    take net_model: std.sim.net.Network, cut: Option[sim.Cut], take holds: List[sim.Hold]) -> (
+    s3.Client, Clock, sim.Endpoint, Task[sim.Report], Task[()]) waits {
+    let key = signing_key()
+    let verify = result.unwrap(secret.narrow(key, "verify"))
+    let mut faults: List[sim.Fault] = list.with_capacity(16)
+    list.push(mut faults, Clean)
+    list.push(mut faults, ResetBeforeBody)
+    list.push(mut faults, ResetAfterBody)
+    list.push(mut faults, Stall(100000))
+    list.push(mut faults, InternalError)
+    list.push(mut faults, CompleteError)
+    list.push(mut faults, CutResponse(2))
+    list.push(mut faults, RequireResume(2))
+    list.push(mut faults, MalformedComplete)
+    while list.len(faults) < 16 {
+        list.push(mut faults, Clean)
+    }
+    let mut words: List[u64] = list.with_capacity(2 * string.byte_len(tape))
+    for choice in sequence(tape) {
+        list.push(mut words, choice << 60)
+        list.push(mut words, seed)
+    }
+    let mut scripts: List[List[u64]] = list.with_capacity(1)
+    list.push(mut scripts, take words)
+    let plan = std.sim.world.plan_from(std.sim.world.Script(tail_seed: seed, streams: take scripts),
+        0)
+    let config = sim.Config(address, cut, network: take net_model, after_resolve: None,
+        credential: string.from(access), signing_key: take verify, faults: take faults,
+        holds: take holds, exists_status: dialect, fragment_bytes: 64, max_body: 65536)
+    let (world, time) = std.sim.world.new(seed, 0, 1369353600000)
+    let driver = task.spawn(tasks, bytes 65536, take world, live_clock)
+    let (endpoint, server_task) = sim.start_service(tasks, take config, take plan, time, 131072,
+        8388608)
+    let secret_bytes = string.into_bytes(string.from("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"))
+    let root = result.unwrap(secret.seal(take secret_bytes, "kdf"))
+    let bucket = s3.Bucket(endpoint: string.from("http://s3.test:8080"), aws_region: string.from(
+        "us-east-1"), bucket: string.from("bucket"), prefix: string.from(""), style: Virtual)
+    let credentials_set = cred.from_secret("AKIAIOSFODNN7EXAMPLE", take root, "")
+    let client = result.unwrap(s3.start_simulated(endpoint, tasks, take bucket,
+        take credentials_set, time, provide.random(seed), s3.LaneConfig(requested_lanes: 0,
+        lane_bytes: 1048576), 1000000000))
+    (take client, time, endpoint, take server_task, take driver)
+}
+
+@test
+fn object_peer_fallback(tasks: Tasks) -> Result[(), ()] waits {
+    laws_support.holds(object_peer_fallback_holds(tasks))
+}
+
+fn object_peer_fallback_holds(tasks: Tasks) -> bool waits {
+    let address = net.localhost(8080)
+    let spare = Addr(ip: V4(127, 0, 0, 2), port: 8080)
+    let mut network = std.sim.net.new(std.sim.net.defaults())
+    let mut ips: List[Ip] = list.with_capacity(5)
+    for peer in 1u64 .. 4 {
+        list.push(mut ips, net.from_v6_bits(0x20010db800000000, peer))
+    }
+    list.push(mut ips, address.ip)
+    list.push(mut ips, spare.ip)
+    std.sim.net.resolve_as(mut network, string.from("bucket.s3.test"), take ips)
+    let cut = Some(sim.Cut(after: 0xffffffffffffffff, apply: false, spare))
+    let (client, time, server, driver) = object_network_fixture(tasks, 44, "00000000", 412, address,
+        take network, cut)
+    let mut c = take client
+    let mut ok = true
+    for _ in 0u64 .. 3 {
+        let end = host.mono_ns(time) + OBJECT_END
+        let (stored, _) = s3.store(mut c, "fallback", string.into_bytes(string.from("payload")),
+            end)
+        let (fetched, data) = s3.fetch(mut c, "fallback", list.with_capacity(7), end)
+        if let (Ok(_), Ok(_)) = (take stored, take fetched) {
+            ok = ok && data == string.as_bytes("payload")
+        } else {
+            ok = false
+        }
+        host.sleep_until(time, host.mono_ns(time) + 5000000000)
+    }
+    let _ = take c
+    let seen = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    let mut failed: List[u64] = list.with_capacity(3)
+    let mut repeated = false
+    let mut reached = false
+    let mut trace = string.from("connects")
+    for (addr, at) in seen.connects {
+        let peer = match addr.ip {
+            V6(_, _, _, _, _, _, _, peer_word) => {
+                let peer: u64 = int.widen(peer_word)
+                for previous in failed {
+                    repeated = repeated || previous == peer
+                }
+                list.push(mut failed, peer)
+                peer
+            },
+            V4(_, _, _, _) => {
+                reached = true
+                if addr == address {
+                    4u64
+                } else {
+                    5u64
+                }
+            },
+        }
+        string.push(mut trace, " ")
+        string.push_uint(mut trace, peer, 10, 0, '0')
+        string.push(mut trace, "@")
+        string.push_uint(mut trace, at, 10, 0, '0')
+    }
+    if !ok || repeated || !reached || list.len(failed) == 0 {
+        fail(take trace)
+    }
+    true
+}
+
+fn has_saved(report: sim.Report, key: String, body: String) -> bool {
+    if let Some(value) = map.get(report.objects, key) {
+        return value.data == string.as_bytes(body)
+    }
+    false
+}
+
+@test
+fn typed_sim_endpoint(tasks: Tasks) -> Result[(), ()] waits {
+    laws_support.holds(typed_sim_endpoint_holds(tasks))
+}
+
+fn typed_sim_endpoint_holds(tasks: Tasks) -> bool waits {
+    let (client, _, server, driver) = object_fixture(tasks, 11, "00000000", 412)
+    let mut c = take client
+    let correct = s3.simulated(c) && !s3.endpoint_secure(c)
+    let (reply, _) = s3.store_if(mut c, "head", Absent, string.into_bytes(string.from("first")),
+        OBJECT_END)
+    let _ = take c
+    let observed = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    let Ok(Applied(_)) = reply else {
+        return false
+    }
+    correct && observed.writes == 1 && has_saved(observed, "head", "first")
+}
+
+fn created(value: Result[s3.Created, s3.Error], size: u64) -> bool {
+    if let Ok(Created(info)) = value {
+        return info.size == size && info.put_id != None
+    }
+    false
+}
+
+fn exists(value: Result[s3.Created, s3.Error]) -> bool {
+    if let Ok(Exists) = value {
+        return true
+    }
+    false
+}
+
+const OBJECT_END: u64 = 10000000000
+
+fn object_l1(tasks: Tasks) -> bool waits {
+    // Lose the conditional PUT reply. The first Complete returns HTTP 200
+    // with an error body. Lose the reply to the successful retry as well.
+    let (client, _, server, driver) = object_fixture(tasks, 11, "200005080200", 412)
+    let mut c = take client
+    let (one, _) = s3.store_no_clobber(mut c, "one", string.into_bytes(string.from("one")),
+        OBJECT_END)
+    let mut uploaded = result.unwrap(s3.upload(mut c, "multi", NoClobber, OBJECT_END))
+    let mut bodies: List[Bytes] = list.with_capacity(2)
+    list.push(mut bodies, string.into_bytes(string.from("two")))
+    list.push(mut bodies, string.into_bytes(string.from("three")))
+    let (written, returned) = s3.parts(mut c, mut uploaded, take bodies, OBJECT_END)
+    result.unwrap(take written)
+    let complete = s3.complete(mut c, take uploaded, OBJECT_END)
+    let (duplicate, _) = s3.store_no_clobber(mut c, "one", string.into_bytes(string.from("other")),
+        OBJECT_END)
+    let _ = take c
+    let observed = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    created(one, 3) && created(complete, 8) && exists(duplicate) && returned[0] == string.as_bytes(
+        "two") && returned[1] == string.as_bytes("three") && observed.writes == 2 && has_saved(
+        observed, "one", "one") && has_saved(observed, "multi", "twothree")
+}
+
+fn object_l2(tasks: Tasks, dialect: u16) -> bool waits {
+    let (client, _, server, driver) = object_fixture(tasks, 22, "200101000", dialect)
+    let mut c = take client
+    let (own, _) = s3.store_no_clobber(mut c, "own", string.into_bytes(string.from("ours")),
+        OBJECT_END)
+    let (winner, _) = s3.store(mut c, "race", string.into_bytes(string.from("theirs")), OBJECT_END)
+    let (race, _) = s3.store_no_clobber(mut c, "race", string.into_bytes(string.from("late")),
+        OBJECT_END)
+    let (absent, _) = s3.store_no_clobber(mut c, "absent", string.into_bytes(string.from("retry")),
+        OBJECT_END)
+    let (duplicate, _) = s3.store_no_clobber(mut c, "race", string.into_bytes(string.from(
+        "duplicate")), OBJECT_END)
+    let _ = take c
+    let observed = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    result.unwrap(take winner).size == 6 && created(own, 4) && exists(race) && created(absent, 5) &&
+        exists(duplicate) && observed.writes == 3 && has_saved(observed, "own", "ours") &&
+        has_saved(observed, "race", "theirs") && has_saved(observed, "absent", "retry")
+}
+
+fn object_l3(tasks: Tasks) -> bool waits {
+    let (client, _, server, driver) = object_fixture(tasks, 33, "40404040400", 412)
+    let mut c = take client
+    let (bounded, _) = s3.store_no_clobber(mut c, "never", string.into_bytes(string.from("data")),
+        OBJECT_END)
+    let _ = take c
+    let observed = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    if let Error(Retriable(Status(500, _))) = bounded {
+        if observed.attempts != 10 || observed.writes != 0 {
+            return false
+        }
+    } else {
+        return false
+    }
+    let (stall_client, now, stall_server, stall_driver) = object_fixture(tasks, 34, "3", 412)
+    let mut slow = take stall_client
+    let (due, _) = s3.store_no_clobber(mut slow, "slow", string.into_bytes(string.from(
+        "committed")), 91)
+    let finished_at = host.mono_ns(now)
+    let _ = take slow
+    let stalled = result.unwrap(task.join(take stall_server))
+    result.unwrap(task.join(take stall_driver))
+    if let Error(Uncertain(Deadline)) = due {
+        return finished_at == 91 && stalled.attempts == 1 && stalled.withdrawn == 1 && has_saved(
+            stalled, "slow", "committed")
+    }
+    false
+}
+
+fn jitter_clock(tasks: Tasks, seed: u64) -> u64 waits {
+    let (client, time, server, driver) = object_fixture(tasks, seed, "404040400", 412)
+    let mut c = take client
+    let (made, _) = s3.store_no_clobber(mut c, "jitter", string.into_bytes(string.from("data")),
+        OBJECT_END)
+    let finished = host.mono_ns(time)
+    let _ = take c
+    let observed = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    assert(created(made, 4))
+    assert(observed.attempts == 9)
+    assert(observed.writes == 1)
+    finished
+}
+
+fn object_l5(tasks: Tasks) -> bool waits {
+    let before = jitter_clock(tasks, 44)
+    let same = jitter_clock(tasks, 44)
+    let other = jitter_clock(tasks, 45)
+    before == same && before != other
+}
+
+fn object_ranges(tasks: Tasks) -> bool waits {
+    let (client, _, server, driver) = object_fixture(tasks, 55, "067000", 412)
+    let mut c = take client
+    let (stored, _) = s3.store(mut c, "one", string.into_bytes(string.from("payload")), OBJECT_END)
+    let meta = result.unwrap(take stored)
+    let dst: Bytes = list.with_capacity(7)
+    let (fetched, got) = s3.fetch(mut c, "one", take dst, OBJECT_END)
+    assert(result.unwrap(take fetched).etag == meta.etag)
+    assert(got == string.as_bytes("payload"))
+    let too_small: Bytes = list.with_capacity(2)
+    let (refused, short) = s3.fetch(mut c, "one", take too_small, OBJECT_END)
+    if let Error(TooLarge) = refused {
+        assert(list.len(short) == 0)
+    } else {
+        fail("GET did not recognize insufficient capacity")
+    }
+    let mut entries: List[s3.Entry] = list.with_capacity(1)
+    let page = result.unwrap(s3.list(mut c, mut entries, "", "", OBJECT_END))
+    let _ = take c
+    let seen = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    let mut name = string.new()
+    if list.len(entries) == 1 {
+        s3.push_key(mut name, entries[0].key)
+    }
+    seen.writes == 1 && seen.attempts == 5 && list.len(entries) == 1 && name == "one" &&
+        !page.truncated
+}
+
+@test
+fn s3_client_laws(tasks: Tasks) -> Result[(), ()] waits {
+    laws_support.holds(s3_client_laws_holds(tasks))
+}
+
+fn s3_client_laws_holds(tasks: Tasks) -> bool waits {
+    assert(wire_semantics(tasks))
+    assert(object_ranges(tasks))
+    assert(object_l1(tasks))
+    assert(object_l2(tasks, 412))
+    assert(object_l2(tasks, 304))
+    assert(object_l3(tasks))
+    assert(l4(tasks, reference_writer, reference_recovery, Fenced))
+    assert(!l4(tasks, reference_writer, reference_recovery, EarlyManifest))
+    assert(!l4(tasks, reference_writer, reference_recovery, FirstGeneration))
+    assert(!l4(tasks, reference_writer, reference_recovery, Unfenced))
+    assert(object_l5(tasks))
+    true
+}
+
+// The caller gets the bytes back on a lost reply. Repeating the original
+// precondition reports the mismatch so the caller can inspect the register.
+@test
+fn conditional_head_put(tasks: Tasks) -> Result[(), ()] waits {
+    laws_support.holds(conditional_head_put_holds(tasks))
+}
+
+fn conditional_head_put_holds(tasks: Tasks) -> bool waits {
+    let (client, _, server, driver) = object_fixture(tasks, 11, "02000000", 412)
+    let mut c = take client
+    let (initial, _) = s3.store_if(mut c, "head", Absent, string.into_bytes(string.from("first")),
+        OBJECT_END)
+    let Ok(Applied(first)) = initial else {
+        fail("head create was refused")
+    }
+    let second = string.as_bytes("second")
+    let (lost, take returned) = s3.store_if(mut c, "head", Match(first.etag), clone(second),
+        OBJECT_END)
+    let intact = returned == second
+    let (repeated, _) = s3.store_if(mut c, "head", Match(first.etag), take returned, OBJECT_END)
+    let (fetched, take current) = s3.fetch(mut c, "head", list.with_capacity(16), OBJECT_END)
+    let meta = result.unwrap(take fetched)
+    let (duplicate, _) = s3.store_if(mut c, "head", Absent, string.into_bytes(string.from(
+        "duplicate")), OBJECT_END)
+    let (stale, _) = s3.store_if(mut c, "head", Match(first.etag), string.into_bytes(string.from(
+        "stale")), OBJECT_END)
+    let (last, _) = s3.store_if(mut c, "head", Match(meta.etag), string.into_bytes(string.from(
+        "third")), OBJECT_END)
+    let _ = take c
+    let observed = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    match (lost, repeated, duplicate, stale, last) {
+        (Error(Uncertain(_)), Ok(Mismatch), Ok(Mismatch), Ok(Mismatch), Ok(Applied(_))) => {
+            intact && current == second && observed.writes == 3 && has_saved(observed, "head",
+                "third")
+        },
+        _ => false,
+    }
+}
+
+fn object_register_worker(take requests: s3.Requests) -> bool waits {
+    let mut c = s3.attach(take requests, None)
+    let location = result.unwrap(s3.bucket_location(mut c, OBJECT_END))
+    let (initial, _) = s3.store_if(mut c, "head", Absent, string.into_bytes(string.from("first")),
+        OBJECT_END)
+    let Ok(Applied(meta)) = initial else {
+        return false
+    }
+    let (unchanged, take data) = s3.fetch_if_changed(mut c, "head", meta.etag, list.with_capacity(
+        16), OBJECT_END)
+    let Ok(None) = unchanged else {
+        return false
+    }
+    let intact = list.len(data) == 0
+    let (updated, _) = s3.store_if(mut c, "head", Match(meta.etag), string.into_bytes(string.from(
+        "next")), OBJECT_END)
+    let Ok(Applied(next)) = updated else {
+        return false
+    }
+    let (changed, take current) = s3.fetch_if_changed(mut c, "head", meta.etag, take data,
+        OBJECT_END)
+    let Ok(Some(observed)) = changed else {
+        return false
+    }
+    location == "global" && intact && observed.etag == next.etag && current == string.as_bytes(
+        "next")
+}
+
+type HeldWire: send {
+    wire: Wire,
+    path: String
+}
+
+fn put_held(take w: HeldWire) -> Option[u16] waits {
+    s3_call(w.wire, "PUT", w.path)
+}
+
+fn s3_call(w: Wire, method: String, path: String) -> Option[u16] waits {
+    let payload = string.as_bytes(if method == "PUT" {
+        "payload"
+    } else {
+        ""
+    })
+    let req = signed_request(w, method, path, list.new(), payload)
+    match fetch_wire(w, req, payload, 1000000000) {
+        Ok(reply) => Some(reply.status),
+        Error(_) => None,
+    }
+}
+
+fn held_wire(wire: Wire, path: String) -> HeldWire {
+    HeldWire(wire: Wire(network: wire.network, time: wire.time, key: secret.share(wire.key),
+        address: wire.address), path: string.from(path))
+}
+
+@test
+fn held_requests(tasks: Tasks) -> Result[(), ()] waits {
+    laws_support.holds(held_requests_holds(tasks))
+}
+
+fn held_requests_holds(tasks: Tasks) -> bool waits {
+    let mut holds: List[sim.Hold] = list.new()
+    list.push(mut holds, sim.Hold(method: "PUT", key: "head", from: 1, count: 1, until: Requested(
+        "GET", "mark", 1), then: Apply))
+    list.push(mut holds, sim.Hold(method: "PUT", key: "drop", from: 1, count: 1, until: Applied(
+        "PUT", "head", 1), then: Drop))
+    list.push(mut holds, sim.Hold(method: "PUT", key: "timed", from: 1, count: 1, until: At(
+        50000000), then: ApplyLoseReply))
+    let (take wire, endpoint, take server, take driver) = wire_fixture(tasks, 31, sequence(
+        "000000000000"), 412, take holds)
+    let parked = task.spawn(tasks, bytes 1048576, held_wire(wire, "/head"), put_held)
+    result.unwrap(sim.requested(endpoint, "PUT", "head", 1))
+    let hidden = s3_call(wire, "GET", "/head")
+    let discarded = task.spawn(tasks, bytes 1048576, held_wire(wire, "/drop"), put_held)
+    result.unwrap(sim.requested(endpoint, "PUT", "drop", 1))
+    let marker = s3_call(wire, "GET", "/mark")
+    let completed = result.unwrap(task.join(take parked))
+    let lost = result.unwrap(task.join(take discarded))
+    let timed = s3_call(wire, "PUT", "/timed")
+    let observed = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    if hidden != Some(404) || marker != Some(404) || completed != Some(200) || lost != None ||
+        timed != None {
+        return false
+    }
+    if !has_saved(observed, "head", "payload") || map.contains(observed.objects, "drop") ||
+        !has_saved(observed, "timed", "payload") || list.len(observed.requests) != 4 || list.len(
+        observed.head_writes) != 1 {
+        return false
+    }
+    let history = view observed.requests
+    history[0].method == "GET" && history[0].key == "head" && history[0].status == 404 &&
+        !history[0].applied && history[1].request == observed.head_writes[0].request &&
+        history[1].applied && history[2].key == "mark" && history[3].key == "timed" &&
+        history[3].at_ns == 50000000
+}
+
+@test
+fn object_register_reads_on_worker(tasks: Tasks) -> Result[(), ()] waits {
+    laws_support.holds(object_register_reads_on_worker_holds(tasks))
+}
+
+fn object_register_reads_on_worker_holds(tasks: Tasks) -> bool waits {
+    let (client, _, server, driver) = object_fixture(tasks, 11, "00000000", 412)
+    let (take requests, take workers) = s3.split(take client)
+    let held = task.spawn(tasks, bytes 1048576, take requests, object_register_worker)
+    let passed = result.unwrap(task.join(take held))
+    let _ = take workers
+    let observed = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    passed && observed.writes == 2 && has_saved(observed, "head", "next")
+}
+
+fn node_wire(wire: Wire, port: u16) -> Wire {
+    Wire(network: wire.network, time: wire.time, key: secret.share(wire.key),
+        address: net.localhost(port))
+}
+
+@test
+fn node_cut_from_bucket(tasks: Tasks) -> Result[(), ()] waits {
+    laws_support.holds(node_cut_from_bucket_holds(tasks))
+}
+
+fn node_cut_from_bucket_holds(tasks: Tasks) -> bool waits {
+    let (take wire, _, take server, take driver) = wire_fixture(tasks, 41, sequence("00000000"),
+        412, list.new())
+    let a = node_wire(wire, 8081)
+    let b = node_wire(wire, 8082)
+    result.unwrap(sim_node.join(a.network, a.address))
+    result.unwrap(sim_node.join(b.network, b.address))
+    let before = s3_call(a, "PUT", "/a")
+    result.unwrap(sim_node.cut(a.network, a.address))
+    let written = s3_call(b, "PUT", "/b")
+    let seen = s3_call(b, "GET", "/b")
+    let refused = s3_call(a, "GET", "/a")
+    let elsewhere = s3_call(b, "GET", "/a")
+    let observed = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    before == Some(200) && written == Some(200) && seen == Some(200) && refused == None &&
+        elsewhere == Some(200) && has_saved(observed, "b", "payload")
+}
+
+fn put_on_node(take w: HeldWire) waits {
+    let _ = put_held(take w)
+}
+
+@test
+fn crash_drops_in_flight_put(tasks: Tasks) -> Result[(), ()] waits {
+    laws_support.holds(crash_drops_in_flight_put_holds(tasks))
+}
+
+fn crash_drops_in_flight_put_holds(tasks: Tasks) -> bool waits {
+    let mut holds: List[sim.Hold] = list.new()
+    list.push(mut holds, sim.Hold(method: "PUT", key: "a", from: 1, count: 1, until: Requested(
+        "PUT", "b", 1), then: Apply))
+    let (take wire, endpoint, take server, take driver) = wire_fixture(tasks, 43, sequence(
+        "00000000"), 412, take holds)
+    let a = node_wire(wire, 8081)
+    let b = node_wire(wire, 8082)
+    result.unwrap(sim_node.join(a.network, a.address))
+    result.unwrap(sim_node.join(b.network, b.address))
+    let mut node = std.sim.node.node()
+    std.sim.node.runs(mut node, task.spawn(tasks, bytes 1048576, HeldWire(wire: node_wire(a, 8081),
+        path: string.from("/a")), put_on_node))
+    result.unwrap(sim.requested(endpoint, "PUT", "a", 1))
+    // The node's bucket link is cut before its tasks stop, as sim.node cuts
+    // its own links first.
+    let cut = sim_node.cut(a.network, a.address)
+    let crashed = match (cut, std.sim.node.crash(take node)) {
+        (Ok(()), Ok(())) => true,
+        _ => false,
+    }
+    let written = s3_call(b, "PUT", "/b")
+    let missing = s3_call(b, "GET", "/a")
+    let seen = s3_call(b, "GET", "/b")
+    let observed = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    crashed && written == Some(200) && missing == Some(404) && seen == Some(200) && !map.contains(
+        observed.objects, "a") && has_saved(observed, "b", "payload")
+}
+
+type StaleReplyChild: send {
+    requests: s3.Requests,
+    out: Sender[Bytes]
+}
+
+// The cleanup a cancelled call leaves behind: a finalizer that reads "b" on
+// the same client and reports the bytes it was answered with.
+resource type ReadsAfterCancel grant bytes 65536 {
+    client: s3.Client,
+    out: Sender[Bytes]
+} drop(old) {
+    let (_, take seen) = s3.fetch(mut old.client, "b", list.with_capacity(16), OBJECT_END)
+    let _ = channel.try_send(old.out, take seen)
+}
+
+fn stale_reply_child(take input: StaleReplyChild) waits {
+    let StaleReplyChild(requests: take requests, out: take out) = take input
+    let mut reader = result.unwrap(ReadsAfterCancel(client: s3.attach(take requests, None),
+        out: take out))
+    let _ = s3.fetch(mut reader.client, "a", list.with_capacity(16), OBJECT_END)
+    fail("the held GET of a returned before its cancellation")
+}
+
+// A reply belongs to the call that issued its request. The child's GET of "a"
+// is held until the service sees the GET of "b", and "b" is held until 2 s, so
+// a's reply is ready first. The child is cancelled while its GET of "a" waits,
+// and its finalizer then reads "b" on the same client; it must be answered with
+// b's bytes, never with the cancelled call's reply.
+@test
+fn cancelled_call_keeps_its_reply(tasks: Tasks) -> Result[(), ()] waits {
+    laws_support.holds(cancelled_call_keeps_its_reply_holds(tasks))
+}
+
+fn cancelled_call_keeps_its_reply_holds(tasks: Tasks) -> bool waits {
+    let address = net.localhost(8080)
+    let mut net_model = std.sim.net.new(std.sim.net.defaults())
+    let mut ips: List[Ip] = list.with_capacity(1)
+    list.push(mut ips, address.ip)
+    std.sim.net.resolve_as(mut net_model, string.from("bucket.s3.test"), take ips)
+    let mut holds: List[sim.Hold] = list.with_capacity(2)
+    list.push(mut holds, sim.Hold(method: "GET", key: "a", from: 1, count: 1, until: Requested(
+        "GET", "b", 1), then: Apply))
+    list.push(mut holds, sim.Hold(method: "GET", key: "b", from: 1, count: 1, until: At(2000000000),
+        then: Apply))
+    let (client, _, endpoint, server, driver) = object_service_fixture(tasks, 47,
+        "0000000000000000", 412, address, take net_model, None, take holds)
+    let mut c = take client
+    let (wrote_a, _) = s3.store(mut c, "a", string.into_bytes(string.from("alpha")), OBJECT_END)
+    let (wrote_b, _) = s3.store(mut c, "b", string.into_bytes(string.from("bravo")), OBJECT_END)
+    let (take requests, take workers) = s3.split(take c)
+    let (out, seen): (Sender[Bytes], Receiver[Bytes]) = channel.new(1)
+    let mut running = task.spawn(tasks, bytes 1048576, StaleReplyChild(requests: take requests,
+        out: take out), stale_reply_child)
+    result.unwrap(sim.requested(endpoint, "GET", "a", 1))
+    task.cancel(mut running)
+    let _ = task.join(take running)
+    let answered = channel.receive(seen)
+    let _ = take workers
+    let _ = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    let (Ok(_), Ok(_)) = (wrote_a, wrote_b) else {
+        fail("the fixture could not store a and b")
+    }
+    let Ok(got) = answered else {
+        fail("the finalizer's read of b sent no bytes")
+    }
+    assert(got != string.as_bytes("alpha"))
+    got == string.as_bytes("bravo")
+}

@@ -1,0 +1,120 @@
+type Error = s3.Error
+
+pub fn xml_field(data: String, tag: String) -> Option[View[String]] in data {
+    let mut opening = string.from("<")
+    string.push(mut opening, tag)
+    string.push_char(mut opening, '>')
+    let mut closing = string.from("</")
+    string.push(mut closing, tag)
+    string.push_char(mut closing, '>')
+    xml_content(data, opening, closing)
+}
+
+pub fn xml_content(data: String, opening: String, closing: String) -> Option[View[String]] in data {
+    let Some(first) = string.find(data, 0, opening) else {
+        return None
+    }
+    let begin_at = first + string.byte_len(opening)
+    let Some(end) = string.find(data, begin_at, closing) else {
+        return None
+    }
+    Some(string.slice(data, begin_at, end))
+}
+
+/// Appends `data` with its XML entities decoded. A malformed entity is
+/// `Fatal(Malformed)` and leaves `out` at its entry length.
+/// Alloc: growth of `out` by at most `string.byte_len(data)`, reserved before the first write.
+pub fn decode_xml(mut out: String, data: String) -> Result[(), Error] {
+    let entry = string.byte_len(out)
+    string.reserve(mut out, string.byte_len(data))
+    let decoded = decode_entities(mut out, data)
+    if let Error(_) = decoded {
+        string.truncate(mut out, entry)
+    }
+    decoded
+}
+
+fn decode_entities(mut out: String, data: String) -> Result[(), Error] {
+    let mut at = 0u64
+    loop {
+        let Some(amp) = string.find(data, at, "&") else {
+            string.push(mut out, string.slice(data, at, string.byte_len(data)))
+            return Ok(())
+        }
+        string.push(mut out, string.slice(data, at, amp))
+        let Some(end) = string.find(data, amp + 1, ";") else {
+            return Error(Fatal(Malformed))
+        }
+        let name = string.slice(data, amp + 1, end)
+        let c = if name == "amp" {
+            '&'
+        } else if name == "lt" {
+            '<'
+        } else if name == "gt" {
+            '>'
+        } else if name == "quot" {
+            '"'
+        } else if name == "apos" {
+            '\''
+        } else {
+            let octets = string.as_bytes(name)
+            let (begin_at, radix) = if string.starts_with(name, "#x") {
+                (2u64, 16u32)
+            } else if string.starts_with(name, "#") {
+                (1u64, 10u32)
+            } else {
+                return Error(Fatal(Malformed))
+            }
+            if begin_at >= list.len(octets) {
+                return Error(Fatal(Malformed))
+            }
+            let scalar = match int.parse_uint(string.slice(name, begin_at, list.len(octets)),
+                radix) {
+                Ok(n) => n,
+                Error(_) => return Error(Fatal(Malformed)),
+            }
+            if scalar > 0x10ffff {
+                return Error(Fatal(Malformed))
+            }
+            let Some(ch) = char.from_u32(int.narrow(scalar)) else {
+                return Error(Fatal(Malformed))
+            }
+            ch
+        }
+        string.push_char(mut out, c)
+        at = end + 1
+    }
+}
+
+pub fn fragment(b: Bytes, begin_at: u64, needle: Bytes) -> Option[u64] {
+    if list.len(needle) > list.len(b) {
+        return None
+    }
+    let end = list.len(b) - list.len(needle)
+    for i in begin_at .. end + 1 {
+        if list.slice(b, i, i + list.len(needle)) == needle {
+            return Some(i)
+        }
+    }
+    None
+}
+
+/// The decoded text of a GetBucketLocation body's LocationConstraint.
+pkg fn location_setting(text: String) -> Result[String, s3.Error] {
+    let Some(at) = string.find(text, 0, "<LocationConstraint") else {
+        return Error(Fatal(Malformed))
+    }
+    let suffix = at + string.byte_len("<LocationConstraint")
+    let Some(close) = string.find(text, suffix, ">") else {
+        return Error(Fatal(Malformed))
+    }
+    if suffix != close && !string.starts_with(string.slice(text, suffix, close), " ") {
+        return Error(Fatal(Malformed))
+    }
+    let Some(end) = string.find(text, close + 1, "</LocationConstraint>") else {
+        return Error(Fatal(Malformed))
+    }
+    let mut value = string.new()
+    decode_xml(mut value, string.slice(text, close + 1, end))?
+    Ok(take value)
+}

@@ -1,0 +1,18 @@
+pkg_v1.Package(
+    name: "hirsel.ai/s3",
+    version: "1.0.0",
+    min_hirsel: "0.4.4",
+    description: Some("Amazon S3 client with AWS Signature Version 4, conditional writes, multipart uploads, ranged reads, an object route over HTTP, and a simulated S3 bucket for laws."),
+    charge: ChargeV1,
+    sources: [("client.hirsel", "s3"), ("wire_request.hirsel", "wire_request"),
+        ("xml_reply.hirsel", "xml_reply"), ("range_reads.hirsel", "range_reads"),
+        ("sigv4.hirsel", "sigv4"), ("serve.hirsel", "serve"), ("sim.hirsel", "sim"),
+        ("sim_wire.hirsel", "sim_wire"), ("sim_node.hirsel", "sim_node"),
+        ("sim_history.hirsel", "sim_history"), ("bucket.hirsel", "bucket")],
+    dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
+    tests: Some(Tests(sources: [("tests/support.hirsel", "laws_support"),
+        ("tests/batches.hirsel", "s3"), ("tests/credentials.hirsel", "s3"),
+        ("tests/sigv4.hirsel", "laws_sigv4"), ("tests/sim.hirsel", "laws_sim"),
+        ("tests/serve.hirsel", "laws_serve")], root_limit: Some(536870912), grants: [Tasks],
+        runs: [])),
+)
