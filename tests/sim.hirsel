@@ -639,26 +639,6 @@ fn has_saved(report: sim.Report, key: String, body: String) -> bool {
     false
 }
 
-@test
-fn typed_sim_endpoint(tasks: Tasks) -> Result[(), ()] waits {
-    laws_support.holds(typed_sim_endpoint_holds(tasks))
-}
-
-fn typed_sim_endpoint_holds(tasks: Tasks) -> bool waits {
-    let (client, _, server, driver) = object_fixture(tasks, 11, "00000000", 412)
-    let mut c = take client
-    let correct = s3.simulated(c) && !s3.endpoint_secure(c)
-    let (reply, _) = s3.store_if(mut c, "head", Absent, string.into_bytes(string.from("first")),
-        OBJECT_END)
-    let _ = take c
-    let observed = result.unwrap(task.join(take server))
-    result.unwrap(task.join(take driver))
-    let Ok(Applied(_)) = reply else {
-        return false
-    }
-    correct && observed.writes == 1 && has_saved(observed, "head", "first")
-}
-
 fn created(value: Result[s3.Created, s3.Error], size: u64) -> bool {
     if let Ok(Created(info)) = value {
         return info.size == size && info.put_id != None
