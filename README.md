@@ -5,7 +5,7 @@ An Amazon S3 client for Hirsel. The package is `hirsel.ai/s3@1`. It depends on `
 It provides:
 
 - a laned client with conditional writes, multipart uploads, ranged and resumed reads, listings and request counters (`s3`);
-- AWS Signature Version 4 signing and presigned URLs (`s3.sigv4`);
+- AWS Signature Version 4 signing through [`hirsel.ai/aws_sigv4`](https://github.com/hirsel-lang/aws_sigv4);
 - an HTTP route that relays one stored object under RFC 9110 range rules (`s3.serve`);
 - a simulated S3 service, simulated nodes and a ready bucket for laws (`s3.sim`, `s3.sim_node`, `s3.bucket`).
 

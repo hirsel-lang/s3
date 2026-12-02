@@ -201,8 +201,8 @@ fn endpoint(bucket: Bucket, take trust: Trust) -> Result[Endpoint, Error] {
     }
     // A plain-http path-style endpoint at an IPv4 loopback literal is the
     // loopback simulator (STORE §12.2): every answer must carry its proof.
-    let loopback = !secure && bucket.style == Path && loopback_v4(string.from(string.slice(
-        bucket.endpoint, host.start, host.end)))
+    let loopback = !secure && bucket.style == Path && loopback_v4(
+        string.from(string.slice(bucket.endpoint, host.start, host.end)))
     let mut name = string.from("")
     if bucket.style == Virtual {
         string.push(mut name, bucket.bucket)
@@ -324,8 +324,8 @@ fn value_buffer(mut slots: List[Bytes], index: u64) -> Bytes {
 }
 
 fn set_header(mut headers: List[std.http_client.Header], index: u64, take value: Bytes) {
-    list.push(mut headers, std.http_client.Header(name: wire_request.field_name(index),
-        value: Public(take value)))
+    list.push(mut headers,
+        std.http_client.Header(name: wire_request.field_name(index), value: Public(take value)))
 }
 
 fn copy_header(mut headers: List[std.http_client.Header], mut slots: List[Bytes], index: u64,
@@ -363,7 +363,7 @@ fn reclaim_request(mut w: WireBuffers, take req: std.http_client.Request) noallo
     reclaim_headers(mut w, take sent)
 }
 
-fn signed_request(mut job: Job, op: Operation, server: Endpoint, keys: sigv4.SigningKeys,
+fn signed_request(mut job: Job, op: Operation, server: Endpoint, keys: aws_sigv4.SigningKeys,
     access_key: String, token: String, clock: Clock, skew: i64, crc: Option[u32], from: u64,
     to: u64, tag: ETag, mut w: WireBuffers) -> Result[std.http_client.Request, Error] {
     let now = host.wall_ms(clock)
@@ -374,7 +374,7 @@ fn signed_request(mut job: Job, op: Operation, server: Endpoint, keys: sigv4.Sig
     }
     let mut headers = replace(mut w.headers, list.new())
     let mut date = value_buffer(mut w.values, DATE_FIELD)
-    if let Error(_) = sigv4.write_date(mut date, timestamp) {
+    if let Error(_) = aws_sigv4.write_date(mut date, timestamp) {
         let _ = list.set(mut w.values, DATE_FIELD, take date)
         w.headers = take headers
         return Error(Fatal(Malformed))
@@ -449,16 +449,16 @@ fn signed_request(mut job: Job, op: Operation, server: Endpoint, keys: sigv4.Sig
     } else {
         replace(mut job.query, string.new())
     }
-    let signed = sigv4.Request(method: wire_request.method(op), uri: take uri_path,
+    let signed = aws_sigv4.Request(method: wire_request.method(op), uri: take uri_path,
         query: take query, headers: take headers, payload: if !server.secure && valid_crc {
         Plaintext
     } else {
         Tls
     })
     let mut authorization = value_buffer(mut w.values, AUTH_FIELD)
-    let authorized = sigv4.authorize(keys, mut authorization, mut w.signing, now, timestamp,
+    let authorized = aws_sigv4.authorize(keys, mut authorization, mut w.signing, now, timestamp,
         access_key, signed)
-    let sigv4.Request(headers: take signed_fields, uri: take restored_path,
+    let aws_sigv4.Request(headers: take signed_fields, uri: take restored_path,
         query: take restored_query, ..) = take signed
     job.path = take restored_path
     if op != S3Head {
@@ -510,8 +510,8 @@ fn failure(phase: Phase, e: std.http_client.Error) -> Exchange noalloc {
         NoSpace => Invalid(Fatal(take reason)),
         UnsupportedSwitch => Invalid(Fatal(take reason)),
         TooLarge => Invalid(TooLarge),
-        _ => Refused(Failure(phase, reason: take reason, status: 0, code: list.new(),
-            server_time: None)),
+        _ => Refused(
+            Failure(phase, reason: take reason, status: 0, code: list.new(), server_time: None)),
     }
 }
 
@@ -673,8 +673,8 @@ fn listing(mut c: std.http_client.Connection, prefix: String, limit: u32, mut en
                     if self_closing {
                         return Invalid(Fatal(Malformed))
                     }
-                    let close_result = xml_reply.find_close_tag(buffer, tag_end, list.slice(buffer,
-                        name_start, name_end))
+                    let close_result = xml_reply.find_close_tag(buffer, tag_end,
+                        list.slice(buffer, name_start, name_end))
                     let Closed(body_end, close_end) = close_result else {
                         if let MalformedClose = close_result {
                             return Invalid(Fatal(Malformed))
@@ -773,8 +773,8 @@ fn parse_pending(body: Bytes, prefix: String) -> Exchange {
                 if !string.starts_with(key, prefix) {
                     return Invalid(Fatal(Malformed))
                 }
-                list.push(mut keys, string.from(string.slice(key, string.byte_len(prefix),
-                    string.byte_len(key))))
+                list.push(mut keys,
+                    string.from(string.slice(key, string.byte_len(prefix), string.byte_len(key))))
                 let mut id = string.new()
                 if let Error(take e) = xml_reply.decode_xml(mut id, raw_id) {
                     return Invalid(take e)
@@ -1143,8 +1143,8 @@ fn dns_loop(take dns: Dns) waits {
     loop {
         host.sleep_until(dns.clock, next)
         let now = host.mono_ns(dns.clock)
-        if let Ok(take ips) = resolve_ips(dns.network, dns.clock, dns.name, int.saturating_add(now,
-            DNS_RESOLVE_SLICE_NS)) {
+        if let Ok(take ips) = resolve_ips(dns.network, dns.clock, dns.name,
+            int.saturating_add(now, DNS_RESOLVE_SLICE_NS)) {
             if let Error(_) = channel.send(dns.output, Resolved(take ips)) {
                 return
             }
@@ -1308,8 +1308,8 @@ fn pool_loop(take setup: Pool) waits {
                         pool.peers[i].next = (at + 1) % 9
                         pool.peers[i].count = order.min(9, pool.peers[i].count + 1)
                     }
-                    rotate = !preferred(pool.peers, i, now, list.new(), failing_families(
-                        pool.peers))
+                    rotate = !preferred(pool.peers, i, now, list.new(),
+                        failing_families(pool.peers))
                 }
                 let _ = channel.try_send(pool.replies[lane], Rotate(rotate))
             },
@@ -1337,16 +1337,17 @@ const REFRESH_BUDGET_NS: u64 = 5000000000
 
 type AuthState: send {
     credentials: cred.Credentials,
-    signer: sigv4.Signer,
+    signer: aws_sigv4.Signer,
     day: u64
 }
 
 fn auth_state(c: Clock, region_name: String, take set: cred.Credentials) -> Result[AuthState,
     Error] {
     let key = secret.share(set.secret)
-    match sigv4.open(host.wall_ms(c), take key, string.from(region_name), "s3") {
-        Ok(take signer) => Ok(AuthState(credentials: take set, signer: take signer,
-            day: host.wall_ms(c) / 86400000)),
+    match aws_sigv4.open(host.wall_ms(c), take key, string.from(region_name), "s3",
+        signing_keys.key_ops()) {
+        Ok(take signer) => Ok(
+            AuthState(credentials: take set, signer: take signer, day: host.wall_ms(c) / 86400000)),
         Error(_) => Error(Fatal(Malformed)),
     }
 }
@@ -1364,8 +1365,8 @@ fn share_credentials(value: cred.Credentials) -> cred.Credentials {
 }
 
 fn share_auth(state: AuthState) -> AuthState {
-    AuthState(credentials: share_credentials(state.credentials), signer: sigv4.share_signer(
-        state.signer), day: state.day)
+    AuthState(credentials: share_credentials(state.credentials),
+        signer: aws_sigv4.share_signer(state.signer), day: state.day)
 }
 
 type Restore: send {
@@ -1389,7 +1390,7 @@ fn validate_credentials(mut wire: WireBuffers, mut counts: RequestCounts, n: Net
         return Error(TimedOut)
     }
     let mut probe = new_job(S3Head, string.from(path), list.new(), deadline)
-    let keys = sigv4.share_keys(proposed.signer)
+    let keys = aws_sigv4.share_keys(proposed.signer)
     let request = match signed_request(mut probe, S3Head, server, keys,
         proposed.credentials.access_key_id, proposed.credentials.session_token, c, 0, None, 0,
         MAX_U64, wire_request.empty_tag(), mut wire) {
@@ -1665,7 +1666,7 @@ fn exchange_once(mut lane: Lane, mut job: Job, op: Operation, mut progress: Read
         (0u64, MAX_U64)
     }
     let sent_size = list.len(job.data)
-    let keys = sigv4.share_keys(lane.auth.signer)
+    let keys = aws_sigv4.share_keys(lane.auth.signer)
     let expected_tag = progress.tag
     let req = signed_request(mut job, op, lane.server, keys, lane.auth.credentials.access_key_id,
         lane.auth.credentials.session_token, lane.clock, lane.skew, crc, from, to, expected_tag,
@@ -1768,8 +1769,8 @@ fn transact(mut c: std.http_client.Connection, wire: std.http_client.Request, pr
     }
     if wire_request.uploads_body(op) {
         match std.http_client.write(mut c, job.data) {
-            Error(Write(Reset)) if !secure && op == S3PutIf => return failure(BeforeRequest, Write(
-                Reset)),
+            Error(Write(Reset)) if !secure && op == S3PutIf => return failure(BeforeRequest,
+                Write(Reset)),
             Error(e) => return failure(RequestSent, e),
             Ok(()) => (),
         }
@@ -1886,7 +1887,7 @@ fn retry_job(mut lane: Lane, mut job: Job, mut uncertain: Option[Reason]) -> Res
         }
         let day = host.wall_ms(lane.clock) / 86400000
         if day != lane.auth.day {
-            if let Error(_) = sigv4.refresh(mut lane.auth.signer, lane.clock) {
+            if let Error(_) = aws_sigv4.refresh(mut lane.auth.signer, host.wall_ms(lane.clock)) {
                 return Error(Fatal(Malformed))
             }
             lane.auth.day = day
@@ -2036,8 +2037,9 @@ fn arm_idle(lane: Lane, arm: Sender[u64], mut armed: bool) waits noalloc {
 fn lane_loop(take setup: Lane) waits {
     let mut lane = take setup
     let (arm, inbound): (Sender[u64], Receiver[u64]) = channel.new(1)
-    let timer = task.spawn(lane.tasks, bytes 4096, IdleTimer(clock: lane.clock, input: take inbound,
-        output: channel.sender(lane.wake)), idle_timer)
+    let timer = task.spawn(lane.tasks, bytes 4096,
+        IdleTimer(clock: lane.clock, input: take inbound, output: channel.sender(lane.wake)),
+        idle_timer)
     let mut armed = false
     while let Ok(take next) = channel.receive(lane.input) {
         match take next {
@@ -2333,10 +2335,10 @@ pub fn start(n: Net, tasks: Tasks, take bucket: Bucket, take credentials_set: cr
             auth: take auth, proof: match proof {
             Some(key) => Some(secret.share(key)),
             None => None,
-        }, source, refresh: take refresh, region_name: clone(bucket.aws_region), bucket_path: clone(
-            bucket_path), pool: channel.sender(pool_tx), lease: take lease, input: take rx,
-            wake: channel.sender(input), output: take events, held: None, wire: wire_buffers(),
-            control: list.with_capacity(32768), list_parsing: list_scratch(),
+        }, source, refresh: take refresh, region_name: clone(bucket.aws_region),
+            bucket_path: clone(bucket_path), pool: channel.sender(pool_tx), lease: take lease,
+            input: take rx, wake: channel.sender(input), output: take events, held: None,
+            wire: wire_buffers(), control: list.with_capacity(32768), list_parsing: list_scratch(),
             probe: list.with_capacity(1), jitter: list.with_capacity(8), skew: 0, counts: initial,
             report: take report)
         let worker = task.spawn(tasks, bytes lane_bytes, take setup, lane_loop)
@@ -2349,9 +2351,9 @@ pub fn start(n: Net, tasks: Tasks, take bucket: Bucket, take credentials_set: cr
         list.push(mut replies, take lease_tx)
         let report = latest.new(arc.new(wire_request.EMPTY_REQUEST_COUNTS))
         renewal_report = Some(latest.handle(report))
-        let validator = Restore(clock: c, network: n, server: clone(server), pool: channel.sender(
-            pool_tx), lease: take lease, index: lanes, config: clone(bucket), wire: wire_buffers(),
-            counts: wire_request.EMPTY_REQUEST_COUNTS, report: take report)
+        let validator = Restore(clock: c, network: n, server: clone(server),
+            pool: channel.sender(pool_tx), lease: take lease, index: lanes, config: clone(bucket),
+            wire: wire_buffers(), counts: wire_request.EMPTY_REQUEST_COUNTS, report: take report)
         let input = Renewal(source: grant, policy, validator: take validator, current: take active,
             updates: take send_credentials)
         Some(task.spawn(tasks, bytes lane_bytes, take input, renewal_loop))
@@ -2800,8 +2802,8 @@ pub opaque type IsolatedRequest {
 
 pub fn isolated_request(c: Client, prefix: String, key: String) -> IsolatedRequest {
     let bucket = view c.requests.bucket
-    let mut path = string.with_capacity(2 + 3 * (string.byte_len(bucket.bucket) + string.byte_len(
-        prefix) + string.byte_len(key)))
+    let mut path = string.with_capacity(
+        2 + 3 * (string.byte_len(bucket.bucket) + string.byte_len(prefix) + string.byte_len(key)))
     string.push_char(mut path, '/')
     if bucket.style == Path {
         wire_request.percent_encode(mut path, string.as_bytes(bucket.bucket), false)
@@ -2828,8 +2830,8 @@ fn isolated_admit(input: Sender[LaneMessage], take pending: Job, c: Clock) -> Re
                 job = take returned
                 host.sleep_until(c, order.min(deadline, int.saturating_add(now, 1000000)))
             },
-            Error(Closed(Work(take returned, _))) => return Error((take returned, Retriable(
-                Cancelled))),
+            Error(Closed(Work(take returned, _))) => return Error(
+                (take returned, Retriable(Cancelled))),
             Error(_) => fail("object client submitted an invalid isolated lane message"),
         }
     }
@@ -3262,8 +3264,8 @@ pub fn fetch_parts(mut c: Client, key: String, take buffers_in: List[Bytes], dea
     Result[Meta, Error], List[Bytes]) waits {
     let mut buffers = take buffers_in
     let path = request_path(c.requests.bucket, key, false)
-    let Reply(result: take result, ..) = run(mut c, new_job(S3Head, clone(path), list.new(),
-        deadline_ns))
+    let Reply(result: take result, ..) = run(mut c,
+        new_job(S3Head, clone(path), list.new(), deadline_ns))
     let info = match as_meta(take result) {
         Ok(take meta) => take meta,
         Error(take e) => return (Error(take e), take buffers),

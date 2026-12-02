@@ -175,7 +175,7 @@ pub fn encode_checksum(mut out: Bytes, crc: u32) {
 pub fn fresh_id(random: Random, mut raw: Bytes) -> Inline[u8, 16] {
     list.clear(mut raw)
     host.random(random, mut raw)
-    let mut id: Inline[u8, 16] =[0; 16]
+    let mut id: Inline[u8, 16] = [0; 16]
     for i in 0u64 .. 16 {
         id[i] = raw[i]
     }
@@ -186,7 +186,7 @@ pub fn decode_id(data: Bytes) -> Option[Inline[u8, 16]] noalloc {
     if list.len(data) != 32 {
         return None
     }
-    let mut id: Inline[u8, 16] =[0; 16]
+    let mut id: Inline[u8, 16] = [0; 16]
     for i in 0u64 .. 16 {
         let a = std.hex.digit(data[i * 2])
         if a == 255 {

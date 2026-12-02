@@ -21,8 +21,8 @@ pub type Limits: send {
 // helper treats as a false condition, serving the whole object. A strong tag
 // is compared once the object's tag is known.
 fn wanted(req: std.http.Request) -> std.http_range.Want noalloc {
-    if std.http.method(req) != string.as_bytes("GET") || std.http.field_at(req, string.as_bytes(
-        "range"), 1) != None {
+    if std.http.method(req) != string.as_bytes("GET") || std.http.field_at(req,
+        string.as_bytes("range"), 1) != None {
         return Whole
     }
     let Some(value) = std.http.field(req, string.as_bytes("range")) else {
@@ -86,8 +86,8 @@ fn relay(req: std.http.Request, part: s3.Part, take upstream: Box[std.http_clien
         list.push(mut fields, (b"content-range", std.http_range.content_range(part.size, Some((
             part.first, part.end)))))
     }
-    Ok(Stream(std.stream.spec_relay(req, part.status, limits.room, take fields, box.unbox(
-        take upstream), limits.idle_ms)?))
+    Ok(Stream(std.stream.spec_relay(req, part.status, limits.room, take fields,
+        box.unbox(take upstream), limits.idle_ms)?))
 }
 
 /// Answers a GET for one object. `Denied` is 403 before any store request. A
@@ -102,8 +102,8 @@ pub fn serve(req: std.http.Request, objects: s3.Opener, take access: Access, lim
     let Granted(take key) = take access else {
         return std.http.empty_reply(403, false)
     }
-    let deadline = order.min(std.http.handler_deadline(req), s3.opener_deadline_ms(objects,
-        limits.open_ms))
+    let deadline = order.min(std.http.handler_deadline(req),
+        s3.opener_deadline_ms(objects, limits.open_ms))
     let mut want = wanted(req)
     loop {
         match s3.open(objects, key, want, deadline) {
@@ -122,8 +122,8 @@ pub fn serve(req: std.http.Request, objects: s3.Opener, take access: Access, lim
                 }
                 if current(req, meta.etag) {
                     let mut reply = std.http.response(416, list.new(), false)?
-                    std.http.header(mut reply, b"content-range", std.http_range.content_range(
-                        meta.size, None))?
+                    std.http.header(mut reply, b"content-range",
+                        std.http_range.content_range(meta.size, None))?
                     return Ok(Reply(take reply))
                 }
             },

@@ -179,7 +179,8 @@ fn rooted(service: Loopback, req: sim_wire.WireRequest, raw_target: String, body
         return None
     }
     let day = string.slice(date, 0, 8)
-    let Ok(take key) = sigv4.scope_signing_key(service.root, day, service.aws_region, "s3") else {
+    let Ok(take key) = aws_sigv4.scope_signing_key(service.root, day, service.aws_region, "s3",
+        signing_keys.derive_key) else {
         return None
     }
     let mut scope = string.from(service.access_key)
@@ -233,8 +234,8 @@ pub fn start_service(tasks: Tasks, take config: Config, take plan: std.sim.world
     let (ready, wait_ready): (Sender[Net], Receiver[Net]) = channel.new(1u64)
     let service = Service(tasks, config: take config, plan: take plan, clock, queue_bytes,
         ready: take ready)
-    let task_bytes = int.saturating_add(service_bytes, int.saturating_add(queue_bytes,
-        PORT_HEADER_BYTES))
+    let task_bytes = int.saturating_add(service_bytes,
+        int.saturating_add(queue_bytes, PORT_HEADER_BYTES))
     let running = task.spawn(tasks, bytes task_bytes, take service, endpoint_service)
     let network = result.unwrap(channel.receive(wait_ready))
     (Endpoint(network), take running)
@@ -300,8 +301,8 @@ fn error(status: u16, code: String) -> Response {
 fn conditional_failure(rules: Rules, req: sim_wire.WireRequest, mut objects: Map[String, Object],
     fault: Fault, writing: bool) -> Option[Response] {
     match (fault, writing) {
-        (Conflict, true) if map.contains(req.fields, "if-match") => return Some(error(409,
-            "ConditionalRequestConflict")),
+        (Conflict, true) if map.contains(req.fields, "if-match") => return Some(
+            error(409, "ConditionalRequestConflict")),
         (DeleteConflict, true) if map.contains(req.fields, "if-none-match") && map.contains(objects,
             req.target.key) => {
             let _ = map.remove(mut objects, req.target.key)
@@ -485,8 +486,8 @@ fn put(mut bucket: Bucket, req: sim_wire.WireRequest, request: u64, take data: B
     sim_wire.etag(mut tag, data)
     let key = view req.target.key
     sim_history.record(mut bucket.head_writes, request, key, req.fields, tag, data)
-    map.insert(mut bucket.objects, string.from(key), Object(data: take data, etag: clone(tag),
-        metadata: take meta))
+    map.insert(mut bucket.objects, string.from(key),
+        Object(data: take data, etag: clone(tag), metadata: take meta))
     bucket.writes += 1
     take tag
 }
@@ -513,8 +514,8 @@ fn put_part(mut upload: Upload, n: u64, take body: Bytes) -> Response {
 }
 
 fn consume(s: String, mut at: u64, wanted: String) -> bool noalloc {
-    while at < string.byte_len(s) && list.contains(string.as_bytes(" \t\r\n"), string.as_bytes(
-        s)[at]) {
+    while at < string.byte_len(s) && list.contains(string.as_bytes(" \t\r\n"),
+        string.as_bytes(s)[at]) {
         at += 1
     }
     if string.find(s, at, wanted) != Some(at) {
@@ -758,8 +759,8 @@ fn dispatch(rules: Rules, mut bucket: Bucket, req: sim_wire.WireRequest, take bo
                 return ranged(object, value)
             }
         }
-        let mut out = Response(status: 200, fields: clone(object.metadata), body: clone(
-            object.data))
+        let mut out = Response(status: 200, fields: clone(object.metadata),
+            body: clone(object.data))
         map.insert(mut out.fields, string.from("ETag"), clone(object.etag))
         return take out
     }
@@ -856,8 +857,8 @@ fn respond(mut peer: Peer, response: Response, head: bool) {
     let mut wire = string.into_bytes(take line)
     if !head && response.status != 304 {
         if let CutResponse(n) = peer.fault {
-            list.append(mut wire, list.slice(response.body, 0, order.min(n, list.len(
-                response.body))))
+            list.append(mut wire,
+                list.slice(response.body, 0, order.min(n, list.len(response.body))))
         } else {
             list.append(mut wire, response.body)
         }
@@ -991,8 +992,8 @@ fn received(gate: Gate, mut bucket: Bucket, mut peer: Peer, clock: Clock) -> Opt
 
 fn record(mut bucket: Bucket, request: u64, target: RequestKey, status: u16, applied: bool,
     clock: Clock) {
-    list.push(mut bucket.requests, Request(request, method: clone(target.method), key: clone(
-        target.key), status, applied, at_ns: host.mono_ns(clock)))
+    list.push(mut bucket.requests, Request(request, method: clone(target.method),
+        key: clone(target.key), status, applied, at_ns: host.mono_ns(clock)))
 }
 
 type Decision {
@@ -1402,8 +1403,8 @@ fn flush(config: Config, gate: Gate, mut schedule: Schedule, mut bucket: Bucket,
                     head: input.target.method == "HEAD")
             },
             _ => {
-                let target = RequestKey(method: clone(input.target.method), key: clone(
-                    input.target.key))
+                let target = RequestKey(method: clone(input.target.method),
+                    key: clone(input.target.key))
                 let lose = match action {
                     CutWire(_) if !spare => {
                         bucket.disconnected = true
@@ -1467,8 +1468,8 @@ pub fn serve(tasks: Tasks, network: Net, n: Config, mut plan: std.sim.world.Plan
     assert(!std.sim.net.interrupted(n.network))
     let mut port = take served
     let gate = Gate(rules: Rules(exists_status: n.exists_status, max_body: n.max_body,
-        aws_region: scope_region(n.credential)), cut: clone(n.cut), signing: Scoped(clone(
-        n.credential), secret.share(n.signing_key)))
+        aws_region: scope_region(n.credential)), cut: clone(n.cut),
+        signing: Scoped(clone(n.credential), secret.share(n.signing_key)))
     let mut bucket = new_bucket()
     let mut peers: Map[u64, Peer] = map.new()
     let mut connects: List[(Addr, u64)] = list.new()
@@ -1513,8 +1514,8 @@ pub fn serve(tasks: Tasks, network: Net, n: Config, mut plan: std.sim.world.Plan
                     if let Stall(until) = fault {
                         arm(mut schedule, until, tasks, network, clock)
                     }
-                    let stream = std.sim.world.plan(std.sim.world.pick(mut plan,
-                        0xffffffffffffffff))
+                    let stream = std.sim.world.plan(
+                        std.sim.world.pick(mut plan, 0xffffffffffffffff))
                     map.insert(mut peers, next, new_peer(next, fault, take stream, spare))
                     sim_node.admit(mut nodes, next, addr)
                     next += 1
@@ -1547,8 +1548,8 @@ pub fn serve(tasks: Tasks, network: Net, n: Config, mut plan: std.sim.world.Plan
                                     entry, take input, tasks, network, clock)
                             } else if list.len(bucket.requests) != before {
                                 let done = bucket.requests[before]
-                                let target = RequestKey(method: clone(done.method), key: clone(
-                                    done.key))
+                                let target = RequestKey(method: clone(done.method),
+                                    key: clone(done.key))
                                 let _ = note_request(mut schedule.counts, target)
                             }
                         }
@@ -1630,8 +1631,8 @@ fn serve_connection(request: u64, gate: Gate, mut bucket: Bucket, take conn: Soc
     }
     let empty: Bytes = list.new()
     while peer.sent < list.len(peer.outgoing) {
-        match host.send_pair(mut writer, list.slice(peer.outgoing, peer.sent, list.len(
-            peer.outgoing)), empty, until) {
+        match host.send_pair(mut writer,
+            list.slice(peer.outgoing, peer.sent, list.len(peer.outgoing)), empty, until) {
             Ok(0) => return,
             Ok(n) => {
                 peer.sent += n

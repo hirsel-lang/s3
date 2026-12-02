@@ -1,0 +1,16 @@
+pkg fn derive_key(key: Secret, prefix: Bytes, data: Bytes, uses: String) -> Result[Secret,
+    SecretError] {
+    secret.derive_hmac_sha256(key, prefix, data, uses)
+}
+
+fn share_key(key: Secret) -> Secret noalloc {
+    secret.share(key)
+}
+
+fn hmac(key: Secret, data: Bytes) -> Result[Inline[u8, 32], MacError] noalloc {
+    secret.hmac_sha256(key, data)
+}
+
+pkg fn key_ops() -> aws_sigv4.KeyOps noalloc {
+    aws_sigv4.KeyOps(derive: derive_key, share: share_key, hmac: hmac)
+}

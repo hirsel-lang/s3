@@ -4,13 +4,12 @@ This chapter specifies `hirsel.ai/s3`: an Amazon S3 client, AWS Signature Versio
 
 **References.** The wire protocol follows the [Amazon S3 API Reference](https://docs.aws.amazon.com/AmazonS3/latest/API/Welcome.html).
 Request signing follows [AWS Signature Version 4 for API requests](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv-create-signed-request.html).
-Presigned URLs follow [Authenticating Requests: Using Query Parameters](https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-query-string-auth.html).
 Conditional writes follow [Add preconditions to S3 operations with conditional requests](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-requests.html).
 Byte ranges, `If-Match`, `If-None-Match` and `If-Range` follow [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110) §13 and §14.
 The range type, its parser and its span rule live in [`std.http_range`](https://github.com/hirsel-lang/hirsel/blob/main/core/std/api/http_range.md).
 
 **Naming.** A dependent that does not alias the package writes `s3.start`, `s3.Client` and so on for the root module.
-The other modules are `s3.sigv4`, `s3.serve`, `s3.range_reads`, `s3.wire_request`, `s3.xml_reply`, `s3.sim`, `s3.sim_node`, `s3.sim_wire`, `s3.sim_history` and `s3.bucket`.
+The other modules are `s3.serve`, `s3.range_reads`, `s3.wire_request`, `s3.xml_reply`, `s3.sim`, `s3.sim_node`, `s3.sim_wire`, `s3.sim_history` and `s3.bucket`.
 
 **Rule numbers.** S3-n are the package's rules.
 
@@ -233,98 +232,9 @@ accepts AWS's self-closing `<LocationConstraint xmlns="..."/>` for `us-east-1`
 
 ### S3-5: Signature Version 4
 
-`s3.sigv4` signs Signature Version 4 requests, either with an
-Authorization header or as a query-string presigned URL. Open one
-sendable `Signer` per sealed access key, region and service. The root Secret
-requires the `kdf` use. The key chain derives a `mac`-only signing key for
-the UTC day. Opening during the first 15 minutes of a day also prepares the
-previous day's key.
-
-The cache owner loops over `wait_for_change`. That function waits on the
-wall clock until midnight to derive the new key, or until 00:15 to discard
-the previous key. After each change, send each lane a `share_keys(signer)` snapshot
-and drop the replaced snapshot. Each snapshot adds a holder using
-`secret.share` and has no derivation authority.
-
-Use `write_date` to format the timestamp for `x-amz-date`. Call
-`authorize` with the same timestamp and the unadjusted wall clock reading.
-Pass the AWS-encoded URI and sorted encoded query. Supply the headers
-to sign, sorted by lowercase name, with repeated fields combined. Include
-`host` and `x-amz-date`. A temporary credential's session token is public
-and must be included as `x-amz-security-token`.
-
-The `Tls` and `Plaintext` payload modes use `UNSIGNED-PAYLOAD`. For S3,
-send that value in `x-amz-content-sha256`. `Plaintext` also requires a
-signed CRC32C or CRC64NVME checksum header. The `Sha256` mode signs a
-supplied SHA-256 payload digest.
-
-`authorize` writes the header value to a caller-provided buffer and uses
-caller-provided scratch space for canonicalization. It returns `NoSpace`
-if either buffer has insufficient capacity. `sign` accepts an already
-prepared string to sign. Both operations allocate no storage and reject a
-timestamp with no eligible cached key.
-
-`share_signer` gives another lane a signer with the same root, scope and
-keys. `refresh` updates the cache for the current wall time without waiting.
-
-Access key IDs may contain ASCII letters, digits, underscores and hyphens.
-
-#### Presigned URLs
-
-```hirsel
-pub type UrlMethod: send = Get | Put
-pub type Presign: send { method: UrlMethod, origin: String, uri: String, query: String,
-    expires: u64, token: String, headers: List[std.http_client.Header] }
-pub fn presign(keys: SigningKeys, mut out: Bytes, mut scratch: Bytes, timestamp_ms: u64,
-    access_key: String, p: Presign) -> Result[(), Error]
-```
-
-`presign` lets a key holder hand a client a short-lived URL for one `GET`
-or `PUT` of an object on any S3-compatible store. The client needs no keys.
-It uses the explicit UTC timestamp to select the daily key and build the signing date.
-Open the key cache with that same timestamp when presigning without a clock. It
-writes the full URL into `out`:
-`origin`, `uri`, `?`, then `X-Amz-Algorithm`, `X-Amz-Credential`,
-`X-Amz-Date`, `X-Amz-Expires`, `X-Amz-Security-Token` when `token` is
-non-empty, `X-Amz-SignedHeaders`, the caller's `query`, and finally
-`X-Amz-Signature`. The payload hash is `UNSIGNED-PAYLOAD`. To bind the
-upload to a checksum, sign the corresponding S3 checksum header.
-
-- `origin` is `https://` or `http://` followed by the authority the client
-  sends as `Host`, including a non-default port.
-- `uri` is the encoded path, as for `authorize`.
-- `query` holds extra parameters, such as `partNumber=1&uploadId=...` for
-  one part of a multipart upload. They must already be sorted and encoded,
-  and each name must start with a lowercase ASCII letter, so they sort after
-  the `X-Amz-*` parameters. Pass `""` for none.
-- `token` is a temporary credential's session token, or `""`. `presign`
-  encodes it.
-- `headers` contains additional public headers in lowercase and strict name order.
-  Send their values with the request. The signer trims and collapses ASCII
-  spaces and tabs, and adds `host` from `origin`. Omit `host` from the list.
-- `expires` is the lifetime in seconds from `timestamp_ms`, in
-  `1..=604800` (7 days). Any other value returns `InvalidExpiry` and is
-  never clamped.
-
-`presign` returns `KeyUnavailable` when no cached key covers
-`timestamp_ms` and `InvalidRequest` for a bad access key, origin, path or
-query. It returns `NoSpace` if `scratch` or `out` lacks capacity, and
-allocates nothing. The URL can outlive the day's signing key: the store
-checks it against `X-Amz-Date` and `X-Amz-Expires`.
-
-```hirsel
-fn download_url(keys: s3.sigv4.SigningKeys, now: u64, access_key: String) -> Result[Bytes,
-    s3.sigv4.Error] {
-    let p = s3.sigv4.Presign(method: Get, origin: "https://bucket.store.example",
-        uri: "/reports/2026.csv", query: "", expires: 900, token: "", headers: [])
-    let mut scratch: Bytes = list.with_capacity(512)
-    let mut url: Bytes = list.with_capacity(1024)
-    s3.sigv4.presign(keys, mut url, mut scratch, now, access_key, p)?
-    // https://bucket.store.example/reports/2026.csv?X-Amz-Algorithm=AWS4-HMAC-SHA256
-    // &X-Amz-Credential=...&X-Amz-Expires=900&X-Amz-SignedHeaders=host&X-Amz-Signature=...
-    Ok(url)
-}
-```
+The client signs requests with [`hirsel.ai/aws_sigv4`](https://github.com/hirsel-lang/aws_sigv4).
+Each lane refreshes its key cache with its current wall time. Use that
+package directly to create presigned URLs.
 
 ### S3-6: Serving an object over HTTP
 

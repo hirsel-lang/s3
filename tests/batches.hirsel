@@ -19,7 +19,7 @@ fn batch_test_client(clock: Clock, width: u64) -> (Requests, List[Receiver[LaneM
 }
 
 fn batch_test_tag(octet: u8) -> ETag {
-    let mut octets: Inline[u8, 64] =[0u8; 64]
+    let mut octets: Inline[u8, 64] = [0u8; 64]
     octets[0] = octet
     ETag(octets, len: 1)
 }
@@ -129,13 +129,13 @@ fn batch_test_ranges(count: u64, invalid: bool) -> List[GetRange] {
     for i in 0u64 .. count {
         let mut b: Bytes = list.with_capacity(16)
         list.push(mut b, int.truncate(i))
-        list.push(mut ranges, GetRange(key: "object", lo: i, hi: i + 1, buffer: take b,
-            deadline: 100))
+        list.push(mut ranges,
+            GetRange(key: "object", lo: i, hi: i + 1, buffer: take b, deadline: 100))
         if invalid && i == 0 {
             let mut rejected: Bytes = list.with_capacity(16)
             list.push(mut rejected, 255u8)
-            list.push(mut ranges, GetRange(key: "object", lo: 9, hi: 8, buffer: take rejected,
-                deadline: 100))
+            list.push(mut ranges,
+                GetRange(key: "object", lo: 9, hi: 8, buffer: take rejected, deadline: 100))
         }
     }
     take ranges
@@ -357,7 +357,7 @@ fn batch_test_output_rows(count: u64) -> u64 {
 // bound. Range results allocate their final public row array inside it.
 fn batch_test_scratch_bound(tasks: Tasks, width: u64) -> bool waits {
     let room = 128 * width
-    for count in[8u64, 32u64, 128u64] {
+    for count in [8u64, 32u64, 128u64] {
         if !batch_test_trial(tasks, width, count, false, batch_test_output_rows(count) + room) ||
             !batch_test_trial(tasks, width, count, true, room) {
             return false
@@ -404,8 +404,8 @@ fn opener_dispatch_scratch_is_lane_bounded(tasks: Tasks) -> Result[(), ()] waits
 }
 
 fn opener_dispatch_scratch_is_lane_bounded_holds(tasks: Tasks) -> bool waits {
-    for width in[1u64, 8u64] {
-        for count in[8u64, 128u64] {
+    for width in [1u64, 8u64] {
+        for count in [8u64, 128u64] {
             let (clock, hand) = provide.clock(0, 0)
             let (take requests, take inputs, shared) = batch_test_client(clock, width)
             let c = attach(take requests, None)
@@ -457,8 +457,8 @@ fn opener_ask_deadline(tasks: Tasks) -> Result[(), ()] waits {
 
 fn opener_ask_deadline_holds(n: Net, c: Clock, tasks: Tasks) -> bool waits {
     let access = "AKIAIOSFODNN7EXAMPLE"
-    let root = result.unwrap(secret.seal(string.into_bytes(string.from(
-        "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")), "kdf"))
+    let root = result.unwrap(secret.seal(
+        string.into_bytes(string.from("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")), "kdf"))
     let (take input, addr) = result.unwrap(host.listen(n, net.localhost(0), 8))
     let mut listener = take input
     let mut url = string.from("http://127.0.0.1:")
@@ -583,17 +583,17 @@ fn location_setting_aws_forms_and_malformed_holds() -> bool {
     list.push(mut bad, string.from(""))
     list.push(mut bad, string.from("<Other>us-west-2</Other>"))
     list.push(mut bad, string.from("<LocationConstraintExtra>us-west-2</LocationConstraintExtra>"))
-    list.push(mut bad, string.from(
-        "<LocationConstraint xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\""))
+    list.push(mut bad,
+        string.from("<LocationConstraint xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\""))
     list.push(mut bad, string.from("<LocationConstraint /"))
     list.push(mut bad, string.from("<LocationConstraint / >"))
     list.push(mut bad, string.from("<LocationConstraint>us-west-2"))
     list.push(mut bad, string.from("<LocationConstraint>us-west-2</LocationConstraint"))
     list.push(mut bad, string.from("<s3:LocationConstraint>us-west-2</LocationConstraint>"))
-    list.push(mut bad, string.from(
-        "<LocationConstraintxmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"/>"))
-    list.push(mut bad, string.from(
-        "<LocationConstraint xmlns=\"unclosed>us-west-2</LocationConstraint>"))
+    list.push(mut bad,
+        string.from("<LocationConstraintxmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"/>"))
+    list.push(mut bad,
+        string.from("<LocationConstraint xmlns=\"unclosed>us-west-2</LocationConstraint>"))
     list.push(mut bad, string.from("<LocationConstraint>us-&bogus;</LocationConstraint>"))
     list.push(mut bad, string.from("<LocationConstraint>us-<east</LocationConstraint>"))
     for sample in bad {

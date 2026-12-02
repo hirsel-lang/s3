@@ -49,8 +49,9 @@ fn blob_route(req: std.http.Request, scratch: Region, mut out: std.http.Responde
         (Some(token), Some(key)) if token == b"Bearer reader" => Granted(string.from(key)),
         _ => Denied,
     }
-    let limits = serve.Limits(room: std.stream.Bounds(event_max: 64, producer_bytes: 4096,
-        producer_steps: 1000000), open_ms: 1000, idle_ms: 1000)
+    let limits = serve.Limits(
+        room: std.stream.Bounds(event_max: 64, producer_bytes: 4096, producer_steps: 1000000),
+        open_ms: 1000, idle_ms: 1000)
     serve.serve(req, s.opener, take access, limits)
 }
 
@@ -92,8 +93,8 @@ fn object_client(n: Net, c: Clock, tasks: Tasks, at: Addr) -> s3.Client waits {
         bucket: string.from("bucket"), prefix: string.from(""), style: Path)
     let credentials_set = cred.from_secret(ACCESS_KEY, root(), "")
     result.unwrap(s3.start(n, tasks, take bucket, take credentials_set, None, System, c,
-        provide.random(7), s3.LaneConfig(requested_lanes: 2, lane_bytes: 1048576), after_ms(
-        host.mono_ns(c), 1000)))
+        provide.random(7), s3.LaneConfig(requested_lanes: 2, lane_bytes: 1048576),
+        after_ms(host.mono_ns(c), 1000)))
 }
 
 type Harness {
@@ -117,8 +118,8 @@ fn harness(n: Net, c: Clock, tasks: Tasks) -> Harness waits {
     let bucket = sim.Loopback(bucket: string.from("bucket"), access_key: string.from(ACCESS_KEY),
         aws_region: string.from("us-east-1"), root: root(), exists_status: 412, max_body: 65536)
     let mut held: List[Task[()]] = list.with_capacity(2)
-    list.push(mut held, task.spawn(tasks, bytes 4194304, (take listener, take bucket, c),
-        loopback_server))
+    list.push(mut held,
+        task.spawn(tasks, bytes 4194304, (take listener, take bucket, c), loopback_server))
     let mut client = object_client(n, c, tasks, store_at)
     let (stored, _) = s3.store(mut client, "blob", object_bytes(), after_ms(host.mono_ns(c), 1000))
     if let Error(_) = stored {
@@ -410,8 +411,8 @@ fn flood_store(take job: FloodJob) waits {
         if n >= 4 && list.slice(ask, n - 4, n) == b"\r\n\r\n" {
             break
         }
-        match host.recv_bounded(mut input, mut ask, 4096 - n, At(c, after_ms(host.mono_ns(c),
-            1000))) {
+        match host.recv_bounded(mut input, mut ask, 4096 - n,
+            At(c, after_ms(host.mono_ns(c), 1000))) {
             Ok(0) => return,
             Ok(_) => {},
             Error(_) => return,
@@ -483,16 +484,16 @@ fn serve_backpressure_holds(n: Net, c: Clock, tasks: Tasks) -> bool waits {
     let (listener, store_at) = result.unwrap(host.listen(n, net.localhost(0), 8))
     let (tx, rx): (Sender[u64], Receiver[u64]) = channel.new(1)
     let mut held: List[Task[()]] = list.with_capacity(2)
-    list.push(mut held, task.spawn(tasks, bytes 262144, FloodJob(listener: take listener, clock: c,
-        report: take tx), flood_store))
+    list.push(mut held, task.spawn(tasks, bytes 262144,
+        FloodJob(listener: take listener, clock: c, report: take tx), flood_store))
     let client = object_client(n, c, tasks, store_at)
     let address = front(n, c, tasks, client, mut held)
     let h = Harness(front: address, client: take client, tasks_held: take held)
     let (r, w) = net.split(result.unwrap(host.connect(n, h.front, Never)))
     let mut input = take r
     let mut output = take w
-    send_all(mut output, request("/blob/big", "Authorization: Bearer reader\r\n"), At(c, after_ms(
-        host.mono_ns(c), 100)))
+    send_all(mut output, request("/blob/big", "Authorization: Bearer reader\r\n"),
+        At(c, after_ms(host.mono_ns(c), 100)))
     let accepted = match channel.receive(rx) {
         Ok(value) => value,
         Error(_) => 18446744073709551615,
