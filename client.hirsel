@@ -240,7 +240,7 @@ type Job: send {
     id: Option[Inline[u8, 16]],
     lo: u64,
     hi: u64,
-    want: std.http_range.Want,
+    want: std.object.Want,
     deadline: u64,
     retry_uncertain: bool,
     resolve_complete: bool,
@@ -916,10 +916,10 @@ fn receive_object(mut c: std.http_client.Connection, mut into: Bytes, mut progre
     Received(Object(take received))
 }
 
-// An opened 2xx head (std.http_range): a 206 must carry the Content-Range
-// that `http_range.range_span(want, size)` gives at the object size it names, and a Content-Length,
+// An opened 2xx head (std.http_object): a 206 must carry the Content-Range
+// that `object.range_span(want, size)` gives at the object size it names, and a Content-Length,
 // if any, of that span; a 200 is the whole object and needs its length.
-fn open_part(head: std.http_client.ResponseHead, want: std.http_range.Want, status: u16) ->
+fn open_part(head: std.http_client.ResponseHead, want: std.object.Want, status: u16) ->
     Exchange noalloc {
     let tag = match wire_request.header(head, "etag") {
         Some(value) => match wire_request.etag(value) {
@@ -945,7 +945,7 @@ fn open_part(head: std.http_client.ResponseHead, want: std.http_range.Want, stat
         Ok(value) => value,
         Error(take e) => return Invalid(take e),
     }
-    let Some((first, end)) = std.http_range.range_span(want, range.size) else {
+    let Some((first, end)) = std.object.range_span(want, range.size) else {
         return Invalid(Fatal(Malformed))
     }
     if range.lo != first || range.hi != end || (length != None && length != Some(end - first)) {
@@ -2140,7 +2140,7 @@ pub fn request_counts(m: RequestMonitor, kind: RequestKind) -> RequestCounts noa
     total
 }
 
-/// Opens objects from any task through the client's lanes (std.http_range).
+/// Opens objects from any task through the client's lanes (std.http_object).
 /// Each call is answered on its own channel; dropping the client cancels
 /// the calls still waiting.
 pub opaque type Opener: send {
@@ -2189,11 +2189,11 @@ fn ask(o: Opener, take job: Job) -> Result[Value, Error] waits {
 }
 
 /// Sends a signed GET for `want` and returns once the store's head arrives,
-/// with the body unread on the returned connection (std.http_range). The
+/// with the body unread on the returned connection (std.http_object). The
 /// Range field is signed with the request. A 416 is `Unsatisfiable`; a 404
 /// is `NotFound`; a ranged 206 whose Content-Range is not the span `want`
 /// resolves to at the size it names is `Fatal(Malformed)`.
-pub fn open(o: Opener, key: String, want: std.http_range.Want, deadline_ns: u64) -> Result[Opened,
+pub fn open(o: Opener, key: String, want: std.object.Want, deadline_ns: u64) -> Result[Opened,
     Error] waits {
     if let Span(first, last) = want {
         if last < first {
