@@ -381,8 +381,10 @@ to `head` or a key ending in `/head`, in application order. Each record has
 the request's connection number, preconditions, resulting ETag and exact
 body. Applied writes remain in the report when the reply is lost.
 
-`start_service` creates the provider port, gives it to the simulator task and
-returns its typed endpoint and task handle. Pass that endpoint to
+`start_service` spawns the simulator task and waits for its typed endpoint.
+The task creates the provider port itself, so the port's room is refunded when
+the task ends (MEM-24). `start_service` returns the endpoint and the task
+handle. Pass that endpoint to
 `s3.start_simulated` when a caller needs to know that it is using this
 simulator. `proof_key(root)` derives the key that proves its answers, and
 `proof_message(mut out, authorization)` appends the message a proof authenticates: the context
@@ -503,9 +505,10 @@ order, including writes whose responses never reached the client.
 ### S3-11: Simulated bucket
 
 `s3.bucket` gives a law one [simulated S3](#s3-7-simulated-s3) bucket with its
-virtual world already running. `start(tasks, real, take spec)` creates the
-world from `spec.seed`, spawns the task that drives its clock, and serves the
-bucket. The returned `Bucket` carries the bucket's `endpoint` and `network`,
+virtual world already running. `start(tasks, real, take spec)` spawns the task
+that creates the world from `spec.seed` and drives its clock. It then serves the
+bucket and waits until the driver and the server are both ready. Their port and
+clock are refunded when `finish` stops them (MEM-24). The returned `Bucket` carries the bucket's `endpoint` and `network`,
 the virtual clock `time` that clients of the bucket must use, and the tasks
 `finish` stops. `finish(take bucket)` stops the clock driver and the server
 and returns the server's `Report`.

@@ -28,7 +28,8 @@ pub type Spec {
 }
 
 type Driver: send {
-    world: std.sim.world.World,
+    seed: u64,
+    ready: Sender[Clock],
     stop: Receiver[()],
     real: Clock
 }
@@ -40,11 +41,12 @@ pub fn spec(seed: u64) -> Spec {
 
 // Starts the virtual world, its clock driver and the bucket. `finish` stops
 // all three.
-pub fn start(tasks: Tasks, real: Clock, take s: Spec) -> Bucket {
-    let (world, time) = std.sim.world.new(s.seed, 0, 1369353600000)
+pub fn start(tasks: Tasks, real: Clock, take s: Spec) -> Bucket waits {
+    let (ready, wait_ready): (Sender[Clock], Receiver[Clock]) = channel.new(1u64)
     let (stop, stopping): (Sender[()], Receiver[()]) = channel.new(1u64)
-    let driver = task.spawn(tasks, bytes 65536, Driver(world: take world, stop: take stopping,
-        real), drive)
+    let driver = task.spawn(tasks, bytes 65536, Driver(seed: s.seed, ready: take ready,
+        stop: take stopping, real), drive)
+    let time = result.unwrap(channel.receive(wait_ready))
     let (endpoint, take server) = serve(tasks, time, take s)
     Bucket(network: sim.endpoint_network(endpoint), endpoint, time, server: take server,
         driver: take driver, stop: take stop)
@@ -52,7 +54,7 @@ pub fn start(tasks: Tasks, real: Clock, take s: Spec) -> Bucket {
 
 // Serves the bucket on a clock the caller already drives: a second bucket in
 // another law's world, or a world the law pauses itself.
-pub fn serve(tasks: Tasks, time: Clock, take s: Spec) -> (sim.Endpoint, Task[sim.Report]) {
+pub fn serve(tasks: Tasks, time: Clock, take s: Spec) -> (sim.Endpoint, Task[sim.Report]) waits {
     let Spec(cut, faults: take faults, holds: take holds, plan: take plan, latency_ns, max_body,
         server_bytes, ..) = take s
     let address = Addr(ip: V4(127, 0, 0, 1), port: 8080)
@@ -91,7 +93,10 @@ pub fn finish(take b: Bucket) -> sim.Report waits {
 // still be backing off on virtual time; the driver ends only once they are
 // done, since a frozen clock would keep their tasks, and so the server, alive.
 fn drive(take input: Driver) waits {
-    let Driver(world: take initial, stop: take stop, real) = take input
+    let Driver(seed, ready: take ready, stop: take stop, real) = take input
+    let (initial, time) = std.sim.world.new(seed, 0, 1369353600000)
+    let _ = channel.try_send(ready, time)
+    let _ = take ready
     let mut world = take initial
     // Unbounded: drives the simulated world until the law stops it.
     loop forever {

@@ -173,29 +173,39 @@ fn rooted(service: Loopback, req: sim_wire.WireRequest, raw_target: String, body
     Some(take text)
 }
 
+const PORT_HEADER_BYTES: u64 = 32
+
 type Service: send {
     tasks: Tasks,
-    network: Net,
     config: Config,
     plan: std.sim.world.Plan,
     clock: Clock,
-    port: Served[NetOp]
+    queue_bytes: u64,
+    ready: Sender[Net]
 }
 
 fn endpoint_service(take service: Service) -> Report waits {
-    let Service(tasks, network, config: take config, plan: take initial, clock, port: take port) =
-        take service
+    let Service(tasks, config: take config, plan: take initial, clock, queue_bytes,
+        ready: take ready) = take service
+    let (network, take port) = provide.net(bytes queue_bytes)
+    let _ = channel.try_send(ready, network)
+    let _ = take ready
     let mut plan = take initial
     serve(tasks, network, config, mut plan, clock, take port)
 }
 
 /// Starts the simulator with exclusive ownership of its provider port.
+/// The port is created inside the service task, so its room is refunded when
+/// the service task ends (MEM-24).
 pub fn start_service(tasks: Tasks, take config: Config, take plan: std.sim.world.Plan, clock: Clock,
-    queue_bytes: u64, service_bytes: u64) -> (Endpoint, Task[Report]) {
-    let (network, take port) = provide.net(bytes queue_bytes)
-    let service = Service(tasks, network, config: take config, plan: take plan, clock,
-        port: take port)
-    let running = task.spawn(tasks, bytes service_bytes, take service, endpoint_service)
+    queue_bytes: u64, service_bytes: u64) -> (Endpoint, Task[Report]) waits {
+    let (ready, wait_ready): (Sender[Net], Receiver[Net]) = channel.new(1u64)
+    let service = Service(tasks, config: take config, plan: take plan, clock, queue_bytes,
+        ready: take ready)
+    let task_bytes = int.saturating_add(service_bytes, int.saturating_add(queue_bytes,
+        PORT_HEADER_BYTES))
+    let running = task.spawn(tasks, bytes task_bytes, take service, endpoint_service)
+    let network = result.unwrap(channel.receive(wait_ready))
     (Endpoint(network), take running)
 }
 

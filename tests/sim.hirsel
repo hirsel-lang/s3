@@ -51,14 +51,14 @@ fn signing_key() -> Secret {
 }
 
 fn fixture(tasks: Tasks, seed: u64, choices: List[u64], dialect: u16) -> (Wire, Task[sim.Report],
-    Task[()]) {
+    Task[()]) waits {
     let (take wire, _, take server, take driver) = wire_fixture(tasks, seed, choices, dialect,
         list.new())
     (take wire, take server, take driver)
 }
 
 fn wire_fixture(tasks: Tasks, seed: u64, choices: List[u64], dialect: u16, take holds: List[
-    sim.Hold]) -> (Wire, sim.Endpoint, Task[sim.Report], Task[()]) {
+    sim.Hold]) -> (Wire, sim.Endpoint, Task[sim.Report], Task[()]) waits {
     let address = net.localhost(8080)
     let mut first = std.sim.net.new(std.sim.net.defaults())
     let mut second = std.sim.net.new(std.sim.net.defaults())
@@ -1109,4 +1109,34 @@ fn cancelled_call_keeps_its_reply_holds(tasks: Tasks) -> bool waits {
     }
     assert(got != string.as_bytes("alpha"))
     got == string.as_bytes("bravo")
+}
+
+// MEM-24: each simulated bucket's 1 MiB provider port and clock cell belong
+// to the tasks `bucket.start` spawns, so ending the service refunds them.
+// Starting and ending 8 buckets sequentially must fit a 4 MiB bound sized
+// for one service's port and task.
+@test
+fn bucket_port_refunded_on_end(clock: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    let Ok(held) = (bound bytes 4194304 {
+        bucket_port_refund_holds(clock, tasks)
+    }) else {
+        return Error(())
+    }
+    laws_support.holds(held)
+}
+
+fn bucket_port_refund_holds(clock: Clock, tasks: Tasks) -> bool waits {
+    let mut ips: List[Ip] = list.with_capacity(1)
+    for i in 0u64 .. 8 {
+        let mut spec = bucket.spec(100 + i)
+        spec.server_bytes = 1048576
+        let b = bucket.start(tasks, clock, take spec)
+        list.clear(mut ips)
+        let n = result.unwrap(host.resolve(b.network, "bucket.s3.test", mut ips, At(b.time, 1000)))
+        let report = bucket.finish(take b)
+        if n != 1 || report.writes != 0 {
+            return false
+        }
+    }
+    true
 }

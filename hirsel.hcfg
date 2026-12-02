@@ -13,6 +13,6 @@ pkg_v1.Package(
     tests: Some(Tests(sources: [("tests/support.hirsel", "laws_support"),
         ("tests/batches.hirsel", "s3"), ("tests/credentials.hirsel", "s3"),
         ("tests/sigv4.hirsel", "laws_sigv4"), ("tests/sim.hirsel", "laws_sim"),
-        ("tests/serve.hirsel", "laws_serve")], root_limit: Some(536870912), grants: [Tasks],
+        ("tests/serve.hirsel", "laws_serve")], root_limit: Some(536870912), grants: [Clock, Tasks],
         runs: [])),
 )
