@@ -46,7 +46,7 @@ pub type LaneCounts: shareable + send {
     rows: Inline[RequestCounts, 19]
 }
 
-pub fn request_index(kind: RequestKind) -> u64 {
+pub fn request_index(kind: RequestKind) -> u64 noalloc {
     match kind {
         ObjectRequest(S3Open) => 0,
         ObjectRequest(S3Fetch) => 1,
@@ -71,7 +71,7 @@ pub fn request_index(kind: RequestKind) -> u64 {
 }
 
 pub fn count_attempt(mut counts: RequestCounts, seen: AttemptObservation, retrying: bool,
-    successful: bool) {
+    successful: bool) noalloc {
     counts.attempts = int.saturating_add(counts.attempts, 1)
     if retrying {
         counts.retries = int.saturating_add(counts.retries, 1)
@@ -87,7 +87,7 @@ pub fn count_attempt(mut counts: RequestCounts, seen: AttemptObservation, retryi
     }
 }
 
-pub fn add_counts(mut total: RequestCounts, counts: RequestCounts) {
+pub fn add_counts(mut total: RequestCounts, counts: RequestCounts) noalloc {
     total.jobs = int.saturating_add(total.jobs, counts.jobs)
     total.attempts = int.saturating_add(total.attempts, counts.attempts)
     total.retries = int.saturating_add(total.retries, counts.retries)
@@ -96,7 +96,7 @@ pub fn add_counts(mut total: RequestCounts, counts: RequestCounts) {
     total.successes = int.saturating_add(total.successes, counts.successes)
 }
 
-pub fn method(op: Operation) -> String {
+pub fn method(op: Operation) -> String noalloc {
     match op {
         S3Open => "GET",
         S3Fetch => "GET",
@@ -118,7 +118,7 @@ pub fn method(op: Operation) -> String {
     }
 }
 
-pub fn field_name(index: u64) -> String {
+pub fn field_name(index: u64) -> String noalloc {
     match index {
         0 => "host",
         1 => "if-match",
@@ -134,16 +134,16 @@ pub fn field_name(index: u64) -> String {
     }
 }
 
-pub fn uploads_body(op: Operation) -> bool {
+pub fn uploads_body(op: Operation) -> bool noalloc {
     op == S3Put || op == S3PutConditional || op == S3PutIf || op == S3Part || op == S3Complete ||
         op == S3CompleteConditional
 }
 
-pub fn payload_read(op: Operation) -> bool {
+pub fn payload_read(op: Operation) -> bool noalloc {
     op == S3Fetch || op == S3FetchRange || op == S3FetchChanged
 }
 
-fn ascii(b: u8) -> char {
+fn ascii(b: u8) -> char noalloc {
     option.unwrap(char.from_u32(int.widen(b)))
 }
 
@@ -182,7 +182,7 @@ pub fn fresh_id(random: Random, mut raw: Bytes) -> Inline[u8, 16] {
     id
 }
 
-pub fn decode_id(data: Bytes) -> Option[Inline[u8, 16]] {
+pub fn decode_id(data: Bytes) -> Option[Inline[u8, 16]] noalloc {
     if list.len(data) != 32 {
         return None
     }
@@ -223,7 +223,7 @@ pub type Decision: key =
     | Reject
 
 pub fn classify(op: Operation, phase: Phase, status: u16, code: Bytes, resolving: bool,
-    pinned: bool) -> Decision {
+    pinned: bool) -> Decision noalloc {
     if op == S3PutIf {
         if phase == BeforeRequest || status == 409 || (status == 400 && code == string.as_bytes(
             "RequestTimeout")) {
@@ -297,7 +297,8 @@ pub fn classify(op: Operation, phase: Phase, status: u16, code: Bytes, resolving
     Reject
 }
 
-pub fn header(head: std.http_client.ResponseHead, name: String) -> Option[View[Bytes]] in head {
+pub fn header(head: std.http_client.ResponseHead, name: String) -> Option[View[
+    Bytes]] in head noalloc {
     let key = string.as_bytes(name)
     for i in 0u64 .. std.http_client.field_count(head) {
         let (field, value) = option.unwrap(std.http_client.field_at(head, i))
@@ -308,7 +309,7 @@ pub fn header(head: std.http_client.ResponseHead, name: String) -> Option[View[B
     None
 }
 
-pub fn content_length(head: std.http_client.ResponseHead) -> Option[u64] {
+pub fn content_length(head: std.http_client.ResponseHead) -> Option[u64] noalloc {
     let Some(value) = header(head, "content-length") else {
         return None
     }
@@ -318,15 +319,15 @@ pub fn content_length(head: std.http_client.ResponseHead) -> Option[u64] {
     }
 }
 
-pub fn new_meta() -> s3.Meta {
+pub fn new_meta() -> s3.Meta noalloc {
     s3.Meta(size: 0, etag: empty_tag(), crc64: None, put_id: None)
 }
 
-pub fn empty_tag() -> s3.ETag {
+pub fn empty_tag() -> s3.ETag noalloc {
     s3.ETag(octets: [0; 64], len: 0)
 }
 
-pub fn etag(data: Bytes) -> Result[s3.ETag, s3.Error] {
+pub fn etag(data: Bytes) -> Result[s3.ETag, s3.Error] noalloc {
     if list.len(data) > 64 {
         return Error(Fatal(Malformed))
     }
@@ -338,7 +339,7 @@ pub fn etag(data: Bytes) -> Result[s3.ETag, s3.Error] {
     Ok(result)
 }
 
-pub fn strong_tag(tag: s3.ETag) -> bool {
+pub fn strong_tag(tag: s3.ETag) -> bool noalloc {
     if tag.len < 2 || tag.len > 64 || tag.octets[0] != b'"' || tag.octets[tag.len - 1] != b'"' {
         return false
     }

@@ -60,11 +60,11 @@ pub type Presign: send {
     token: String
 }
 
-fn decimal_digit(n: u64, scale: u64) -> u8 {
+fn decimal_digit(n: u64, scale: u64) -> u8 noalloc {
     b'0' + int.truncate(n / scale % 10)
 }
 
-fn utc_date(day: u64) -> Result[Inline[u8, 8], Error] {
+fn utc_date(day: u64) -> Result[Inline[u8, 8], Error] noalloc {
     let Some(date) = std.time.from_days(int.narrow(day)) else {
         return Error(InvalidDate)
     }
@@ -75,7 +75,7 @@ fn utc_date(day: u64) -> Result[Inline[u8, 8], Error] {
         decimal_digit(m, 10), decimal_digit(m, 1), decimal_digit(d, 10), decimal_digit(d, 1)])
 }
 
-fn amz_date(date: Inline[u8, 8], ms: u64) -> Inline[u8, 16] {
+fn amz_date(date: Inline[u8, 8], ms: u64) -> Inline[u8, 16] noalloc {
     let seconds = ms / 1000
     let h = seconds / 3600 % 24
     let m = seconds / 60 % 60
@@ -103,7 +103,7 @@ fn derive(key: Secret, prefix: Bytes, data: Bytes, uses: String) -> Result[Secre
     }
 }
 
-fn valid_scope(part: String) -> bool {
+fn valid_scope(part: String) -> bool noalloc {
     if part == "" {
         return false
     }
@@ -157,7 +157,7 @@ fn day_key(root: Secret, aws_region: String, service: String, day: u64) -> Resul
     Ok(Daily(day, date, key: take key, scope: arc.new(take scope)))
 }
 
-fn in_grace(ms: u64) -> bool {
+fn in_grace(ms: u64) -> bool noalloc {
     ms / DAY_MS > 0 && ms % DAY_MS < GRACE_MS
 }
 
@@ -180,13 +180,13 @@ pub fn open(c: Clock, take root: Secret, take aws_region: String, take service: 
         keys: SigningKeys(today: take today, yesterday: take yesterday)))
 }
 
-fn share_day(day: Daily) -> Daily {
+fn share_day(day: Daily) -> Daily noalloc {
     Daily(day: day.day, date: day.date, key: secret.share(day.key), scope: arc.share(day.scope))
 }
 
 /// Shares the current keys with a signing lane. Replace the lane's snapshot
 /// when wait_for_change returns. The snapshot carries no derivation authority.
-pub fn share_keys(s: Signer) -> SigningKeys {
+pub fn share_keys(s: Signer) -> SigningKeys noalloc {
     let yesterday = match s.keys.yesterday {
         Some(day) => Some(share_day(day)),
         None => None,
@@ -244,7 +244,8 @@ fn rotate(mut s: Signer, now: u64) -> Result[(), Error] {
     Ok(())
 }
 
-fn select(keys: SigningKeys, now_ms: u64, timestamp_ms: u64) -> Option[View[Daily]] in keys {
+fn select(keys: SigningKeys, now_ms: u64, timestamp_ms: u64) -> Option[View[
+    Daily]] in keys noalloc {
     let day = timestamp_ms / DAY_MS
     let today = now_ms / DAY_MS
     if day != today && !(in_grace(now_ms) && day == today - 1) {
@@ -259,7 +260,7 @@ fn select(keys: SigningKeys, now_ms: u64, timestamp_ms: u64) -> Option[View[Dail
     }
 }
 
-fn mac(key: Secret, data: Bytes) -> Result[Inline[u8, 32], Error] {
+fn mac(key: Secret, data: Bytes) -> Result[Inline[u8, 32], Error] noalloc {
     match secret.hmac_sha256(key, data) {
         Ok(tag) => Ok(tag),
         Error(err) => Error(Mac(err)),
@@ -269,7 +270,7 @@ fn mac(key: Secret, data: Bytes) -> Result[Inline[u8, 32], Error] {
 /// Signs a prepared SigV4 string with the key for timestamp_ms.
 /// now_ms is the unadjusted UTC clock reading. Alloc: none.
 pub fn sign(keys: SigningKeys, now_ms: u64, timestamp_ms: u64, string_to_sign: Bytes) -> Result[
-    Inline[u8, 32], Error] {
+    Inline[u8, 32], Error] noalloc {
     let Some(day) = select(keys, now_ms, timestamp_ms) else {
         return Error(KeyUnavailable)
     }
@@ -418,7 +419,7 @@ fn canonical(mut out: Bytes, r: Request, date: Inline[u8, 16]) -> Result[(), Err
     }
 }
 
-fn access_key_id(access_key: String) -> Result[(), Error] {
+fn access_key_id(access_key: String) -> Result[(), Error] noalloc {
     if access_key == "" {
         return Error(InvalidRequest)
     }
@@ -519,7 +520,7 @@ fn escaped_scope(mut out: Bytes, scope: Bytes) -> Result[(), Error] {
     Ok(())
 }
 
-fn extra_query(query: String) -> bool {
+fn extra_query(query: String) -> bool noalloc {
     let q = string.as_bytes(query)
     for i in 0u64 .. list.len(q) {
         if (i == 0 || q[i - 1] == b'&') && !(q[i] >= b'a' && q[i] <= b'z') {

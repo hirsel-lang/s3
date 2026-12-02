@@ -20,31 +20,32 @@ pub type Limits: send {
 // (RFC 9110 §13.1.5) holds anything but a strong entity tag, which this
 // helper treats as a false condition, serving the whole object. A strong tag
 // is compared once the object's tag is known.
-fn wanted(req: std.http.Request) -> std.http_range.Want {
-    if std.http.method(req) != b"GET" || std.http.field_at(req, b"range", 1) != None {
+fn wanted(req: std.http.Request) -> std.http_range.Want noalloc {
+    if std.http.method(req) != string.as_bytes("GET") || std.http.field_at(req, string.as_bytes(
+        "range"), 1) != None {
         return Whole
     }
-    let Some(value) = std.http.field(req, b"range") else {
+    let Some(value) = std.http.field(req, string.as_bytes("range")) else {
         return Whole
     }
     let Some(want) = std.http_range.parse_range(value) else {
         return Whole
     }
-    match std.http.field(req, b"if-range") {
+    match std.http.field(req, string.as_bytes("if-range")) {
         Some(tag) if list.len(tag) == 0 || tag[0] != b'"' => Whole,
         _ => want,
     }
 }
 
 // False when If-Range names a tag other than the object's.
-fn current(req: std.http.Request, tag: s3.ETag) -> bool {
-    match std.http.field(req, b"if-range") {
+fn current(req: std.http.Request, tag: s3.ETag) -> bool noalloc {
+    match std.http.field(req, string.as_bytes("if-range")) {
         Some(value) => s3.strong_match(tag, value),
         None => true,
     }
 }
 
-fn failure(e: s3.Error) -> u16 {
+fn failure(e: s3.Error) -> u16 noalloc {
     let reason = match e {
         NotFound => return 404,
         Fatal(r) => r,

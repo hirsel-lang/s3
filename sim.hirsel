@@ -240,7 +240,7 @@ pub fn start_service(tasks: Tasks, take config: Config, take plan: std.sim.world
     (Endpoint(network), take running)
 }
 
-pub fn endpoint_network(endpoint: Endpoint) -> Net {
+pub fn endpoint_network(endpoint: Endpoint) -> Net noalloc {
     endpoint.network
 }
 
@@ -512,7 +512,7 @@ fn put_part(mut upload: Upload, n: u64, take body: Bytes) -> Response {
     take response
 }
 
-fn consume(s: String, mut at: u64, wanted: String) -> bool {
+fn consume(s: String, mut at: u64, wanted: String) -> bool noalloc {
     while at < string.byte_len(s) && list.contains(string.as_bytes(" \t\r\n"), string.as_bytes(
         s)[at]) {
         at += 1
@@ -524,7 +524,8 @@ fn consume(s: String, mut at: u64, wanted: String) -> bool {
     true
 }
 
-fn tag_value(s: String, mut at: u64, open: String, close: String) -> Option[View[String]] in s {
+fn tag_value(s: String, mut at: u64, open: String, close: String) -> Option[View[
+    String]] in s noalloc {
     if !consume(s, mut at, open) {
         return None
     }
@@ -824,7 +825,8 @@ type Peer {
     spare: bool
 }
 
-fn new_peer(request: u64, fault: Fault, take plan: std.sim.world.Plan, spare: bool) -> Peer {
+fn new_peer(request: u64, fault: Fault, take plan: std.sim.world.Plan, spare: bool) ->
+    Peer noalloc {
     Peer(request, fault: fault, plan: take plan, state: Reading, head: std.http1.head(),
         cursor: std.http1.cursor(), incoming: list.new(), outgoing: list.new(), waiting: None,
         sent: 0, read_closed: false, write_closed: false, spare: spare)
@@ -1037,7 +1039,7 @@ fn decide(gate: Gate, mut bucket: Bucket, take input: Incoming, fault: Fault, re
     Decision(response: Some(take response), reset, applied, head)
 }
 
-fn bytes_prefix(value: Bytes, prefix: Bytes) -> bool {
+fn bytes_prefix(value: Bytes, prefix: Bytes) -> bool noalloc {
     let n = list.len(prefix)
     list.len(value) >= n && list.slice(value, 0, n) == prefix
 }
@@ -1057,7 +1059,7 @@ fn answer(mut served: Served[NetOp], take call: Call[NetOp], response: NetReply)
     false
 }
 
-fn matches_closed(state: ReadState) -> bool {
+fn matches_closed(state: ReadState) -> bool noalloc {
     match state {
         Sending => true,
         ResetPeer => true,
@@ -1157,7 +1159,7 @@ fn operate(config: Config, mut bucket: Bucket, mut peer: Peer, clock: Clock, op:
     }
 }
 
-fn is_read(op: NetOp) -> bool {
+fn is_read(op: NetOp) -> bool noalloc {
     match op {
         Recv(..) => true,
         Ready(..) => true,
@@ -1165,21 +1167,21 @@ fn is_read(op: NetOp) -> bool {
     }
 }
 
-fn stalled(peer: Peer, clock: Clock) -> bool {
+fn stalled(peer: Peer, clock: Clock) -> bool noalloc {
     if let Stall(until) = peer.fault {
         return host.mono_ns(clock) < until
     }
     false
 }
 
-fn is_parked(state: ReadState) -> bool {
+fn is_parked(state: ReadState) -> bool noalloc {
     match state {
         Parked => true,
         _ => false
     }
 }
 
-fn name_operation(op: NetOp) -> bool {
+fn name_operation(op: NetOp) -> bool noalloc {
     match op {
         Resolve(..) => true,
         Handshake(..) => true,
@@ -1187,7 +1189,7 @@ fn name_operation(op: NetOp) -> bool {
     }
 }
 
-fn socket(op: NetOp) -> Option[u64] {
+fn socket(op: NetOp) -> Option[u64] noalloc {
     match op {
         Send(socket: id, ..) => Some(id),
         Recv(socket: id, ..) => Some(id),
@@ -1220,7 +1222,8 @@ fn seen(counts: Map[RequestKey, Progress], method: String, key: String, n: u64, 
     reached(counts, target, n, applied)
 }
 
-fn reached(counts: Map[RequestKey, Progress], target: RequestKey, n: u64, applied: bool) -> bool {
+fn reached(counts: Map[RequestKey, Progress], target: RequestKey, n: u64, applied: bool) ->
+    bool noalloc {
     if let Some(progress) = map.get(counts, target) {
         return if applied {
             list.contains(progress.applied, n)
@@ -1572,7 +1575,7 @@ pub fn serve(tasks: Tasks, network: Net, n: Config, mut plan: std.sim.world.Plan
     report(take bucket, next - 1, withdrawn, take connects)
 }
 
-fn new_bucket() -> Bucket {
+fn new_bucket() -> Bucket noalloc {
     Bucket(head_writes: list.new(), requests: list.new(), objects: map.new(), uploads: map.new(),
         next_upload: 1, writes: 0, served: 0, disconnected: false,
         fragment_trace: 0xcbf29ce484222325)

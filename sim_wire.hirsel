@@ -17,7 +17,7 @@ pub fn piece(mut out: String, data: Bytes, lo: u64, hi: u64) {
     string.push(mut out, text)
 }
 
-fn nibble(c: u8) -> Option[u8] {
+fn nibble(c: u8) -> Option[u8] noalloc {
     if c >= b'0' && c <= b'9' {
         return Some(c - b'0')
     }
@@ -59,7 +59,7 @@ pub fn decode(mut out: String, text: String) -> bool {
     true
 }
 
-pub fn or_else(value: Option[u64], fallback: u64) -> u64 {
+pub fn or_else(value: Option[u64], fallback: u64) -> u64 noalloc {
     match value {
         Some(n) => n,
         None => fallback
@@ -116,7 +116,7 @@ pub fn parse_headers(raw: Bytes, head: std.http1.Head) -> Option[Map[String, Str
     Some(take out)
 }
 
-pub fn u64_field(s: String) -> Option[u64] {
+pub fn u64_field(s: String) -> Option[u64] noalloc {
     let parsed: Result[u64, ParseError] = int.parse(s)
     match parsed {
         Ok(n) => Some(n),
@@ -124,7 +124,7 @@ pub fn u64_field(s: String) -> Option[u64] {
     }
 }
 
-pub fn body_length(fields: Map[String, String]) -> Option[u64] {
+pub fn body_length(fields: Map[String, String]) -> Option[u64] noalloc {
     if map.get(fields, "transfer-encoding") != None {
         return None
     }

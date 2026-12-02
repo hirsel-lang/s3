@@ -1,4 +1,4 @@
-pub fn decimal(b: Bytes, lo: u64, hi: u64) -> Result[u64, s3.Error] {
+pub fn decimal(b: Bytes, lo: u64, hi: u64) -> Result[u64, s3.Error] noalloc {
     match int.parse_decimal_span(b, lo, hi, 18446744073709551615u64) {
         Ok(n) => Ok(n),
         Error(_) => Error(Fatal(Malformed)),
@@ -11,7 +11,7 @@ pub type Range: send {
     size: u64
 }
 
-pub fn content_range(b: Bytes) -> Result[Range, s3.Error] {
+pub fn content_range(b: Bytes) -> Result[Range, s3.Error] noalloc {
     if list.len(b) < 11 || list.slice(b, 0, 6) != string.as_bytes("bytes ") {
         return Error(Fatal(Malformed))
     }

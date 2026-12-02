@@ -34,7 +34,7 @@ type Driver: send {
     real: Clock
 }
 
-pub fn spec(seed: u64) -> Spec {
+pub fn spec(seed: u64) -> Spec noalloc {
     Spec(seed, cut: None, faults: list.new(), holds: list.new(), plan: std.sim.world.plan(seed),
         latency_ns: 0, max_body: 16777216, server_bytes: 33554432)
 }

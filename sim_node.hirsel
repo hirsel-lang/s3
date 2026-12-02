@@ -8,17 +8,17 @@ pub opaque type Nodes: send {
 
 const NODE_PATH: String = "sim-s3-node"
 
-pub fn nodes() -> Nodes {
+pub fn nodes() -> Nodes noalloc {
     Nodes(joined: list.new(), cut: list.new(), owners: list.new())
 }
 
 /// Whether `address` is a node's own address for the service.
-pub fn joined(n: Nodes, address: Addr) -> bool {
+pub fn joined(n: Nodes, address: Addr) -> bool noalloc {
     list.contains(n.joined, address)
 }
 
 /// Whether connections through `address` are cut.
-pub fn severed(n: Nodes, address: Addr) -> bool {
+pub fn severed(n: Nodes, address: Addr) -> bool noalloc {
     list.contains(n.cut, address)
 }
 
