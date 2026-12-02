@@ -171,12 +171,16 @@ fn presigned_urls_holds() -> bool {
     let put =
         "https://examplebucket.s3.amazonaws.com/upload/part%201.bin?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130524T000000Z&X-Amz-Expires=3600&X-Amz-Security-Token=FQoG%2Fab%2Bcd%3D%3D&X-Amz-SignedHeaders=host&partNumber=1&uploadId=VXBsb2FkIElE&X-Amz-Signature=e025ee5820afe5a2e5f233ca9c4ae0e9e299d158af9999b041c3f3f5098c5e0d"
     result.unwrap(presign(keys, Get, "/test.txt", "", 86400, "", mut scratch, mut out))
-    if out != string.as_bytes(get) {
+    let get_string_to_sign =
+        "AWS4-HMAC-SHA256\n20130524T000000Z\n20130524/us-east-1/s3/aws4_request\n3bfa292879f6447bbcda7001decf97f4a54dc650c8942174ae0a9121cf58ad04"
+    if out != string.as_bytes(get) || scratch != string.as_bytes(get_string_to_sign) {
         return false
     }
     result.unwrap(presign(keys, Put, "/upload/part%201.bin", "partNumber=1&uploadId=VXBsb2FkIElE",
         3600, "FQoG/ab+cd==", mut scratch, mut out))
-    if out != string.as_bytes(put) {
+    let put_string_to_sign =
+        "AWS4-HMAC-SHA256\n20130524T000000Z\n20130524/us-east-1/s3/aws4_request\n20a8f3c8841dded5c4a464b5af8598698785c96a3f3e1217dbfd98f0bc74b63b"
+    if out != string.as_bytes(put) || scratch != string.as_bytes(put_string_to_sign) {
         return false
     }
     // 604800 s (7 days) is the SigV4 maximum and is accepted; 0 and 604801 are
@@ -191,4 +195,108 @@ fn presigned_urls_holds() -> bool {
         }
     }
     true
+}
+
+// AWS aws4_testsuite at botocore 68dc87f17df7e9645bd73eb81db04c4b956ec865,
+// tests/unit/auth/aws4_testsuite. The signer takes a canonical request
+// target and lowercased, sorted, coalesced field names from the caller.
+// The published string-to-sign checks the digest of the .creq bytes.
+// The .authz field checks the signature over those same bytes.
+type AwsVector {
+    name: String,
+    method: String,
+    uri: String,
+    query: String,
+    fields: List[(String, String)],
+    body: String,
+    string_to_sign: String,
+    authorization: String,
+}
+
+@test
+fn aws_canonical_request_vectors() -> Result[(), ()] {
+    let (c, _) = provide.clock(0, SIGNED_AT)
+    let root = result.unwrap(secret.seal(string.into_bytes(
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"), "kdf"))
+    let signer = result.unwrap(sigv4.open(c, take root, "us-east-1", "service"))
+    let keys = sigv4.share_keys(signer)
+    let mut scratch: Bytes = list.with_capacity(512)
+    let mut out: Bytes = list.with_capacity(512)
+    let vectors: List[AwsVector] =[
+        AwsVector(name: "get-header-value-trim", method: "GET", uri: "/", query: "", fields: [(
+            "host", "example.amazonaws.com"), ("my-header1", " value1"), ("my-header2",
+            " \"a   b   c\""), ("x-amz-date", "20150830T123600Z")], body: "",
+            string_to_sign: "AWS4-HMAC-SHA256\n20150830T123600Z\n20150830/us-east-1/service/aws4_request\na726db9b0df21c14f559d0a978e563112acb1b9e05476f0a6a1c7d68f28605c7",
+            authorization: "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=host;my-header1;my-header2;x-amz-date, Signature=acc3ed3afb60bb290fc8d2dd0098b9911fcaa05412b367055dee359757a9c736"),
+        AwsVector(name: "get-header-key-duplicate", method: "GET", uri: "/", query: "", fields: [(
+            "host", "example.amazonaws.com"), ("my-header1", "value2,value2,value1"), ("x-amz-date",
+            "20150830T123600Z")], body: "",
+            string_to_sign: "AWS4-HMAC-SHA256\n20150830T123600Z\n20150830/us-east-1/service/aws4_request\ndc7f04a3abfde8d472b0ab1a418b741b7c67174dad1551b4117b15527fbe966c",
+            authorization: "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=host;my-header1;x-amz-date, Signature=c9d5ea9f3f72853aea855b47ea873832890dbdd183b4468f858259531a5138ea"),
+        AwsVector(name: "get-header-value-order", method: "GET", uri: "/", query: "", fields: [(
+            "host", "example.amazonaws.com"), ("my-header1", "value4,value1,value3,value2"), (
+            "x-amz-date", "20150830T123600Z")], body: "",
+            string_to_sign: "AWS4-HMAC-SHA256\n20150830T123600Z\n20150830/us-east-1/service/aws4_request\n31ce73cd3f3d9f66977ad3dd957dc47af14df92fcd8509f59b349e9137c58b86",
+            authorization: "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=host;my-header1;x-amz-date, Signature=08c7e5a9acfcfeb3ab6b2185e75ce8b1deb5e634ec47601a50643f830c755c01"),
+        AwsVector(name: "get-unreserved", method: "GET",
+            uri: "/-._~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", query: "",
+            fields: [("host", "example.amazonaws.com"), ("x-amz-date", "20150830T123600Z")],
+            body: "",
+            string_to_sign: "AWS4-HMAC-SHA256\n20150830T123600Z\n20150830/us-east-1/service/aws4_request\n6a968768eefaa713e2a6b16b589a8ea192661f098f37349f4e2c0082757446f9",
+            authorization: "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=host;x-amz-date, Signature=07ef7494c76fa4850883e2b006601f940f8a34d404d0cfa977f52a65bbf5f24f"),
+        AwsVector(name: "get-utf8", method: "GET", uri: "/%E1%88%B4", query: "", fields: [("host",
+            "example.amazonaws.com"), ("x-amz-date", "20150830T123600Z")], body: "",
+            string_to_sign: "AWS4-HMAC-SHA256\n20150830T123600Z\n20150830/us-east-1/service/aws4_request\n2a0a97d02205e45ce2e994789806b19270cfbbb0921b278ccf58f5249ac42102",
+            authorization: "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=host;x-amz-date, Signature=8318018e0b0f223aa2bbf98705b62bb787dc9c0e678f255a891fd03141be5d85"),
+        AwsVector(name: "get-vanilla-query-order-encoded", method: "GET", uri: "/",
+            query: "%E1%88%B4=Value1&Param=Value2&Param-3=Value3", fields: [("host",
+            "example.amazonaws.com"), ("x-amz-date", "20150830T123600Z")], body: "",
+            string_to_sign: "AWS4-HMAC-SHA256\n20150830T123600Z\n20150830/us-east-1/service/aws4_request\n868294f5c38bd141c4972a373a76654f1418a8e4fc18b2e7903ae45e8ae0ec71",
+            authorization: "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=host;x-amz-date, Signature=371d3713e185cc334048618a97f809c9ffe339c62934c032af5a0e595648fcac"),
+        AwsVector(name: "get-vanilla-query-order-value", method: "GET", uri: "/",
+            query: "Param1=value1&Param1=value2", fields: [("host", "example.amazonaws.com"), (
+            "x-amz-date", "20150830T123600Z")], body: "",
+            string_to_sign: "AWS4-HMAC-SHA256\n20150830T123600Z\n20150830/us-east-1/service/aws4_request\nc968629d70850097a2d8781c9bf7edcb988b04cac14cca9be4acc3595f884606",
+            authorization: "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=host;x-amz-date, Signature=5772eed61e12b33fae39ee5e7012498b51d56abc0abb7c60486157bd471c4694"),
+        AwsVector(name: "get-vanilla-utf8-query", method: "GET", uri: "/", query: "%E1%88%B4=bar",
+            fields: [("host", "example.amazonaws.com"), ("x-amz-date", "20150830T123600Z")],
+            body: "",
+            string_to_sign: "AWS4-HMAC-SHA256\n20150830T123600Z\n20150830/us-east-1/service/aws4_request\neb30c5bed55734080471a834cc727ae56beb50e5f39d1bff6d0d38cb192a7073",
+            authorization: "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=host;x-amz-date, Signature=2cdec8eed098649ff3a119c94853b13c643bcf08f8b0a1d91e12c9027818dd04"),
+        AwsVector(name: "post-header-value-case", method: "POST", uri: "/", query: "", fields: [(
+            "host", "example.amazonaws.com"), ("my-header1", "VALUE1"), ("x-amz-date",
+            "20150830T123600Z")], body: "",
+            string_to_sign: "AWS4-HMAC-SHA256\n20150830T123600Z\n20150830/us-east-1/service/aws4_request\nd51ced243e649e3de6ef63afbbdcbca03131a21a7103a1583706a64618606a93",
+            authorization: "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=host;my-header1;x-amz-date, Signature=cdbc9802e29d2942e5e10b5bccfdd67c5f22c7c4e8ae67b53629efa58b974b7d"),
+        AwsVector(name: "post-x-www-form-urlencoded", method: "POST", uri: "/", query: "", fields: [
+            ("content-type", "application/x-www-form-urlencoded"), ("host",
+            "example.amazonaws.com"), ("x-amz-date", "20150830T123600Z")], body: "Param1=value1",
+            string_to_sign: "AWS4-HMAC-SHA256\n20150830T123600Z\n20150830/us-east-1/service/aws4_request\n42a5e5bb34198acb3e84da4f085bb7927f2bc277ca766e6d19c73c2154021281",
+            authorization: "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature=ff11897932ad3f4e8b18135d722051e5ac45fc38421b1da7b9d196a0fe09473a"),
+    ]
+    for v in vectors {
+        let mut headers: List[std.http_client.Header] = list.with_capacity(list.len(v.fields))
+        for (name, value) in v.fields {
+            list.push(mut headers, field(name, value))
+        }
+        let payload = sha256.hash(string.as_bytes(v.body))
+        let r = sigv4.Request(method: clone(v.method), uri: clone(v.uri), query: clone(v.query),
+            headers: take headers, payload: Sha256(payload))
+        result.unwrap(sigv4.authorize(keys, mut out, mut scratch, SIGNED_AT, SIGNED_AT,
+            "AKIDEXAMPLE", r))
+        if scratch != string.as_bytes(v.string_to_sign) || out != string.as_bytes(v.authorization) {
+            fail(clone(v.name))
+        }
+    }
+    // The multiline AWS fixture uses obsolete HTTP field folding. The
+    // signing boundary refuses it instead of interpreting its line breaks.
+    let folded = sigv4.Request(method: "GET", uri: "/", query: "", headers: [
+        field("host", "example.amazonaws.com"),
+        field("my-header1", "value1\r\n  value2\r\n     value3"),
+        field("x-amz-date", "20150830T123600Z"),
+    ], payload: Sha256(sha256.hash(b"")))
+    match sigv4.authorize(keys, mut out, mut scratch, SIGNED_AT, SIGNED_AT, "AKIDEXAMPLE", folded) {
+        Error(InvalidRequest) => Ok(()),
+        _ => Error(()),
+    }
 }
