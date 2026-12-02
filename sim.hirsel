@@ -103,7 +103,21 @@ pub opaque type Endpoint: send {
 /// The request rules both serving modes share.
 type Rules: send {
     exists_status: u16,
-    max_body: u64
+    max_body: u64,
+    aws_region: String
+}
+
+fn scope_region(credential: String) -> String {
+    let Some((_, rest1)) = string.split_once(credential, "/") else {
+        return string.new()
+    }
+    let Some((_, rest2)) = string.split_once(rest1, "/") else {
+        return string.new()
+    }
+    let Some((aws_region, _)) = string.split_once(rest2, "/") else {
+        return string.new()
+    }
+    string.from(aws_region)
 }
 
 /// How a served bucket checks SigV4. `Scoped` takes one fixed credential
@@ -681,8 +695,15 @@ fn dispatch(rules: Rules, mut bucket: Bucket, req: sim_wire.WireRequest, take bo
     }
     if req.method == "GET" && req.target.key == "" {
         if map.contains(req.target.query, "location") {
-            return reply(200,
-                "<LocationConstraint xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">global</LocationConstraint>")
+            if rules.aws_region == "" || rules.aws_region == "us-east-1" {
+                return reply(200,
+                    "<LocationConstraint xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"/>")
+            }
+            let mut xml = string.from(
+                "<LocationConstraint xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">")
+            sim_wire.xml_text(mut xml, rules.aws_region)
+            string.push(mut xml, "</LocationConstraint>")
+            return reply(200, take xml)
         }
         if map.get(req.target.query, "uploads") != None {
             return list_uploads(bucket.uploads, req.target.query)
@@ -1442,8 +1463,9 @@ pub fn serve(tasks: Tasks, network: Net, n: Config, mut plan: std.sim.world.Plan
     assert(n.exists_status == 412 || n.exists_status == 304)
     assert(!std.sim.net.interrupted(n.network))
     let mut port = take served
-    let gate = Gate(rules: Rules(exists_status: n.exists_status, max_body: n.max_body), cut: clone(
-        n.cut), signing: Scoped(clone(n.credential), secret.share(n.signing_key)))
+    let gate = Gate(rules: Rules(exists_status: n.exists_status, max_body: n.max_body,
+        aws_region: scope_region(n.credential)), cut: clone(n.cut), signing: Scoped(clone(
+        n.credential), secret.share(n.signing_key)))
     let mut bucket = new_bucket()
     let mut peers: Map[u64, Peer] = map.new()
     let mut connects: List[(Addr, u64)] = list.new()
@@ -1622,8 +1644,8 @@ fn serve_connection(request: u64, gate: Gate, mut bucket: Bucket, take conn: Soc
 pub fn serve_loopback(mut listener: Listener, take service: Loopback, clock: Clock) ->
     Report waits {
     assert(service.exists_status == 412 || service.exists_status == 304)
-    let gate = Gate(rules: Rules(exists_status: service.exists_status, max_body: service.max_body),
-        cut: None, signing: Rooted(take service))
+    let gate = Gate(rules: Rules(exists_status: service.exists_status, max_body: service.max_body,
+        aws_region: clone(service.aws_region)), cut: None, signing: Rooted(take service))
     let mut bucket = new_bucket()
     let mut accepted = 0u64
     while let Ok((take conn, _)) = host.accept(mut listener, Never) {

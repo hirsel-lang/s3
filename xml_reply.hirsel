@@ -1,13 +1,356 @@
 type Error = s3.Error
 
+type QNameScan = QNameNeedMore | QNameMalformed | QNameOk(name_end: u64, local_start: u64)
+
+pkg type TagScan =
+    NeedMore
+    | MalformedTag
+    | Special(u64)
+    | Open(name_start: u64, name_end: u64, local_start: u64, tag_end: u64, self_closing: bool)
+    | Close(name_start: u64, name_end: u64, local_start: u64, tag_end: u64)
+
+pkg type CloseScan = NeedMoreClose | MalformedClose | Closed(body_end: u64, close_end: u64)
+
+pkg type ElementScan =
+    NotFoundElement
+    | MalformedElement
+    | FoundElement(body_start: u64, body_end: u64, close_end: u64, self_closing: bool)
+
+fn is_xml_ws(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+fn is_name_start(b: u8) -> bool {
+    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_' || b >= 0x80
+}
+
+fn is_name_char(b: u8) -> bool {
+    is_name_start(b) || (b >= b'0' && b <= b'9') || b == b'-' || b == b'.'
+}
+
+fn scan_qname(b: Bytes, start: u64) -> QNameScan {
+    let n = list.len(b)
+    if start >= n {
+        return QNameNeedMore
+    }
+    if !is_name_start(b[start]) {
+        return QNameMalformed
+    }
+    let mut pos = start + 1
+    let mut local_start = start
+    let mut seen_colon = false
+    while pos < n {
+        let ch = b[pos]
+        if is_name_char(ch) {
+            pos += 1
+        } else if ch == b':' {
+            if seen_colon {
+                return QNameMalformed
+            }
+            seen_colon = true
+            pos += 1
+            local_start = pos
+            if pos >= n {
+                return QNameNeedMore
+            }
+            if !is_name_start(b[pos]) {
+                return QNameMalformed
+            }
+            pos += 1
+        } else {
+            return QNameOk(name_end: pos, local_start)
+        }
+    }
+    QNameNeedMore
+}
+
+fn prefix_matches(b: Bytes, at: u64, needle: Bytes) -> bool {
+    let avail = order.min(list.len(b) - at, list.len(needle))
+    list.slice(b, at, at + avail) == list.slice(needle, 0, avail)
+}
+
+/// Scans one XML tag, comment, processing instruction, or CDATA section
+/// starting at `lt` (`b[lt] == b'<'`).
+pkg fn scan_tag(b: Bytes, lt: u64) -> TagScan {
+    let n = list.len(b)
+    if lt >= n || b[lt] != b'<' {
+        return MalformedTag
+    }
+    if lt + 1 >= n {
+        return NeedMore
+    }
+    let next = b[lt + 1]
+    if next == b'?' {
+        let Some(end) = fragment(b, lt + 2, b"?>") else {
+            return NeedMore
+        }
+        return Special(end + 2)
+    }
+    if next == b'!' {
+        if prefix_matches(b, lt, b"<!--") {
+            if n - lt < 4 {
+                return NeedMore
+            }
+            let Some(end) = fragment(b, lt + 4, b"-->") else {
+                return NeedMore
+            }
+            return Special(end + 3)
+        }
+        if prefix_matches(b, lt, b"<![CDATA[") {
+            if n - lt < 9 {
+                return NeedMore
+            }
+            let Some(end) = fragment(b, lt + 9, b"]]>") else {
+                return NeedMore
+            }
+            return Special(end + 3)
+        }
+        return MalformedTag
+    }
+    if next == b'/' {
+        let QNameOk(name_end, local_start) = scan_qname(b, lt + 2) else {
+            return match scan_qname(b, lt + 2) {
+                QNameNeedMore => NeedMore,
+                _ => MalformedTag,
+            }
+        }
+        let mut pos = name_end
+        while pos < n && is_xml_ws(b[pos]) {
+            pos += 1
+        }
+        if pos >= n {
+            return NeedMore
+        }
+        if b[pos] != b'>' {
+            return MalformedTag
+        }
+        return Close(name_start: lt + 2, name_end, local_start, tag_end: pos + 1)
+    }
+    let QNameOk(name_end, local_start) = scan_qname(b, lt + 1) else {
+        return match scan_qname(b, lt + 1) {
+            QNameNeedMore => NeedMore,
+            _ => MalformedTag,
+        }
+    }
+    let mut pos = name_end
+    loop {
+        let mut saw_ws = false
+        while pos < n && is_xml_ws(b[pos]) {
+            saw_ws = true
+            pos += 1
+        }
+        if pos >= n {
+            return NeedMore
+        }
+        if b[pos] == b'>' {
+            return Open(name_start: lt + 1, name_end, local_start, tag_end: pos + 1,
+                self_closing: false)
+        }
+        if b[pos] == b'/' {
+            if pos + 1 >= n {
+                return NeedMore
+            }
+            if b[pos + 1] == b'>' {
+                return Open(name_start: lt + 1, name_end, local_start, tag_end: pos + 2,
+                    self_closing: true)
+            }
+            return MalformedTag
+        }
+        if !saw_ws {
+            return MalformedTag
+        }
+        let QNameOk(name_end: attr_end, ..) = scan_qname(b, pos) else {
+            return match scan_qname(b, pos) {
+                QNameNeedMore => NeedMore,
+                _ => MalformedTag,
+            }
+        }
+        pos = attr_end
+        while pos < n && is_xml_ws(b[pos]) {
+            pos += 1
+        }
+        if pos >= n {
+            return NeedMore
+        }
+        if b[pos] != b'=' {
+            return MalformedTag
+        }
+        pos += 1
+        while pos < n && is_xml_ws(b[pos]) {
+            pos += 1
+        }
+        if pos >= n {
+            return NeedMore
+        }
+        let quote = b[pos]
+        if quote != b'"' && quote != b'\'' {
+            return MalformedTag
+        }
+        pos += 1
+        while pos < n && b[pos] != quote {
+            if b[pos] == b'<' {
+                return MalformedTag
+            }
+            pos += 1
+        }
+        if pos >= n {
+            return NeedMore
+        }
+        pos += 1
+    }
+}
+
+/// Scans forward from `from` for the matching closing tag of `open_qname`,
+/// validating intervening tags and tracking nested elements of the same QName.
+pkg fn find_close_tag(b: Bytes, from: u64, open_qname: Bytes) -> CloseScan {
+    let n = list.len(b)
+    let mut cursor = from
+    let mut depth = 1u64
+    loop {
+        let Some(lt) = list.find_byte(b, cursor, n, b'<') else {
+            return NeedMoreClose
+        }
+        match scan_tag(b, lt) {
+            NeedMore => return NeedMoreClose,
+            MalformedTag => return MalformedClose,
+            Special(next_at) => {
+                cursor = next_at
+            },
+            Open(name_start, name_end, tag_end, self_closing, ..) => {
+                if !self_closing && list.slice(b, name_start, name_end) == open_qname {
+                    depth += 1
+                }
+                cursor = tag_end
+            },
+            Close(name_start, name_end, tag_end, ..) => {
+                if list.slice(b, name_start, name_end) == open_qname {
+                    depth -= 1
+                    if depth == 0 {
+                        return Closed(body_end: lt, close_end: tag_end)
+                    }
+                }
+                cursor = tag_end
+            },
+        }
+    }
+}
+
+/// Finds the first element starting at or after `from` whose local name matches
+/// `local_name`, accepting attributes, self-closing tags, and optional
+/// namespace prefixes while rejecting malformed or truncated tags.
+pkg fn find_element(b: Bytes, from: u64, local_name: Bytes) -> ElementScan {
+    let n = list.len(b)
+    let mut cursor = from
+    loop {
+        let Some(lt) = list.find_byte(b, cursor, n, b'<') else {
+            return NotFoundElement
+        }
+        match scan_tag(b, lt) {
+            NeedMore => return MalformedElement,
+            MalformedTag => return MalformedElement,
+            Special(next_at) => {
+                cursor = next_at
+            },
+            Open(name_start, name_end, local_start, tag_end, self_closing) => {
+                if list.slice(b, local_start, name_end) == local_name {
+                    if self_closing {
+                        return FoundElement(body_start: tag_end, body_end: tag_end,
+                            close_end: tag_end, self_closing: true)
+                    }
+                    let qname = list.slice(b, name_start, name_end)
+                    return match find_close_tag(b, tag_end, qname) {
+                        Closed(body_end, close_end) => FoundElement(body_start: tag_end, body_end,
+                            close_end, self_closing: false),
+                        _ => MalformedElement,
+                    }
+                }
+                cursor = tag_end
+            },
+            Close(tag_end, ..) => {
+                cursor = tag_end
+            },
+        }
+    }
+}
+
+/// Reports whether `b` contains an open or self-closing element whose local
+/// name equals `local_name`.
+pkg fn has_element(b: Bytes, local_name: Bytes) -> bool {
+    let n = list.len(b)
+    let mut cursor = 0u64
+    while let Some(lt) = list.find_byte(b, cursor, n, b'<') {
+        match scan_tag(b, lt) {
+            NeedMore => return false,
+            MalformedTag => return false,
+            Special(next_at) => {
+                cursor = next_at
+            },
+            Open(name_end, local_start, tag_end, ..) => {
+                if list.slice(b, local_start, name_end) == local_name {
+                    return true
+                }
+                cursor = tag_end
+            },
+            Close(tag_end, ..) => {
+                cursor = tag_end
+            },
+        }
+    }
+    false
+}
+
+/// Reports whether `b` contains a well-formed closing tag for `local_name`,
+/// matching the opening tag's namespace prefix when an opening tag was seen.
+pkg fn has_closed_element(b: Bytes, local_name: Bytes) -> bool {
+    let n = list.len(b)
+    let mut cursor = 0u64
+    let mut open_qname: Option[(u64, u64)] = None
+    let mut closed = false
+    while let Some(lt) = list.find_byte(b, cursor, n, b'<') {
+        match scan_tag(b, lt) {
+            NeedMore => return false,
+            MalformedTag => return false,
+            Special(next_at) => {
+                cursor = next_at
+            },
+            Open(name_start, name_end, local_start, tag_end, self_closing) => {
+                if !self_closing && list.slice(b, local_start, name_end) == local_name {
+                    if let None = open_qname {
+                        open_qname = Some((name_start, name_end))
+                    }
+                }
+                cursor = tag_end
+            },
+            Close(name_start, name_end, local_start, tag_end) => {
+                if list.slice(b, local_start, name_end) == local_name {
+                    match open_qname {
+                        Some((os, oe)) => {
+                            if list.slice(b, name_start, name_end) != list.slice(b, os, oe) {
+                                return false
+                            }
+                            closed = true
+                        },
+                        None => {
+                            closed = true
+                        },
+                    }
+                }
+                cursor = tag_end
+            },
+        }
+    }
+    closed
+}
+
+/// Returns the raw inner slice of the first element matching local name `tag`,
+/// accepting attributes, self-closing tags (returning `""`), and optional
+/// namespace prefixes. Returns `None` if absent or malformed.
 pub fn xml_field(data: String, tag: String) -> Option[View[String]] in data {
-    let mut opening = string.from("<")
-    string.push(mut opening, tag)
-    string.push_char(mut opening, '>')
-    let mut closing = string.from("</")
-    string.push(mut closing, tag)
-    string.push_char(mut closing, '>')
-    xml_content(data, opening, closing)
+    let octets = string.as_bytes(data)
+    match find_element(octets, 0, string.as_bytes(tag)) {
+        FoundElement(body_start, body_end, ..) => Some(string.slice(data, body_start, body_end)),
+        _ => None,
+    }
 }
 
 pub fn xml_content(data: String, opening: String, closing: String) -> Option[View[String]] in data {
@@ -100,21 +443,22 @@ pub fn fragment(b: Bytes, begin_at: u64, needle: Bytes) -> Option[u64] {
 }
 
 /// The decoded text of a GetBucketLocation body's LocationConstraint.
+/// Accepts AWS's self-closing `<LocationConstraint xmlns="..."/>` for us-east-1
+/// (returning `Ok("")`), empty paired forms, non-empty paired forms,
+/// attributes, and optional namespace prefixes while rejecting malformed XML.
 pkg fn location_setting(text: String) -> Result[String, s3.Error] {
-    let Some(at) = string.find(text, 0, "<LocationConstraint") else {
+    let octets = string.as_bytes(text)
+    let FoundElement(body_start, body_end, self_closing, ..) = find_element(octets, 0,
+        b"LocationConstraint") else {
         return Error(Fatal(Malformed))
     }
-    let suffix = at + string.byte_len("<LocationConstraint")
-    let Some(close) = string.find(text, suffix, ">") else {
-        return Error(Fatal(Malformed))
+    if self_closing {
+        return Ok(string.new())
     }
-    if suffix != close && !string.starts_with(string.slice(text, suffix, close), " ") {
-        return Error(Fatal(Malformed))
-    }
-    let Some(end) = string.find(text, close + 1, "</LocationConstraint>") else {
+    if list.find_byte(octets, body_start, body_end, b'<') != None {
         return Error(Fatal(Malformed))
     }
     let mut value = string.new()
-    decode_xml(mut value, string.slice(text, close + 1, end))?
+    decode_xml(mut value, string.slice(text, body_start, body_end))?
     Ok(take value)
 }

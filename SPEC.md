@@ -222,9 +222,14 @@ paths and headers, interpret responses, and accumulate request counts. Use
 ### S3-4: XML replies
 
 The object client uses these helpers to locate and decode the XML fields
-in S3 response bodies. `decode_xml(mut out, data)` appends `data` with its entities decoded,
-reserving `byte_len(data)` first; a malformed entity is `Fatal(Malformed)` and leaves `out` at
-its entry length.
+in S3 response bodies. `xml_field(data, tag)` locates the first element whose
+local name matches `tag`, accepting attributes, self-closing empty tags
+(returning `""`), and optional namespace prefixes while rejecting malformed or
+truncated tags. `decode_xml(mut out, data)` appends `data` with its entities
+decoded, reserving `byte_len(data)` first; a malformed entity is
+`Fatal(Malformed)` and leaves `out` at its entry length. `GetBucketLocation`
+accepts AWS's self-closing `<LocationConstraint xmlns="..."/>` for `us-east-1`
+(returning `""`) as well as empty and non-empty paired forms.
 
 ### S3-5: Signature Version 4
 
@@ -423,7 +428,7 @@ access.
 
 PUT and multipart completion support `If-None-Match` and `If-Match`. GET
 supports a single range, optionally pinned with `If-Match`. HEAD
-returns the object's length, ETag and user metadata. A matching `If-None-Match` on GET returns 304. The bucket location fixture returns `global`, and its encryption fixture returns `AES256`. ListObjectsV2 orders keys
+returns the object's length, ETag and user metadata. A matching `If-None-Match` on GET returns 304. The bucket location fixture returns an empty self-closing `LocationConstraint` for `us-east-1` (or an empty region) and a paired `LocationConstraint` with the configured region otherwise, and its encryption fixture returns `AES256`. ListObjectsV2 orders keys
 lexically and supports prefix, start-after, max-keys and continuation tokens.
 ETags are opaque. The mock uses the first 128 bits of SHA-256 and permits small multipart parts
 for bounded tests. The configured body limit also applies to the assembled

@@ -864,8 +864,7 @@ fn object_register_worker(take requests: s3.Requests) -> bool waits {
     let Ok(Some(observed)) = changed else {
         return false
     }
-    location == "global" && intact && observed.etag == next.etag && current == string.as_bytes(
-        "next")
+    location == "" && intact && observed.etag == next.etag && current == string.as_bytes("next")
 }
 
 type HeldWire: send {
@@ -1162,4 +1161,198 @@ fn stall_does_not_block_healthy_client(tasks: Tasks) -> Result[(), ()] waits {
     } else {
         Error(())
     }
+}
+
+fn send_raw(mut w: WriteHalf, data: Bytes, until: core.Until) waits {
+    let mut at = 0u64
+    while at < list.len(data) {
+        match host.send_pair(mut w, list.slice(data, at, list.len(data)), b"", until) {
+            Ok(0) => return,
+            Ok(n) => {
+                at += n
+            },
+            Error(_) => return,
+        }
+    }
+}
+
+fn canned_xml_server(take job: (Listener, Clock, List[String])) waits {
+    let (take held, clock, take bodies) = take job
+    let mut listener = take held
+    let secret_bytes = string.into_bytes(string.from("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"))
+    let root = result.unwrap(secret.seal(take secret_bytes, "kdf"))
+    let prover = result.unwrap(sim.proof_key(root))
+    for body in bodies {
+        let Ok((take conn, _)) = host.accept(mut listener, At(clock, host.mono_ns(clock) +
+            10000000000)) else {
+            return
+        }
+        let (take input, take output) = net.split(take conn)
+        let mut reader = take input
+        let mut writer = take output
+        let until = At(clock, host.mono_ns(clock) + 10000000000)
+        let mut req: Bytes = list.with_capacity(4096)
+        loop {
+            let n = list.len(req)
+            if n >= 4 && list.slice(req, n - 4, n) == b"\r\n\r\n" {
+                break
+            }
+            match host.recv_bounded(mut reader, mut req, 4096 - n, until) {
+                Ok(0) => break,
+                Ok(_) => {},
+                Error(_) => break,
+            }
+        }
+        let mut parsed = std.http1.head()
+        if std.http1.request(req, mut parsed) != Complete {
+            return
+        }
+        let mut auth: Bytes = list.new()
+        for i in 0u64 .. parsed.count {
+            let f = parsed.fields[i]
+            if std.http1.equal_ascii(list.slice(req, f.name.start, f.name.end), b"Authorization") {
+                auth = std.http.copy_bytes(list.slice(req, f.value.start, f.value.end))
+                break
+            }
+        }
+        let mut message: Bytes = list.new()
+        sim.proof_message(mut message, auth)
+        let mut proof = string.new()
+        sim_wire.hex(mut proof, result.unwrap(secret.hmac_sha256(prover, message)))
+        let mut head = string.from(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nx-hirsel-sim-proof: ")
+        string.push(mut head, proof)
+        string.push(mut head, "\r\nContent-Length: ")
+        string.push_u64(mut head, string.byte_len(body))
+        string.push(mut head, "\r\nConnection: close\r\n\r\n")
+        string.push(mut head, body)
+        send_raw(mut writer, string.as_bytes(head), until)
+    }
+}
+
+fn xml_client(n: Net, c: Clock, tasks: Tasks, at: Addr, take aws_region: String,
+    take prefix: String) -> s3.Client waits {
+    let mut endpoint = string.from("http://127.0.0.1:")
+    string.push_u64(mut endpoint, int.widen(at.port))
+    let b = s3.Bucket(endpoint: take endpoint, aws_region: take aws_region, bucket: string.from(
+        "bucket"), prefix: take prefix, style: Path)
+    let secret_bytes = string.into_bytes(string.from("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"))
+    let root = result.unwrap(secret.seal(take secret_bytes, "kdf"))
+    let credentials_set = cred.from_secret("AKIAIOSFODNN7EXAMPLE", take root, "")
+    result.unwrap(s3.start(n, tasks, take b, take credentials_set, None, System, c, provide.random(
+        7), s3.LaneConfig(requested_lanes: 1, lane_bytes: 1048576), host.mono_ns(c) + 5000000000))
+}
+
+// S12-F2 law: end-to-end streaming ListObjectsV2 and GetBucketLocation over a
+// fragmented network handle attributes, self-closing tags, and namespace
+// prefixes while classifying embedded errors and rejecting truncated XML.
+@test
+fn client_listing_xml_attributes_prefixes_and_malformed(tasks: Tasks) -> Result[(), ()] waits {
+    laws_support.on_network(tasks, scoped fn(n: Net, c: Clock, net_tasks: Tasks) -> bool waits {
+        let (listener, addr) = result.unwrap(host.listen(n, net.localhost(0), 8))
+        let mut bodies: List[String] = list.new()
+        list.push(mut bodies, string.from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<s3:ListBucketResult xmlns:s3=\"http://s3.amazonaws.com/doc/2006-03-01/\"><s3:Contents id=\"1\" note=\"a>b\"><s3:Key attr=\"1\">p/alpha</s3:Key><s3:Size unit=\"b\">7</s3:Size><s3:ETag>&quot;e1&quot;</s3:ETag></s3:Contents><s3:CommonPrefixes/><s3:IsTruncated attr=\"ok\">false</s3:IsTruncated></s3:ListBucketResult>"))
+        list.push(mut bodies, string.from(
+            "<s3:Error xmlns:s3=\"http://s3.amazonaws.com/doc/2006-03-01/\"><s3:Code attr=\"1\">AccessDenied</s3:Code></s3:Error>"))
+        list.push(mut bodies, string.from("<ListBucketResult><Contents><Key>p/trunc</Key>"))
+        list.push(mut bodies, string.from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<LocationConstraint xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"/>"))
+        let server = task.spawn(net_tasks, bytes 262144, (take listener, c, take bodies),
+            canned_xml_server)
+        let mut client = xml_client(n, c, net_tasks, addr, string.from("us-east-1"), string.from(
+            "p/"))
+        let deadline = host.mono_ns(c) + 5000000000
+        let mut entries: List[s3.Entry] = list.with_capacity(8)
+        let Ok(page) = s3.list(mut client, mut entries, "", "", deadline) else {
+            let _ = take client
+            let _ = task.cancel_join(take server)
+            return false
+        }
+        let mut got_key = string.new()
+        if list.len(entries) == 1 {
+            s3.push_key(mut got_key, entries[0].key)
+        }
+        let list_ok = !page.truncated && list.len(entries) == 1 && got_key == "alpha" &&
+            entries[0].size == 7
+        list.clear(mut entries)
+        let embedded_ok = match s3.list(mut client, mut entries, "", "", deadline) {
+            Error(Fatal(Status(200, code))) => code == b"AccessDenied",
+            _ => false,
+        }
+        list.clear(mut entries)
+        let trunc_ok = match s3.list(mut client, mut entries, "", "", deadline) {
+            Error(Fatal(Malformed)) => true,
+            _ => false,
+        }
+        let loc_ok = match s3.bucket_location(mut client, deadline) {
+            Ok(loc) => loc == "",
+            _ => false,
+        }
+        let _ = take client
+        let _ = task.cancel_join(take server)
+        list_ok && embedded_ok && trunc_ok && loc_ok
+    })
+}
+
+fn loopback_location_server(take job: (Listener, sim.Loopback, Clock)) waits {
+    let (take listener, take bucket, clock) = take job
+    let mut serving = take listener
+    let _ = sim.serve_loopback(mut serving, take bucket, clock)
+}
+
+// S12-F2 law: sim.hirsel sends the real AWS self-closing LocationConstraint
+// for us-east-1 (bucket_location == "") and a paired element for other regions.
+@test
+fn sim_bucket_location_us_east_1_and_non_default(tasks: Tasks) -> Result[(), ()] waits {
+    // 1. Wire-level check on sim.serve (us-east-1 scope): raw body must be self-closing.
+    let (wire, server, driver) = fixture(tasks, 71, sequence("0"), 412)
+    let req = signed_request(wire, "GET", "/?location=", list.new(), b"")
+    let Ok(reply) = fetch_wire(wire, req, b"", 1000000000) else {
+        return Error(())
+    }
+    let _ = take wire
+    let _ = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    let wire_ok = reply.status == 200 && reply.data == string.as_bytes(
+        "<LocationConstraint xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"/>")
+    if !wire_ok {
+        return Error(())
+    }
+    // 2. Client check over Loopback for both us-east-1 (Ok("")) and eu-west-1 (Ok("eu-west-1")).
+    laws_support.on_network(tasks, scoped fn(n: Net, c: Clock, net_tasks: Tasks) -> bool waits {
+        let secret_bytes1 = string.into_bytes(string.from(
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"))
+        let root1 = result.unwrap(secret.seal(take secret_bytes1, "kdf"))
+        let (l1, a1) = result.unwrap(host.listen(n, net.localhost(0), 4))
+        let lb1 = sim.Loopback(bucket: string.from("bucket"), access_key: string.from(
+            "AKIAIOSFODNN7EXAMPLE"), aws_region: string.from("us-east-1"), root: take root1,
+            exists_status: 412, max_body: 65536)
+        let s1 = task.spawn(net_tasks, bytes 4194304, (take l1, take lb1, c),
+            loopback_location_server)
+        let mut c1 = xml_client(n, c, net_tasks, a1, string.from("us-east-1"), string.from(""))
+        let loc1 = s3.bucket_location(mut c1, host.mono_ns(c) + 5000000000)
+        let _ = take c1
+        let _ = task.cancel_join(take s1)
+        let secret_bytes2 = string.into_bytes(string.from(
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"))
+        let root2 = result.unwrap(secret.seal(take secret_bytes2, "kdf"))
+        let (l2, a2) = result.unwrap(host.listen(n, net.localhost(0), 4))
+        let lb2 = sim.Loopback(bucket: string.from("bucket"), access_key: string.from(
+            "AKIAIOSFODNN7EXAMPLE"), aws_region: string.from("eu-west-1"), root: take root2,
+            exists_status: 412, max_body: 65536)
+        let s2 = task.spawn(net_tasks, bytes 4194304, (take l2, take lb2, c),
+            loopback_location_server)
+        let mut c2 = xml_client(n, c, net_tasks, a2, string.from("eu-west-1"), string.from(""))
+        let loc2 = s3.bucket_location(mut c2, host.mono_ns(c) + 5000000000)
+        let _ = take c2
+        let _ = task.cancel_join(take s2)
+        let Ok(v1) = loc1 else {
+            return false
+        }
+        let Ok(v2) = loc2 else {
+            return false
+        }
+        v1 == "" && v2 == "eu-west-1"
+    })
 }
