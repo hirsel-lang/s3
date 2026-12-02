@@ -12,7 +12,9 @@ type LawNetwork: send {
     port: Served[NetOp],
     clock: Clock,
     window: u64,
-    seed: u64
+    seed: u64,
+    tasks: Tasks,
+    network: Net
 }
 
 fn law_clock(take input: std.sim.world.World) waits {
@@ -21,10 +23,10 @@ fn law_clock(take input: std.sim.world.World) waits {
 }
 
 fn law_network(take input: LawNetwork) waits {
-    let LawNetwork(port: take port, clock: time, window: window, seed) = take input
+    let LawNetwork(port: take port, clock: time, window: window, seed, tasks, network) = take input
     let config = std.sim.net.Config(queue_bytes: window, fragment_bytes: window, latency_ns: 0)
     let mut plan = std.sim.world.plan(seed)
-    let _ = std.sim.net.serve(std.sim.net.new(config), mut plan, time, take port)
+    let _ = std.sim.net.serve(tasks, network, std.sim.net.new(config), mut plan, time, take port)
 }
 
 // A simulated network with its virtual clock, as the std contract walker gave a
@@ -35,7 +37,7 @@ pub fn on_network(tasks: Tasks, law: scoped fn(Net, Clock, Tasks) -> bool waits)
     let (network, port) = provide.net(bytes 65536)
     let driver = task.spawn(tasks, bytes 65536, take world, law_clock)
     let server = task.spawn(tasks, bytes 4194304, LawNetwork(port: take port, clock: time,
-        window: 8, seed: 1), law_network)
+        window: 8, seed: 1, tasks, network), law_network)
     let verdict = law(network, time, tasks)
     result.unwrap(task.join(take server))
     result.unwrap(task.join(take driver))

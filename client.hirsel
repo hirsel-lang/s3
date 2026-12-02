@@ -36,11 +36,21 @@ pub type Conditional: send = Applied(Meta) | Mismatch
 
 pub type Precondition: send = Match(ETag) | Absent
 
-pub type Reason: shareable + cross = Status(u16, Bytes) | Net(NetError) | Http(
-    std.http_client.Error) | Malformed | Deadline | Cancelled
+pub type Reason: shareable + cross =
+    Status(u16, Bytes)
+    | Net(NetError)
+    | Http(std.http_client.Error)
+    | Malformed
+    | Deadline
+    | Cancelled
 
-pub type Error: shareable + cross = Fatal(Reason) | Retriable(Reason) | Uncertain(Reason) | TooLarge
-    | NotFound | Precondition
+pub type Error: shareable + cross =
+    Fatal(Reason)
+    | Retriable(Reason)
+    | Uncertain(Reason)
+    | TooLarge
+    | NotFound
+    | Precondition
 
 pub type Mode: key = Overwrite | NoClobber
 
@@ -234,7 +244,7 @@ type Job: send {
     id: Option[Inline[u8, 16]],
     lo: u64,
     hi: u64,
-    want: std.object.Want,
+    want: std.http_range.Want,
     deadline: u64,
     retry_uncertain: bool,
     resolve_complete: bool,
@@ -243,9 +253,16 @@ type Job: send {
     entries: List[Entry]
 }
 
-type Value: send = Headed(Part) | Handed(Part, Box[std.http_client.Connection]) | Object(Meta)
-    | Existing | NotModified | BucketSetting(String) | Listed(Page) | Initiated(String) | Pending(
-    List[String], List[String], bool, Option[UploadCursor])
+type Value: send =
+    Headed(Part)
+    | Handed(Part, Box[std.http_client.Connection])
+    | Object(Meta)
+    | Existing
+    | NotModified
+    | BucketSetting(String)
+    | Listed(Page)
+    | Initiated(String)
+    | Pending(List[String], List[String], bool, Option[UploadCursor])
 
 type Reply: send {
     lane: u64,
@@ -871,10 +888,10 @@ fn receive_object(mut c: std.http_client.Connection, mut into: Bytes, mut progre
     Received(Object(take received))
 }
 
-// An opened 2xx head (std.http_object): a 206 must carry the Content-Range
-// that `object.range_span(want, size)` gives at the object size it names, and a Content-Length,
+// An opened 2xx head (std.http_range): a 206 must carry the Content-Range
+// that `http_range.range_span(want, size)` gives at the object size it names, and a Content-Length,
 // if any, of that span; a 200 is the whole object and needs its length.
-fn open_part(head: std.http_client.ResponseHead, want: std.object.Want, status: u16) ->
+fn open_part(head: std.http_client.ResponseHead, want: std.http_range.Want, status: u16) ->
     Exchange {
     let tag = match wire_request.header(head, "etag") {
         Some(value) => match wire_request.etag(value) {
@@ -900,7 +917,7 @@ fn open_part(head: std.http_client.ResponseHead, want: std.object.Want, status: 
         Ok(value) => value,
         Error(take e) => return Invalid(take e),
     }
-    let Some((first, end)) = std.object.range_span(want, range.size) else {
+    let Some((first, end)) = std.http_range.range_span(want, range.size) else {
         return Invalid(Fatal(Malformed))
     }
     if range.lo != first || range.hi != end || (length != None && length != Some(end - first)) {
@@ -1006,8 +1023,12 @@ type Held: send {
     idle_at: u64
 }
 
-type PoolMessage: send = Acquire(u64, List[Ip]) | Connected(Addr) | Release(Addr, bool) | Measured(
-    u64, Addr, u64) | Resolved(List[Ip])
+type PoolMessage: send =
+    Acquire(u64, List[Ip])
+    | Connected(Addr)
+    | Release(Addr, bool)
+    | Measured(u64, Addr, u64)
+    | Resolved(List[Ip])
 
 type PoolReply: send = Address(Option[Addr]) | Rotate(bool)
 
@@ -2091,7 +2112,7 @@ pub fn request_counts(m: RequestMonitor, kind: RequestKind) -> RequestCounts {
     total
 }
 
-/// Opens objects from any task through the client's lanes (std.http_object).
+/// Opens objects from any task through the client's lanes (std.http_range).
 /// Each call is answered on its own channel; dropping the client cancels
 /// the calls still waiting.
 pub opaque type Opener: send {
@@ -2140,11 +2161,11 @@ fn ask(o: Opener, take job: Job) -> Result[Value, Error] waits {
 }
 
 /// Sends a signed GET for `want` and returns once the store's head arrives,
-/// with the body unread on the returned connection (std.http_object). The
+/// with the body unread on the returned connection (std.http_range). The
 /// Range field is signed with the request. A 416 is `Unsatisfiable`; a 404
 /// is `NotFound`; a ranged 206 whose Content-Range is not the span `want`
 /// resolves to at the size it names is `Fatal(Malformed)`.
-pub fn open(o: Opener, key: String, want: std.object.Want, deadline_ns: u64) -> Result[Opened,
+pub fn open(o: Opener, key: String, want: std.http_range.Want, deadline_ns: u64) -> Result[Opened,
     Error] waits {
     if let Span(first, last) = want {
         if last < first {

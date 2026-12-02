@@ -2,9 +2,21 @@
 /// Conflict interrupts an If-Match write. DeleteConflict interposes a delete on If-None-Match.
 /// IgnoreConditions applies every write as if it carried no If-Match or If-None-Match.
 /// CompleteExpired reports an embedded error and ends the upload without publishing it.
-pub type Fault: send = Clean | ResetBeforeBody | ResetAfterBody | Stall(u64) | InternalError
-    | SlowDown | CompleteError | CompleteExpired | MalformedComplete | CutResponse(u64)
-    | RequireResume(u64) | Conflict | DeleteConflict | IgnoreConditions
+pub type Fault: send =
+    Clean
+    | ResetBeforeBody
+    | ResetAfterBody
+    | Stall(u64)
+    | InternalError
+    | SlowDown
+    | CompleteError
+    | CompleteExpired
+    | MalformedComplete
+    | CutResponse(u64)
+    | RequireResume(u64)
+    | Conflict
+    | DeleteConflict
+    | IgnoreConditions
 
 /// Kills the writer's connections at a wire cut. Requests to `address` are
 /// numbered from 1. The first `after` are served. Request `after + 1` is
@@ -27,7 +39,10 @@ pub type Hold: send {
     then: Then
 }
 
-pub type Until: send = Requested(String, String, u64) | Applied(String, String, u64) | At(u64)
+pub type Until: send =
+    Requested(String, String, u64)
+    | Applied(String, String, u64)
+    | At(u64)
     | Never
 
 /// CutWire drops all later primary requests. The selected request can apply
@@ -47,6 +62,8 @@ pub type Request: send {
 pub type Config: send {
     address: Addr,
     cut: Option[Cut],
+    // Names, TLS outcomes and latency only: sim.s3 serves no link interruptions, so a
+    // Network with any is refused; sim.s3_node severs nodes instead.
     network: std.sim.net.Network,
     after_resolve: Option[std.sim.net.Network],
     credential: String,
@@ -1051,17 +1068,12 @@ fn send(config: Config, mut peer: Peer, prefix: u64, tail: u64, mut served: Serv
     }
 }
 
-fn recv(config: Config, mut peer: Peer, clock: Clock, room: u64, mut trace: u64, mut served: Served[
-    NetOp], take call: Call[NetOp]) -> bool waits {
+fn recv(config: Config, mut peer: Peer, room: u64, mut trace: u64, mut served: Served[NetOp],
+    take call: Call[NetOp]) -> bool {
     let mut c = take call
     match peer.state {
         Sending => (),
         _ => return answer(mut served, take c, Failed(Reset))
-    }
-    if let Stall(until) = peer.fault {
-        if host.mono_ns(clock) < until {
-            host.sleep_until(clock, until)
-        }
     }
     if let CutResponse(_) = peer.fault {
         if peer.sent == list.len(peer.outgoing) {
@@ -1084,9 +1096,11 @@ fn recv(config: Config, mut peer: Peer, clock: Clock, room: u64, mut trace: u64,
     accepted
 }
 
+// A stalled peer's reads park like a held request's; its Schedule timer wakes them at the
+// stall's end, so one stalled connection never holds up the others.
 fn operate(config: Config, mut bucket: Bucket, mut peer: Peer, clock: Clock, op: NetOp,
-    mut served: Served[NetOp], take call: Call[NetOp]) -> bool waits {
-    if is_parked(peer.state) && is_read(op) {
+    mut served: Served[NetOp], take call: Call[NetOp]) -> bool {
+    if is_read(op) && (is_parked(peer.state) || stalled(peer, clock)) {
         peer.waiting = Some((op, take call))
         return true
     }
@@ -1095,16 +1109,11 @@ fn operate(config: Config, mut bucket: Bucket, mut peer: Peer, clock: Clock, op:
             send(config, mut peer, prefix, tail, mut served, take call)
             true
         },
-        Recv(room: room, max: max, ..) => recv(config, mut peer, clock, order.min(room, max),
+        Recv(room: room, max: max, ..) => recv(config, mut peer, order.min(room, max),
             mut bucket.fragment_trace, mut served, take call),
         Ready(..) => {
             if let ResetPeer = peer.state {
                 return answer(mut served, take call, Failed(Reset))
-            }
-            if let Stall(until) = peer.fault {
-                if host.mono_ns(clock) < until {
-                    host.sleep_until(clock, until)
-                }
             }
             answer(mut served, take call, Done)
         },
@@ -1133,6 +1142,13 @@ fn is_read(op: NetOp) -> bool {
         Ready(..) => true,
         _ => false,
     }
+}
+
+fn stalled(peer: Peer, clock: Clock) -> bool {
+    if let Stall(until) = peer.fault {
+        return host.mono_ns(clock) < until
+    }
+    false
 }
 
 fn is_parked(state: ReadState) -> bool {
@@ -1200,9 +1216,17 @@ type Timer: send {
     at: u64
 }
 
+// The timer names its instant so the server reaps exactly the task that fired.
 fn wake_at(take t: Timer) waits {
     host.sleep_until(t.clock, t.at)
-    let _ = host.connect_unix(t.network, "clock", CLOCK_PATH, Never)
+    let _ = host.connect_unix(t.network, text_number(t.at), CLOCK_PATH, Never)
+}
+
+fn arm(mut schedule: Schedule, at: u64, tasks: Tasks, network: Net, clock: Clock) {
+    if at > host.mono_ns(clock) && !map.contains(schedule.timers, at) {
+        let timer = task.spawn(tasks, bytes 4096, Timer(network, clock, at), wake_at)
+        map.insert(mut schedule.timers, at, take timer)
+    }
 }
 
 // A request no hold selects waits the link's propagation time before it is decided.
@@ -1224,10 +1248,7 @@ fn enqueue(holds: List[Hold], latency_ns: u64, mut schedule: Schedule, peer: Pee
         }
     }
     if let At(at) = until {
-        if at > host.mono_ns(clock) && !map.contains(schedule.timers, at) {
-            let timer = task.spawn(tasks, bytes 0, Timer(network, clock, at), wake_at)
-            map.insert(mut schedule.timers, at, take timer)
-        }
+        arm(mut schedule, at, tasks, network, clock)
     }
     list.push(mut schedule.pending, Pending(peer: peer.request, nth: n, spare: peer.spare,
         fault: peer.fault, incoming: take input, until: take until, then))
@@ -1251,10 +1272,18 @@ fn watch(call: Call[NetOp], size: u64) -> Option[(RequestKey, u64)] {
 }
 
 fn control(mut schedule: Schedule, mut port: Served[NetOp], take call: Call[NetOp], root: u64,
-    path: u64) {
+    path: u64) waits {
     match read_control(call, 1, path) {
         Some(value) if value == CLOCK_PATH => {
+            let at = read_control(call, 0, root)
             let _ = answer(mut port, take call, Failed(Refused))
+            if let Some(text) = at {
+                if let Some(instant) = sim_wire.u64_field(text) {
+                    if let Some(take timer) = map.remove(mut schedule.timers, instant) {
+                        let _ = task.join(take timer)
+                    }
+                }
+            }
         },
         Some(value) if value == REQUESTED_PATH => {
             if let Some((take target, nth)) = watch(call, root) {
@@ -1272,7 +1301,7 @@ fn control(mut schedule: Schedule, mut port: Served[NetOp], take call: Call[NetO
 /// Resets a cut node's connections and drops its held requests unapplied.
 fn sever(config: Config, mut schedule: Schedule, mut bucket: Bucket, mut peers: Map[u64, Peer],
     mut port: Served[NetOp], take call: Call[NetOp], applied: bool, ids: List[u64], clock: Clock,
-    mut withdrawn: u64) waits {
+    mut withdrawn: u64) {
     if !applied {
         let _ = answer(mut port, take call, Failed(Denied))
         return
@@ -1327,7 +1356,7 @@ fn ready_pending(s: Schedule, clock: Clock) -> Option[u64] {
 }
 
 fn flush(config: Config, gate: Gate, mut schedule: Schedule, mut bucket: Bucket, mut peers: Map[u64,
-    Peer], mut port: Served[NetOp], clock: Clock, mut withdrawn: u64) waits {
+    Peer], mut port: Served[NetOp], clock: Clock, mut withdrawn: u64) {
     while let Some(i) = ready_pending(schedule, clock) {
         let saved: Pending = list.remove(mut schedule.pending, i)
         let Pending(peer: id, nth, fault, spare, incoming: take input, then, ..) = take saved
@@ -1382,11 +1411,36 @@ fn flush(config: Config, gate: Gate, mut schedule: Schedule, mut bucket: Bucket,
     }
 }
 
+// Re-runs each parked read whose peer is neither held nor stalled any more.
+fn wake(config: Config, mut bucket: Bucket, mut peers: Map[u64, Peer], mut port: Served[NetOp],
+    clock: Clock, mut withdrawn: u64) {
+    let mut due: List[u64] = list.new()
+    for (id, peer) in peers {
+        if let Some(_) = peer.waiting {
+            if !is_parked(peer.state) && !stalled(peer, clock) {
+                list.push(mut due, id)
+            }
+        }
+    }
+    for id in due {
+        if let Some(take found) = map.remove(mut peers, id) {
+            let mut peer = take found
+            if let Some((op, take call)) = replace(mut peer.waiting, None) {
+                if !operate(config, mut bucket, mut peer, clock, op, mut port, take call) {
+                    withdrawn += 1
+                }
+            }
+            map.insert(mut peers, id, take peer)
+        }
+    }
+}
+
 /// Runs a single bucket over a served Net. A clock controller drives stalls.
 pub fn serve(tasks: Tasks, network: Net, n: Config, mut plan: std.sim.world.Plan, clock: Clock,
     take served: Served[NetOp]) -> Report waits {
     assert(n.fragment_bytes != 0)
     assert(n.exists_status == 412 || n.exists_status == 304)
+    assert(!std.sim.net.interrupted(n.network))
     let mut port = take served
     let gate = Gate(rules: Rules(exists_status: n.exists_status, max_body: n.max_body), cut: clone(
         n.cut), signing: Scoped(clone(n.credential), secret.share(n.signing_key)))
@@ -1431,6 +1485,9 @@ pub fn serve(tasks: Tasks, network: Net, n: Config, mut plan: std.sim.world.Plan
                     } else {
                         n.faults[std.sim.world.pick(mut plan, list.len(n.faults))]
                     }
+                    if let Stall(until) = fault {
+                        arm(mut schedule, until, tasks, network, clock)
+                    }
                     let stream = std.sim.world.plan(std.sim.world.pick(mut plan,
                         0xffffffffffffffff))
                     map.insert(mut peers, next, new_peer(next, fault, take stream, spare))
@@ -1472,6 +1529,11 @@ pub fn serve(tasks: Tasks, network: Net, n: Config, mut plan: std.sim.world.Plan
                         }
                         if !entry.read_closed || !entry.write_closed {
                             map.insert(mut peers, id, take entry)
+                        } else if let Some((_, take parked)) = replace(mut entry.waiting, None) {
+                            // A released peer's parked read ends with it.
+                            if !answer(mut port, take parked, Failed(Reset)) {
+                                withdrawn += 1
+                            }
                         }
                     } else {
                         let _ = answer(mut port, take call, Failed(Reset))
@@ -1483,6 +1545,7 @@ pub fn serve(tasks: Tasks, network: Net, n: Config, mut plan: std.sim.world.Plan
         }
         notify(mut schedule, mut port)
         flush(n, gate, mut schedule, mut bucket, mut peers, mut port, clock, mut withdrawn)
+        wake(n, mut bucket, mut peers, mut port, clock, mut withdrawn)
     }
     report(take bucket, next - 1, withdrawn, take connects)
 }

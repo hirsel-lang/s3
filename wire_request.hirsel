@@ -1,7 +1,22 @@
 /// The S3 operation of an object-client job.
-pub type Operation: key = S3Open | S3Fetch | S3FetchRange | S3FetchChanged | S3Put
-    | S3PutConditional | S3PutIf | S3ListObjects | S3Erase | S3Upload | S3Part | S3Complete
-    | S3CompleteConditional | S3Abort | S3Head | S3ListUploads | S3GetBucketLocation
+pub type Operation: key =
+    S3Open
+    | S3Fetch
+    | S3FetchRange
+    | S3FetchChanged
+    | S3Put
+    | S3PutConditional
+    | S3PutIf
+    | S3ListObjects
+    | S3Erase
+    | S3Upload
+    | S3Part
+    | S3Complete
+    | S3CompleteConditional
+    | S3Abort
+    | S3Head
+    | S3ListUploads
+    | S3GetBucketLocation
 
 /// The wire operation or purpose of a Bucket request.
 pub type RequestKind: key = ObjectRequest(Operation) | ReconcileWrite | ValidateCredentials
@@ -195,8 +210,17 @@ pub fn start_request(mut c: std.http_client.Connection, wire: std.http_client.Re
 
 pub type Phase: key = BeforeRequest | RequestSent | ResponseHead | ResponseBody
 
-pub type Decision: key = Accept | Retry | Throttle | Resolve | AlreadyExists | Missing | Changed
-    | Refresh | CorrectSkew | Reject
+pub type Decision: key =
+    Accept
+    | Retry
+    | Throttle
+    | Resolve
+    | AlreadyExists
+    | Missing
+    | Changed
+    | Refresh
+    | CorrectSkew
+    | Reject
 
 pub fn classify(op: Operation, phase: Phase, status: u16, code: Bytes, resolving: bool,
     pinned: bool) -> Decision {

@@ -7,7 +7,7 @@ Request signing follows [AWS Signature Version 4 for API requests](https://docs.
 Presigned URLs follow [Authenticating Requests: Using Query Parameters](https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-query-string-auth.html).
 Conditional writes follow [Add preconditions to S3 operations with conditional requests](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-requests.html).
 Byte ranges, `If-Match`, `If-None-Match` and `If-Range` follow [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110) §13 and §14.
-The range type and its span rule live in `std.object`; the Range parser and Content-Range writer live in `std.http_object`.
+The range type, its parser and its span rule live in [`std.http_range`](https://github.com/hirsel-lang/hirsel/blob/main/core/std/api/http_range.md).
 
 **Naming.** A dependent that does not alias the package writes `s3.start`, `s3.Client` and so on for the root module.
 The other modules are `s3.sigv4`, `s3.serve`, `s3.range_reads`, `s3.wire_request`, `s3.xml_reply`, `s3.sim`, `s3.sim_node`, `s3.sim_wire`, `s3.sim_history` and `s3.bucket`.
@@ -131,14 +131,14 @@ while queued. An admission or reply timeout returns `Error(Retriable(Deadline))`
 
 `open(opener, key, want, deadline_ns)` sends a signed GET and returns at the
 store's head, with the body unread on the connection it hands back:
-`Ready(part, connection)` or `Unsatisfiable` for the store's 416. `Want` is `std.object.Want`, 
+`Ready(part, connection)` or `Unsatisfiable` for the store's 416. `Want` is `std.http_range.Want`, 
 RFC 9110 §14.1.2's byte range: `Whole`, `From(first)`, `Span(first, last)`
 with `last` inclusive, or the suffix `Last(n)`; its Range field is signed
 with the request. `Part` holds the status, the half-open span
 [first, end), the whole object's size and its ETag. A 206 whose
-Content-Range is not the span `std.object.range_span(want, size)` gives, or a 200 without
+Content-Range is not the span `std.http_range.range_span(want, size)` gives, or a 200 without
 Content-Length, is `Fatal(Malformed)`. `stat(opener, key, deadline_ns)`
-returns the object's `Meta` from a HEAD. `std.object.range_span(want, size)` is the span a
+returns the object's `Meta` from a HEAD. `std.http_range.range_span(want, size)` is the span a
 range selects, or `None` when it is unsatisfiable.
 [`s3.serve`](#s3-6-serving-an-object-over-http) serves an object by range with these.
 
@@ -351,7 +351,7 @@ A 200 or 206 carries `Accept-Ranges: bytes`, the store's ETag and its
 object and should end before the route's handler deadline; `idle_ms`
 bounds each body read.
 
-`serve` reads the Range field with `std.http_object.parse_range`.
+`serve` reads the Range field with `std.http_range.parse_range` ([std.http_range](https://github.com/hirsel-lang/hirsel/blob/main/core/std/api/http_range.md)).
 
 ```hirsel
 type Blobs: send {
@@ -434,11 +434,13 @@ Each connection gets a separate fragment stream from the next draw. Use a
 scripted plan to prescribe fault choices. A reset before the body leaves the
 bucket unchanged. A reset after the body hides the response after dispatch.
 `MalformedComplete` returns a 200 with a code-less error body before publication.
-Stall delays delivery until an absolute virtual time. The caller's deadline
-can withdraw the reply first. `CutResponse(n)` returns the response head
+Stall delays delivery until an absolute virtual time; the stalled
+connection's reads wait on a server timer while other connections proceed.
+The caller's deadline can withdraw the reply first. `CutResponse(n)` returns the response head
 and at most `n` body bytes before a reset. `RequireResume(n)` checks the
 next GET starts at byte `n` and pins the stored ETag. An optional second network script takes
-effect after the first resolve.
+effect after the first resolve. The network scripts supply names, TLS outcomes and
+latency only: `serve` refuses a `Config.network` that scripts a partition.
 
 The client contract tests run against the standard object client, including a crash
 recovery check that stops a reference manifest writer after each wire operation and

@@ -1120,3 +1120,46 @@ fn bucket_port_refund_holds(clock: Clock, tasks: Tasks) -> bool waits {
     }
     true
 }
+
+fn timed_s3_put(take w: HeldWire) -> (Option[u16], u64) waits {
+    let status = s3_call(w.wire, "PUT", w.path)
+    (status, host.mono_ns(w.wire.time))
+}
+
+// S13-F1: a stalled peer must not freeze other clients or spare connections.
+// Primary client A draws Stall(100000); healthy client B on spare completes at t = 10 < 100000.
+@test
+fn stall_does_not_block_healthy_client(tasks: Tasks) -> Result[(), ()] waits {
+    let address = net.localhost(8080)
+    let spare = Addr(ip: V4(127, 0, 0, 2), port: 8080)
+    let mut faults: List[sim.Fault] = list.with_capacity(1)
+    list.push(mut faults, Stall(100000))
+    let key = signing_key()
+    let verify = result.unwrap(secret.narrow(key, "verify"))
+    let config = sim.Config(address, cut: Some(sim.Cut(after: 100, apply: true, spare)),
+        network: std.sim.net.new(std.sim.net.defaults()), after_resolve: None,
+        credential: string.from(access), signing_key: take verify, faults: take faults,
+        holds: list.new(), exists_status: 412, fragment_bytes: 64, max_body: 65536)
+    let (world, time) = std.sim.world.new(51, 0, 0)
+    let driver = task.spawn(tasks, bytes 65536, take world, live_clock)
+    let (endpoint, take server) = sim.start_service(tasks, take config, std.sim.world.plan(51),
+        time, 131072, 8388608)
+    let primary = Wire(network: sim.endpoint_network(endpoint), time, key: secret.share(key),
+        address)
+    let backup = Wire(network: sim.endpoint_network(endpoint), time, key: take key, address: spare)
+    let stalled = task.spawn(tasks, bytes 1048576, held_wire(primary, "/stalled"), timed_s3_put)
+    result.unwrap(sim.requested(endpoint, "PUT", "stalled", 1))
+    host.sleep_until(time, 10)
+    let healthy = s3_call(backup, "PUT", "/healthy")
+    let healthy_at = host.mono_ns(time)
+    let (stalled_status, stalled_at) = result.unwrap(task.join(take stalled))
+    let observed = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    if healthy == Some(200) && healthy_at == 10 && stalled_status == Some(200) && stalled_at ==
+        100000 && has_saved(observed, "healthy", "payload") && has_saved(observed, "stalled",
+        "payload") {
+        Ok(())
+    } else {
+        Error(())
+    }
+}

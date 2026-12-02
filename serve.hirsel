@@ -20,14 +20,14 @@ pub type Limits: send {
 // (RFC 9110 §13.1.5) holds anything but a strong entity tag, which this
 // helper treats as a false condition, serving the whole object. A strong tag
 // is compared once the object's tag is known.
-fn wanted(req: std.http.Request) -> std.object.Want {
+fn wanted(req: std.http.Request) -> std.http_range.Want {
     if std.http.method(req) != b"GET" || std.http.field_at(req, b"range", 1) != None {
         return Whole
     }
     let Some(value) = std.http.field(req, b"range") else {
         return Whole
     }
-    let Some(want) = std.http_object.parse_range(value) else {
+    let Some(want) = std.http_range.parse_range(value) else {
         return Whole
     }
     match std.http.field(req, b"if-range") {
@@ -82,7 +82,7 @@ fn relay(req: std.http.Request, part: s3.Part, take upstream: Box[std.http_clien
     }
     list.push(mut fields, (std.http.copy_bytes(b"accept-ranges"), std.http.copy_bytes(b"bytes")))
     if part.status == 206 {
-        list.push(mut fields, (b"content-range", std.http_object.content_range(part.size, Some((
+        list.push(mut fields, (b"content-range", std.http_range.content_range(part.size, Some((
             part.first, part.end)))))
     }
     Ok(Stream(std.stream.spec_relay(req, part.status, limits.room, take fields, box.unbox(
@@ -121,7 +121,7 @@ pub fn serve(req: std.http.Request, objects: s3.Opener, take access: Access, lim
                 }
                 if current(req, meta.etag) {
                     let mut reply = std.http.response(416, list.new(), false)?
-                    std.http.header(mut reply, b"content-range", std.http_object.content_range(
+                    std.http.header(mut reply, b"content-range", std.http_range.content_range(
                         meta.size, None))?
                     return Ok(Reply(take reply))
                 }

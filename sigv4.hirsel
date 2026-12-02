@@ -23,8 +23,16 @@ pub opaque type Signer: send {
     keys: SigningKeys
 }
 
-pub type Error: send = Derive(SecretError) | Mac(MacError) | InvalidScope | InvalidDate
-    | KeyUnavailable | InvalidRequest | MissingChecksum | InvalidExpiry | NoSpace
+pub type Error: send =
+    Derive(SecretError)
+    | Mac(MacError)
+    | InvalidScope
+    | InvalidDate
+    | KeyUnavailable
+    | InvalidRequest
+    | MissingChecksum
+    | InvalidExpiry
+    | NoSpace
 
 pub type Payload: send = Tls | Plaintext | Sha256(Inline[u8, 32])
 
