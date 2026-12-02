@@ -9,7 +9,7 @@ It provides:
 - an HTTP route that relays one stored object under RFC 9110 range rules (`s3.serve`);
 - a simulated S3 service, simulated nodes and a ready bucket for laws (`s3.sim`, `s3.sim_node`, `s3.bucket`).
 
-The range type and span rules live in `std.object`. The HTTP Range parser and Content-Range formatter live in `std.http_object`.
+Byte ranges are HTTP, not S3. The range type `Want` and its rules live in `std.http_range`.
 
 ## Using the client
 
