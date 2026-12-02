@@ -85,7 +85,7 @@ the operation uses a no-clobber precondition.
 | `store_if_retry(key, pre, take body, deadline_ns)` | Also retries uncertain responses within the same attempt budget. An exhausted budget after possible delivery returns `Uncertain`. Resolve `Mismatch` by reading the object. |
 | `store_if_issue(key, pre, take body, deadline_ns)` | Returns `PendingStore` as soon as the lane accepts the retrying PUT. A precondition refusal or closed lane returns the original body and error. |
 | `store_if_finish(take pending)` | On the issuing client, waits for that PUT's result and returns the original body. The lane runs the retries even if the caller drops the pending result. |
-| `list(mut out, prefix, after, deadline_ns)` | Appends one lexical page to a bounded list. `Page.after` is the last returned key. Append it to the `after` text with `push_key(mut after, Page.after)` to get the next page if `Page.truncated` is true. |
+| `list(mut out, prefix, after, limit, deadline_ns)` | Appends one lexical page of at most `limit` entries, capped by the S3 maximum `LIST_PAGE_MAX`. Returns `TooLarge` for zero or if it cannot reserve room for the page. If `Page.truncated` is true, use `push_key` to write `Page.after` into an empty string and pass that key as `after` on the next call. |
 | `erase(key, deadline_ns)` | Deletes a key. An absent key is success. |
 | `upload(key, mode, deadline_ns)` | Begins a multipart upload and assigns the put-id. |
 | `parts(mut upload, take bodies, deadline_ns)` | Uploads a batch concurrently, numbers parts in input order across calls, and returns the buffers. If a batch fails, its part numbers can be reused by retrying it. |

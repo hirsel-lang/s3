@@ -367,6 +367,17 @@ pub fn xml_content(data: String, opening: String, closing: String) -> Option[Vie
 /// Appends `data` with its XML entities decoded. A malformed entity is
 /// `Fatal(Malformed)` and leaves `out` at its entry length.
 /// Alloc: growth of `out` by at most `string.byte_len(data)`, reserved before the first write.
+pkg fn encode_etag(mut out: String, raw: Bytes) {
+    for b in raw {
+        match b {
+            b'&' => string.push(mut out, "&amp;"),
+            b'<' => string.push(mut out, "&lt;"),
+            b'>' => string.push(mut out, "&gt;"),
+            _ => string.push_char(mut out, option.unwrap(char.from_u32(int.widen(b)))),
+        }
+    }
+}
+
 pub fn decode_xml(mut out: String, data: String) -> Result[(), Error] {
     let entry = string.byte_len(out)
     string.reserve(mut out, string.byte_len(data))

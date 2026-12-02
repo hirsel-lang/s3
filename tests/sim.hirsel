@@ -768,7 +768,7 @@ fn object_ranges(tasks: Tasks) -> bool waits {
         fail("GET did not recognize insufficient capacity")
     }
     let mut entries: List[s3.Entry] = list.with_capacity(1)
-    let page = result.unwrap(s3.list(mut c, mut entries, "", "", OBJECT_END))
+    let page = result.unwrap(s3.list(mut c, mut entries, "", "", 1, OBJECT_END))
     let _ = take c
     let seen = result.unwrap(task.join(take server))
     result.unwrap(task.join(take driver))
@@ -778,6 +778,45 @@ fn object_ranges(tasks: Tasks) -> bool waits {
     }
     seen.writes == 1 && seen.attempts == 5 && list.len(entries) == 1 && name == "one" &&
         !page.truncated
+}
+
+@test
+fn object_list_respects_limit_with_spare_capacity(tasks: Tasks) -> Result[(), ()] waits {
+    laws_support.holds(list_respects_limit_with_spare_capacity(tasks))
+}
+
+fn list_respects_limit_with_spare_capacity(tasks: Tasks) -> bool waits {
+    let (client, _, server, driver) = object_fixture(tasks, 56, "00000000", 412)
+    let mut c = take client
+    for key in["c", "a", "b"] {
+        let (stored, _) = s3.store(mut c, key, string.into_bytes(string.from(key)), OBJECT_END)
+        let _ = result.unwrap(take stored)
+    }
+    let mut entries: List[s3.Entry] = list.with_capacity(8)
+    let first = result.unwrap(s3.list(mut c, mut entries, "", "", 1, OBJECT_END))
+    if !first.truncated {
+        fail("the first page passed key a despite a limit of one")
+    }
+    let mut after = string.new()
+    s3.push_key(mut after, first.after)
+    assert(after == "a")
+    let last = result.unwrap(s3.list(mut c, mut entries, "", after, 2, OBJECT_END))
+    let mut unreserved: List[s3.Entry] = list.new()
+    let exact = result.unwrap(s3.list(mut c, mut unreserved, "c", "", 1, OBJECT_END))
+    let _ = take c
+    result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    let mut names = string.new()
+    for entry in entries {
+        s3.push_key(mut names, entry.key)
+    }
+    string.clear(mut after)
+    s3.push_key(mut after, last.after)
+    let mut unreserved_names = string.new()
+    for entry in unreserved {
+        s3.push_key(mut unreserved_names, entry.key)
+    }
+    names == "abc" && !last.truncated && after == "c" && unreserved_names == "c" && !exact.truncated
 }
 
 @test
@@ -1264,7 +1303,7 @@ fn client_listing_xml_attributes_prefixes_and_malformed(tasks: Tasks) -> Result[
             "p/"))
         let deadline = host.mono_ns(c) + 5000000000
         let mut entries: List[s3.Entry] = list.with_capacity(8)
-        let Ok(page) = s3.list(mut client, mut entries, "", "", deadline) else {
+        let Ok(page) = s3.list(mut client, mut entries, "", "", 8, deadline) else {
             let _ = take client
             let _ = task.cancel_join(take server)
             return false
@@ -1276,12 +1315,12 @@ fn client_listing_xml_attributes_prefixes_and_malformed(tasks: Tasks) -> Result[
         let list_ok = !page.truncated && list.len(entries) == 1 && got_key == "alpha" &&
             entries[0].size == 7
         list.clear(mut entries)
-        let embedded_ok = match s3.list(mut client, mut entries, "", "", deadline) {
+        let embedded_ok = match s3.list(mut client, mut entries, "", "", 8, deadline) {
             Error(Fatal(Status(200, code))) => code == b"AccessDenied",
             _ => false,
         }
         list.clear(mut entries)
-        let trunc_ok = match s3.list(mut client, mut entries, "", "", deadline) {
+        let trunc_ok = match s3.list(mut client, mut entries, "", "", 8, deadline) {
             Error(Fatal(Malformed)) => true,
             _ => false,
         }

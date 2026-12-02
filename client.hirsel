@@ -105,10 +105,6 @@ type LaneCounts = wire_request.LaneCounts
 
 type Phase = wire_request.Phase
 
-fn ascii(b: u8) -> char {
-    option.unwrap(char.from_u32(int.widen(b)))
-}
-
 fn make_path(mut out: String, bucket: Bucket, key: String, bucket_only: bool) {
     string.clear(mut out)
     string.push_char(mut out, '/')
@@ -248,6 +244,7 @@ type Job: send {
     deadline: u64,
     retry_uncertain: bool,
     resolve_complete: bool,
+    list_limit: u32,
     // The bucket prefix a listing's keys are stripped of.
     prefix: String,
     entries: List[Entry]
@@ -609,7 +606,7 @@ fn collect(mut c: std.http_client.Connection, mut into: Bytes, mut overflow: Byt
     }
 }
 
-fn listing(mut c: std.http_client.Connection, prefix: String, mut entries: List[Entry],
+fn listing(mut c: std.http_client.Connection, prefix: String, limit: u32, mut entries: List[Entry],
     mut buffer: Bytes, mut probe: Bytes, mut scratch: ListScratch) -> Exchange waits {
     list.clear(mut buffer)
     let original = list.len(entries)
@@ -695,7 +692,7 @@ fn listing(mut c: std.http_client.Connection, prefix: String, mut entries: List[
                     }
                     let body = list.slice(buffer, tag_end, body_end)
                     if entry {
-                        if list.len(entries) == list.capacity(entries) {
+                        if list.len(entries) - original == int.widen(limit) {
                             return Invalid(TooLarge)
                         }
                         match parse_entry(body, prefix, mut scratch) {
@@ -958,10 +955,10 @@ fn open_part(head: std.http_client.ResponseHead, want: std.http_range.Want, stat
 }
 
 fn receive_control(mut c: std.http_client.Connection, octets: u64, put: Option[Inline[u8, 16]],
-    op: Operation, status: u16, prefix: String, mut entries: List[Entry], mut buffer: Bytes,
-    mut probe: Bytes, mut scratch: ListScratch) -> Exchange waits {
+    op: Operation, status: u16, prefix: String, list_limit: u32, mut entries: List[Entry],
+    mut buffer: Bytes, mut probe: Bytes, mut scratch: ListScratch) -> Exchange waits {
     if op == S3ListObjects && status == 200 {
-        return listing(mut c, prefix, mut entries, mut buffer, mut probe, mut scratch)
+        return listing(mut c, prefix, list_limit, mut entries, mut buffer, mut probe, mut scratch)
     }
     list.clear(mut buffer)
     if let Error(e) = collect(mut c, mut buffer, mut probe) {
@@ -1792,8 +1789,8 @@ fn transact(mut c: std.http_client.Connection, wire: std.http_client.Request, pr
     if wire_request.payload_read(op) && status >= 200 && status < 300 {
         return receive_object(mut c, mut job.data, mut progress, status, from, to, mut probe)
     }
-    receive_control(mut c, list.len(job.data), job.id, op, status, job.prefix, mut job.entries,
-        mut control, mut probe, mut scratch)
+    receive_control(mut c, list.len(job.data), job.id, op, status, job.prefix, job.list_limit,
+        mut job.entries, mut control, mut probe, mut scratch)
 }
 
 fn wait_retry(mut lane: Lane, attempt: u64, throttle: bool, deadline: u64) waits {
@@ -2409,7 +2406,8 @@ pub fn endpoint_secure(c: Client) -> bool {
 fn new_job(op: Operation, take path: String, take data: Bytes, deadline: u64) -> Job {
     Job(ticket: 0, op, path: take path, query: string.from(""), data: take data,
         tag: wire_request.empty_tag(), id: None, lo: 0, hi: MAX_U64, want: Whole, deadline,
-        retry_uncertain: false, resolve_complete: true, prefix: string.new(), entries: list.new())
+        retry_uncertain: false, resolve_complete: true, list_limit: 0, prefix: string.new(),
+        entries: list.new())
 }
 
 fn submit(input: Sender[LaneMessage], index: u64, take request: Job) -> Option[Reply] waits {
@@ -2934,16 +2932,22 @@ pub fn erase(mut c: Client, key: String, deadline_ns: u64) -> Result[(), Error] 
     as_unit(take result)
 }
 
-pub const LIST_PAGE_MAX: u64 = 1000
+pub const LIST_PAGE_MAX: u32 = 1000
 
-pub fn list(mut c: Client, mut out: List[Entry], prefix: String, after: String, deadline_ns: u64) ->
-    Result[Page, Error] waits {
-    let room = order.min(LIST_PAGE_MAX, list.capacity(out) - list.len(out))
+/// Appends a lexical page of at most `limit` entries. Zero returns `TooLarge`.
+pub fn list(mut c: Client, mut out: List[Entry], prefix: String, after: String, limit: u32,
+    deadline_ns: u64) -> Result[Page, Error] waits {
+    let page_limit = order.min(LIST_PAGE_MAX, limit)
+    let room: u64 = int.widen(page_limit)
     if room == 0 {
+        return Error(TooLarge)
+    }
+    if let Error(_) = list.try_reserve(mut out, room) {
         return Error(TooLarge)
     }
     let path = request_path(c.requests.bucket, "", true)
     let mut request = new_job(S3ListObjects, take path, list.new(), deadline_ns)
+    request.list_limit = page_limit
     request.prefix = clone(c.requests.bucket.prefix)
     let mut query = string.from("list-type=2&max-keys=")
     string.push_u64(mut query, room)
@@ -3191,17 +3195,6 @@ pub fn parts(mut c: Client, mut u: Upload, take bodies: List[Bytes], deadline_ns
     (take status, take returned)
 }
 
-fn xml_encode(mut out: String, raw: Bytes) {
-    for b in raw {
-        match b {
-            b'&' => string.push(mut out, "&amp;"),
-            b'<' => string.push(mut out, "&lt;"),
-            b'>' => string.push(mut out, "&gt;"),
-            _ => string.push_char(mut out, ascii(b)),
-        }
-    }
-}
-
 pub fn complete(mut c: Client, take u: Upload, deadline_ns: u64) -> Result[Created, Error] waits {
     let mut owned = take u
     let path = replace(mut owned.path, string.new())
@@ -3227,7 +3220,7 @@ fn complete_upload(mut c: Client, u: Upload, take path: String, resolve: bool, d
         string.push(mut xml, "<Part><PartNumber>")
         string.push_u64(mut xml, i + 1)
         string.push(mut xml, "</PartNumber><ETag>")
-        xml_encode(mut xml, bytebuf.view_inline(p.tag.octets, 0, p.tag.len))
+        xml_reply.encode_etag(mut xml, bytebuf.view_inline(p.tag.octets, 0, p.tag.len))
         string.push(mut xml, "</ETag></Part>")
         size += p.size
     }
