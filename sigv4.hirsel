@@ -50,14 +50,17 @@ pub type UrlMethod: send = Get | Put
 /// followed by the authority the client sends as Host. uri is the encoded
 /// path. query holds extra parameters already sorted and encoded, each name
 /// starting with a lowercase ASCII letter, or "". token is the temporary
-/// credential's session token, or "". expires is in seconds.
+/// credential's session token, or "". expires is in seconds. headers contains
+/// additional public headers in lowercase, strictly sorted by name. Host is
+/// signed automatically from origin.
 pub type Presign: send {
     method: UrlMethod,
     origin: String,
     uri: String,
     query: String,
     expires: u64,
-    token: String
+    token: String,
+    headers: List[std.http_client.Header]
 }
 
 fn decimal_digit(n: u64, scale: u64) -> u8 noalloc {
@@ -163,15 +166,14 @@ fn in_grace(ms: u64) -> bool noalloc {
 
 /// Opens a cache for one credential, region and service. During the first 15
 /// UTC minutes of the day it also derives yesterday's key.
-pub fn open(c: Clock, take root: Secret, take aws_region: String, take service: String) -> Result[
-    Signer, Error] {
+pub fn open(now_ms: u64, take root: Secret, take aws_region: String, take service: String) ->
+    Result[Signer, Error] {
     if !valid_scope(aws_region) || !valid_scope(service) {
         return Error(InvalidScope)
     }
-    let now = host.wall_ms(c)
-    let day = now / DAY_MS
+    let day = now_ms / DAY_MS
     let today = day_key(root, aws_region, service, day)?
-    let yesterday: Option[Daily] = if in_grace(now) {
+    let yesterday: Option[Daily] = if in_grace(now_ms) {
         Some(day_key(root, aws_region, service, day - 1)?)
     } else {
         None
@@ -336,6 +338,53 @@ fn request_line(mut out: Bytes, method: String, uri: String, query: Bytes) -> Re
     text(mut out, "\n")
 }
 
+fn validate_field(headers: List[std.http_client.Header], i: u64, name: Bytes, value: Bytes) ->
+    Result[(), Error] noalloc {
+    if !std.http1.valid_field(name, value) || (i != 0 && list.compare_bytes(string.as_bytes(
+        headers[i - 1].name), name) != Less) {
+        return Error(InvalidRequest)
+    }
+    for c in name {
+        if int.to_ascii_lower(c) != c {
+            return Error(InvalidRequest)
+        }
+    }
+    Ok(())
+}
+
+fn canonical_field(mut out: Bytes, name: Bytes, value: Bytes) -> Result[(), Error] {
+    append(mut out, name)?
+    text(mut out, ":")?
+    // Trim leading/trailing whitespace and collapse interior spaces and tabs.
+    let mut start = 0u64
+    let mut count = 0u64
+    let mut wrote = false
+    for j in 0u64 .. list.len(value) {
+        if value[j] == 9 || value[j] == 32 {
+            if count != 0 {
+                if wrote {
+                    text(mut out, " ")?
+                }
+                append(mut out, list.slice(value, start, start + count))?
+                wrote = true
+                count = 0
+            }
+        } else {
+            if count == 0 {
+                start = j
+            }
+            count += 1
+        }
+    }
+    if count != 0 {
+        if wrote {
+            text(mut out, " ")?
+        }
+        append(mut out, list.slice(value, start, start + count))?
+    }
+    text(mut out, "\n")
+}
+
 fn canonical(mut out: Bytes, r: Request, date: Inline[u8, 16]) -> Result[(), Error] {
     request_line(mut out, r.method, r.uri, string.as_bytes(r.query))?
     let mut has_host = false
@@ -347,15 +396,7 @@ fn canonical(mut out: Bytes, r: Request, date: Inline[u8, 16]) -> Result[(), Err
         let Public(value) = h.value else {
             return Error(InvalidRequest)
         }
-        if !std.http1.valid_field(name, value) || (i != 0 && list.compare_bytes(string.as_bytes(
-            r.headers[i - 1].name), name) != Less) {
-            return Error(InvalidRequest)
-        }
-        for c in name {
-            if int.to_ascii_lower(c) != c {
-                return Error(InvalidRequest)
-            }
-        }
+        validate_field(r.headers, i, name, value)?
         if h.name == "host" {
             has_host = std.http.valid_authority(value)
         } else if h.name == "x-amz-date" {
@@ -371,36 +412,7 @@ fn canonical(mut out: Bytes, r: Request, date: Inline[u8, 16]) -> Result[(), Err
         } else if h.name == "x-amz-checksum-crc32c" || h.name == "x-amz-checksum-crc64nvme" {
             has_checksum = has_checksum || list.len(value) != 0
         }
-        append(mut out, name)?
-        text(mut out, ":")?
-        // Trim leading/trailing whitespace and collapse interior spaces and tabs.
-        let mut start = 0u64
-        let mut count = 0u64
-        let mut wrote = false
-        for j in 0u64 .. list.len(value) {
-            if value[j] == 9 || value[j] == 32 {
-                if count != 0 {
-                    if wrote {
-                        text(mut out, " ")?
-                    }
-                    append(mut out, list.slice(value, start, start + count))?
-                    wrote = true
-                    count = 0
-                }
-            } else {
-                if count == 0 {
-                    start = j
-                }
-                count += 1
-            }
-        }
-        if count != 0 {
-            if wrote {
-                text(mut out, " ")?
-            }
-            append(mut out, list.slice(value, start, start + count))?
-        }
-        text(mut out, "\n")?
+        canonical_field(mut out, name, value)?
     }
     if !has_host || !has_date {
         return Error(InvalidRequest)
@@ -530,14 +542,63 @@ fn extra_query(query: String) -> bool noalloc {
     list.len(q) == 0 || q[list.len(q) - 1] != b'&'
 }
 
+fn host_position(headers: List[std.http_client.Header]) -> Result[u64, Error] noalloc {
+    let mut before = 0u64
+    for i in 0u64 .. list.len(headers) {
+        let field = headers[i]
+        let Public(value) = field.value else {
+            return Error(InvalidRequest)
+        }
+        let name = string.as_bytes(field.name)
+        validate_field(headers, i, name, value)?
+        match list.compare_bytes(name, string.as_bytes("host")) {
+            Less => {
+                before += 1
+            },
+            Equal => return Error(InvalidRequest),
+            Greater => {},
+        }
+    }
+    Ok(before)
+}
+
+fn presigned_names(mut out: Bytes, headers: List[std.http_client.Header], host_at: u64,
+    escape: bool) -> Result[(), Error] {
+    for i in 0u64 .. list.len(headers) + 1 {
+        if i != 0 {
+            text(mut out, if escape {
+                "%3B"
+            } else {
+                ";"
+            })?
+        }
+        if i == host_at {
+            text(mut out, "host")?
+        } else {
+            let at = if i < host_at {
+                i
+            } else {
+                i - 1
+            }
+            let name = string.as_bytes(headers[at].name)
+            if escape {
+                encoded(mut out, name)?
+            } else {
+                append(mut out, name)?
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Writes a query-string presigned URL for p into out: origin, uri and the
-/// sorted X-Amz-* parameters, then p.query, then X-Amz-Signature. Only host
-/// is signed and the payload is UNSIGNED-PAYLOAD. Refuses an expiry outside
+/// sorted X-Amz-* parameters, then p.query, then X-Amz-Signature. Signs host
+/// and p.headers with UNSIGNED-PAYLOAD at the explicit UTC timestamp. Refuses an expiry outside
 /// 1..=604800 seconds with InvalidExpiry. Uses only the capacity already
 /// present in scratch and out.
-pub fn presign(keys: SigningKeys, mut out: Bytes, mut scratch: Bytes, now_ms: u64,
-    timestamp_ms: u64, access_key: String, p: Presign) -> Result[(), Error] {
-    let Some(day) = select(keys, now_ms, timestamp_ms) else {
+pub fn presign(keys: SigningKeys, mut out: Bytes, mut scratch: Bytes, timestamp_ms: u64,
+    access_key: String, p: Presign) -> Result[(), Error] {
+    let Some(day) = select(keys, timestamp_ms, timestamp_ms) else {
         return Error(KeyUnavailable)
     }
     access_key_id(access_key)?
@@ -554,6 +615,7 @@ pub fn presign(keys: SigningKeys, mut out: Bytes, mut scratch: Bytes, now_ms: u6
     if !std.http.valid_authority(string.as_bytes(host)) || !extra_query(p.query) {
         return Error(InvalidRequest)
     }
+    let host_at = host_position(p.headers)?
     let date = amz_date(day.date, timestamp_ms)
     list.clear(mut out)
     text(mut out, p.origin)?
@@ -574,7 +636,8 @@ pub fn presign(keys: SigningKeys, mut out: Bytes, mut scratch: Bytes, now_ms: u6
         text(mut out, "&X-Amz-Security-Token=")?
         encoded(mut out, string.as_bytes(p.token))?
     }
-    text(mut out, "&X-Amz-SignedHeaders=host")?
+    text(mut out, "&X-Amz-SignedHeaders=")?
+    presigned_names(mut out, p.headers, host_at, true)?
     if p.query != "" {
         text(mut out, "&")?
         text(mut out, p.query)?
@@ -585,9 +648,25 @@ pub fn presign(keys: SigningKeys, mut out: Bytes, mut scratch: Bytes, now_ms: u6
     }
     list.clear(mut scratch)
     request_line(mut scratch, method, p.uri, list.slice(out, query_start, list.len(out)))?
-    text(mut scratch, "host:")?
-    text(mut scratch, host)?
-    text(mut scratch, "\n\nhost\nUNSIGNED-PAYLOAD")?
+    for i in 0u64 .. list.len(p.headers) + 1 {
+        if i == host_at {
+            canonical_field(mut scratch, string.as_bytes("host"), string.as_bytes(host))?
+        } else {
+            let at = if i < host_at {
+                i
+            } else {
+                i - 1
+            }
+            let field = p.headers[at]
+            let Public(value) = field.value else {
+                return Error(InvalidRequest)
+            }
+            canonical_field(mut scratch, string.as_bytes(field.name), value)?
+        }
+    }
+    text(mut scratch, "\n")?
+    presigned_names(mut scratch, p.headers, host_at, false)?
+    text(mut scratch, "\nUNSIGNED-PAYLOAD")?
     let signature = signed(day, date, mut scratch)?
     text(mut out, "&X-Amz-Signature=")?
     append_digest(mut out, signature)

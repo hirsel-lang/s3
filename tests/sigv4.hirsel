@@ -69,7 +69,7 @@ fn aws_signatures_and_key_rotation_holds(tasks: Tasks) -> bool waits {
     let mut hand = take h
     let root = result.unwrap(secret.seal(string.into_bytes(
         "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"), "kdf"))
-    let signer = result.unwrap(sigv4.open(c, take root, "us-east-1", "service"))
+    let signer = result.unwrap(sigv4.open(SIGNED_AT, take root, "us-east-1", "service"))
     let keys = sigv4.share_keys(signer)
     let mut scratch: Bytes = list.with_capacity(512)
     let mut out: Bytes = list.with_capacity(256)
@@ -149,8 +149,8 @@ const PRESIGNED_AT: u64 = 1369353600000
 fn presign(keys: sigv4.SigningKeys, method: sigv4.UrlMethod, uri: String, query: String,
     expires: u64, token: String, mut scratch: Bytes, mut out: Bytes) -> Result[(), sigv4.Error] {
     let p = sigv4.Presign(method, origin: "https://examplebucket.s3.amazonaws.com", uri: clone(uri),
-        query: clone(query), expires, token: clone(token))
-    sigv4.presign(keys, mut out, mut scratch, PRESIGNED_AT, PRESIGNED_AT, "AKIAIOSFODNN7EXAMPLE", p)
+        query: clone(query), expires, token: clone(token), headers: list.new())
+    sigv4.presign(keys, mut out, mut scratch, PRESIGNED_AT, "AKIAIOSFODNN7EXAMPLE", p)
 }
 
 @test
@@ -159,10 +159,9 @@ fn presigned_urls() -> Result[(), ()] {
 }
 
 fn presigned_urls_holds() -> bool {
-    let (c, _) = provide.clock(0, PRESIGNED_AT)
     let root = result.unwrap(secret.seal(string.into_bytes(
         "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"), "kdf"))
-    let signer = result.unwrap(sigv4.open(c, take root, "us-east-1", "s3"))
+    let signer = result.unwrap(sigv4.open(PRESIGNED_AT, take root, "us-east-1", "s3"))
     let keys = sigv4.share_keys(signer)
     let mut scratch: Bytes = list.with_capacity(512)
     let mut out: Bytes = list.with_capacity(512)
@@ -215,10 +214,9 @@ type AwsVector {
 
 @test
 fn aws_canonical_request_vectors() -> Result[(), ()] {
-    let (c, _) = provide.clock(0, SIGNED_AT)
     let root = result.unwrap(secret.seal(string.into_bytes(
         "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"), "kdf"))
-    let signer = result.unwrap(sigv4.open(c, take root, "us-east-1", "service"))
+    let signer = result.unwrap(sigv4.open(SIGNED_AT, take root, "us-east-1", "service"))
     let keys = sigv4.share_keys(signer)
     let mut scratch: Bytes = list.with_capacity(512)
     let mut out: Bytes = list.with_capacity(512)
@@ -299,4 +297,56 @@ fn aws_canonical_request_vectors() -> Result[(), ()] {
         Error(InvalidRequest) => Ok(()),
         _ => Error(()),
     }
+}
+
+// Independent HMAC-SHA256 derivation of the AWS S3 query-auth example with signed
+// Content-Length, checksum and metadata, at two explicit UTC timestamps.
+@test
+fn presign_binds_signed_headers_and_explicit_time() -> Result[(), ()] {
+    let root = result.unwrap(secret.seal(string.into_bytes(
+        "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"), "kdf"))
+    let mut headers: List[std.http_client.Header] = list.new()
+    list.push(mut headers, field("content-length", "5"))
+    list.push(mut headers, field("x-amz-checksum-crc32c", "mnG7TA=="))
+    list.push(mut headers, field("x-amz-meta-note", " \talpha\t  beta "))
+    let mut req = sigv4.Presign(method: Put, origin: "https://examplebucket.s3.amazonaws.com",
+        uri: "/test.txt", query: "", expires: 90, token: "", headers: take headers)
+    let mut scratch: Bytes = list.with_capacity(512)
+    let mut out: Bytes = list.with_capacity(512)
+    for (timestamp, query_and_signature) in[
+        (PRESIGNED_AT,
+            "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130524T000000Z&X-Amz-Expires=90&X-Amz-SignedHeaders=content-length%3Bhost%3Bx-amz-checksum-crc32c%3Bx-amz-meta-note&X-Amz-Signature=c5d527ebe45055be419449413aea7eb8d0937088f383193b9bf5a367ac961869"),
+        (1369440754000u64,
+            "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130525%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130525T001234Z&X-Amz-Expires=90&X-Amz-SignedHeaders=content-length%3Bhost%3Bx-amz-checksum-crc32c%3Bx-amz-meta-note&X-Amz-Signature=54f8d613b3ce4ea7067b635e939440a968e9b2e9daec2abbaba9d7d0b9d89efd"),
+    ] {
+        let signer = result.unwrap(sigv4.open(timestamp, secret.share(root), "us-east-1", "s3"))
+        let keys = sigv4.share_keys(signer)
+        let mut expected = string.from("https://examplebucket.s3.amazonaws.com/test.txt?")
+        string.push(mut expected, query_and_signature)
+        result.unwrap(sigv4.presign(keys, mut out, mut scratch, timestamp, "AKIAIOSFODNN7EXAMPLE",
+            req))
+        assert(out == string.as_bytes(expected))
+    }
+    let signer = result.unwrap(sigv4.open(PRESIGNED_AT, take root, "us-east-1", "s3"))
+    let keys = sigv4.share_keys(signer)
+    match sigv4.presign(keys, mut out, mut scratch, 1369440754000u64, "AKIAIOSFODNN7EXAMPLE", req) {
+        Error(KeyUnavailable) => {},
+        _ => fail("presign accepted a timestamp outside the cached UTC day"),
+    }
+    for name in["host", "Content-Type", "content-length", "a-before-length"] {
+        list.push(mut req.headers, field(name, "refused"))
+        match sigv4.presign(keys, mut out, mut scratch, PRESIGNED_AT, "AKIAIOSFODNN7EXAMPLE", req) {
+            Error(InvalidRequest) => {},
+            _ => fail("presign accepted an invalid signed header list"),
+        }
+        let _ = list.pop(mut req.headers)
+    }
+    let secret_header = result.unwrap(secret.seal(string.into_bytes("hidden"), "mac"))
+    list.push(mut req.headers, std.http_client.Header(name: string.from("x-secret"),
+        value: Protected(b"", take secret_header)))
+    match sigv4.presign(keys, mut out, mut scratch, PRESIGNED_AT, "AKIAIOSFODNN7EXAMPLE", req) {
+        Error(InvalidRequest) => {},
+        _ => fail("presign accepted a protected header"),
+    }
+    Ok(())
 }

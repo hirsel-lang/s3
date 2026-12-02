@@ -1344,7 +1344,7 @@ type AuthState: send {
 fn auth_state(c: Clock, region_name: String, take set: cred.Credentials) -> Result[AuthState,
     Error] {
     let key = secret.share(set.secret)
-    match sigv4.open(c, take key, string.from(region_name), "s3") {
+    match sigv4.open(host.wall_ms(c), take key, string.from(region_name), "s3") {
         Ok(take signer) => Ok(AuthState(credentials: take set, signer: take signer,
             day: host.wall_ms(c) / 86400000)),
         Error(_) => Error(Fatal(Malformed)),

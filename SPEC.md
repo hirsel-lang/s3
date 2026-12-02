@@ -274,20 +274,21 @@ Access key IDs may contain ASCII letters, digits, underscores and hyphens.
 ```hirsel
 pub type UrlMethod: send = Get | Put
 pub type Presign: send { method: UrlMethod, origin: String, uri: String, query: String,
-    expires: u64, token: String }
-pub fn presign(keys: SigningKeys, mut out: Bytes, mut scratch: Bytes, now_ms: u64,
-    timestamp_ms: u64, access_key: String, p: Presign) -> Result[(), Error]
+    expires: u64, token: String, headers: List[std.http_client.Header] }
+pub fn presign(keys: SigningKeys, mut out: Bytes, mut scratch: Bytes, timestamp_ms: u64,
+    access_key: String, p: Presign) -> Result[(), Error]
 ```
 
 `presign` lets a key holder hand a client a short-lived URL for one `GET`
 or `PUT` of an object on any S3-compatible store. The client needs no keys.
-It shares `authorize`'s key selection, credential scope and signing steps,
-and writes the full URL into `out`:
+It uses the explicit UTC timestamp to select the daily key and build the signing date.
+Open the key cache with that same timestamp when presigning without a clock. It
+writes the full URL into `out`:
 `origin`, `uri`, `?`, then `X-Amz-Algorithm`, `X-Amz-Credential`,
 `X-Amz-Date`, `X-Amz-Expires`, `X-Amz-Security-Token` when `token` is
-non-empty, `X-Amz-SignedHeaders=host`, the caller's `query`, and finally
-`X-Amz-Signature`. Only `host` is signed and the payload hash is the literal
-`UNSIGNED-PAYLOAD`, so a `PUT` body is not bound to the signature.
+non-empty, `X-Amz-SignedHeaders`, the caller's `query`, and finally
+`X-Amz-Signature`. The payload hash is `UNSIGNED-PAYLOAD`. To bind the
+upload to a checksum, sign the corresponding S3 checksum header.
 
 - `origin` is `https://` or `http://` followed by the authority the client
   sends as `Host`, including a non-default port.
@@ -298,6 +299,9 @@ non-empty, `X-Amz-SignedHeaders=host`, the caller's `query`, and finally
   the `X-Amz-*` parameters. Pass `""` for none.
 - `token` is a temporary credential's session token, or `""`. `presign`
   encodes it.
+- `headers` contains additional public headers in lowercase and strict name order.
+  Send their values with the request. The signer trims and collapses ASCII
+  spaces and tabs, and adds `host` from `origin`. Omit `host` from the list.
 - `expires` is the lifetime in seconds from `timestamp_ms`, in
   `1..=604800` (7 days). Any other value returns `InvalidExpiry` and is
   never clamped.
@@ -312,10 +316,10 @@ checks it against `X-Amz-Date` and `X-Amz-Expires`.
 fn download_url(keys: s3.sigv4.SigningKeys, now: u64, access_key: String) -> Result[Bytes,
     s3.sigv4.Error] {
     let p = s3.sigv4.Presign(method: Get, origin: "https://bucket.store.example",
-        uri: "/reports/2026.csv", query: "", expires: 900, token: "")
+        uri: "/reports/2026.csv", query: "", expires: 900, token: "", headers: [])
     let mut scratch: Bytes = list.with_capacity(512)
     let mut url: Bytes = list.with_capacity(1024)
-    s3.sigv4.presign(keys, mut url, mut scratch, now, now, access_key, p)?
+    s3.sigv4.presign(keys, mut url, mut scratch, now, access_key, p)?
     // https://bucket.store.example/reports/2026.csv?X-Amz-Algorithm=AWS4-HMAC-SHA256
     // &X-Amz-Credential=...&X-Amz-Expires=900&X-Amz-SignedHeaders=host&X-Amz-Signature=...
     Ok(url)
