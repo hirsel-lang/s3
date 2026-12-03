@@ -309,16 +309,6 @@ pub fn header(head: std.http_client.ResponseHead, name: String) -> Option[View[
     None
 }
 
-pub fn content_length(head: std.http_client.ResponseHead) -> Option[u64] noalloc {
-    let Some(value) = header(head, "content-length") else {
-        return None
-    }
-    match int.parse_decimal_span(value, 0, list.len(value), 18446744073709551615u64) {
-        Ok(n) => Some(n),
-        Error(_) => None,
-    }
-}
-
 pub fn new_meta() -> s3.Meta noalloc {
     s3.Meta(size: 0, etag: empty_tag(), crc64: None, put_id: None)
 }

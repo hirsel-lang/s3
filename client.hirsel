@@ -867,14 +867,14 @@ fn receive_object(mut c: std.http_client.Connection, mut into: Bytes, mut progre
                 }
             }
             let n = range.hi - range.lo
-            if let Some(field_n) = wire_request.content_length(head) {
+            if let Some(field_n) = std.http_client.advertised_length(head) {
                 if field_n != n {
                     return Invalid(Fatal(Malformed))
                 }
             }
             (wire_request.read_meta(head, range.size), Some(n))
         } else if status == 200 && lo == 0 && hi == MAX_U64 {
-            let size = wire_request.content_length(head)
+            let size = std.http_client.advertised_length(head)
             (wire_request.read_meta(head, size_or(size, 0)), size)
         } else {
             return Invalid(Fatal(Malformed))
@@ -928,7 +928,7 @@ fn open_part(head: std.http_client.ResponseHead, want: std.http_range.Want, stat
         },
         None => wire_request.empty_tag(),
     }
-    let length = wire_request.content_length(head)
+    let length = std.http_client.advertised_length(head)
     if status == 200 {
         let Some(size) = length else {
             return Invalid(Fatal(Malformed))
@@ -997,7 +997,7 @@ fn receive_control(mut c: std.http_client.Connection, octets: u64, put: Option[I
     }
     let head = std.http_client.head(c)
     let mut info = match wire_request.read_meta(head, if op == S3Head {
-        size_or(wire_request.content_length(head), 0)
+        size_or(std.http_client.advertised_length(head), 0)
     } else {
         octets
     }) {
