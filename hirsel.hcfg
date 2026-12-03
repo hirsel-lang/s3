@@ -1,6 +1,6 @@
 pkg_v1.Package(
     name: "hirsel.ai/s3",
-    version: "1.0.2",
+    version: "1.0.3",
     min_hirsel: "0.4.4",
     description: Some(
         "Amazon S3 client with AWS Signature Version 4, conditional writes, multipart uploads, ranged reads, an object route over HTTP, and a simulated S3 bucket for laws."),
@@ -9,7 +9,8 @@ pkg_v1.Package(
         "xml_reply"), ("range_reads.hirsel", "range_reads"), ("signing_keys.hirsel",
         "signing_keys"), ("serve.hirsel", "serve"), ("sim.hirsel", "sim"), ("sim_wire.hirsel",
         "sim_wire"), ("sim_node.hirsel", "sim_node"), ("sim_history.hirsel", "sim_history"), (
-        "bucket.hirsel", "bucket")],
+        "bucket.hirsel", "bucket"), ("lifecycle_reader.hirsel", "lifecycle_reader"), (
+        "lifecycle_policy.hirsel", "lifecycle_policy"), ("lifecycle_xml.hirsel", "lifecycle_xml")],
     dependencies: [("aws_sigv4", Published(package: "hirsel.ai/aws_sigv4", major: 1,
         root: "sha256:5ea699bda9694b417e0ba06d675cb8fd9b834f01cafc996da340643841405765",
         locator: Git(url: "https://github.com/hirsel-lang/aws_sigv4",
@@ -17,6 +18,6 @@ pkg_v1.Package(
         authority: [])), ("std", Toolchain(package: "std", major: 1, authority: []))],
     tests: Some(Tests(sources: [("tests/support.hirsel", "laws_support"), ("tests/batches.hirsel",
         "s3"), ("tests/credentials.hirsel", "s3"), ("tests/sim.hirsel", "laws_sim"), (
-        "tests/serve.hirsel", "laws_serve")], root_limit: Some(536870912), grants: [Clock, Tasks],
-        runs: [])),
+        "tests/serve.hirsel", "laws_serve"), ("tests/lifecycle.hirsel", "laws_lifecycle")],
+        root_limit: Some(536870912), grants: [Clock, Tasks], runs: [])),
 )

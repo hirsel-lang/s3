@@ -118,7 +118,7 @@ fn make_path(mut out: String, bucket: Bucket, key: String, bucket_only: bool) {
     }
 }
 
-fn request_path(bucket: Bucket, key: String, bucket_only: bool) -> String {
+pkg fn request_path(bucket: Bucket, key: String, bucket_only: bool) -> String {
     let mut out = string.from("")
     make_path(mut out, bucket, key, bucket_only)
     take out
@@ -137,7 +137,7 @@ fn size_or(n: Option[u64], fallback: u64) -> u64 noalloc {
     }
 }
 
-type Endpoint: send {
+pkg type Endpoint: send {
     name: String,
     authority: String,
     port: u16,
@@ -179,7 +179,7 @@ fn loopback_v4(host: String) -> bool noalloc {
     dots == 3 && digits != 0 && first == 127
 }
 
-fn endpoint(bucket: Bucket, take trust: Trust) -> Result[Endpoint, Error] {
+pkg fn endpoint(bucket: Bucket, take trust: Trust) -> Result[Endpoint, Error] {
     let parsed = match std.uri.parse(bucket.endpoint) {
         Ok(p) => p,
         Error(_) => return Error(Fatal(Malformed)),
@@ -589,8 +589,8 @@ fn receive_failure(e: std.http_client.Error) -> Exchange noalloc {
     failure(ResponseBody, e)
 }
 
-fn collect(mut c: std.http_client.Connection, mut into: Bytes, mut overflow: Bytes) -> Result[(),
-    std.http_client.Error] waits {
+pkg fn collect(mut c: std.http_client.Connection, mut into: Bytes, mut overflow: Bytes) -> Result[
+    (), std.http_client.Error] waits {
     list.clear(mut overflow)
     loop {
         if list.len(into) == list.capacity(into) {
@@ -1560,7 +1560,7 @@ type Lane: send {
     report: Latest[LaneCounts]
 }
 
-fn connect_to(n: Net, server: Endpoint, address: Addr, clock: Clock, end: u64) -> Result[
+pkg fn connect_to(n: Net, server: Endpoint, address: Addr, clock: Clock, end: u64) -> Result[
     std.http_client.Connection, std.http_client.Error] waits {
     if server.secure {
         let trust: Trust = match server.roots {
@@ -2584,6 +2584,39 @@ fn read_bucket_setting(mut c: Client, op: Operation, query: String, deadline_ns:
 
 pub fn bucket_location(mut c: Client, deadline_ns: u64) -> Result[String, Error] waits {
     read_bucket_setting(mut c, S3GetBucketLocation, "location=", deadline_ns)
+}
+
+pub type LifecycleReader = lifecycle_reader.Reader
+
+pub type LifecycleOutcome = lifecycle_reader.Outcome
+
+pub type LifecycleUnknown = lifecycle_reader.UnknownReason
+
+pub type LifecycleEvidence = lifecycle_reader.Evidence
+
+pub type LifecyclePolicy = lifecycle_reader.Policy
+
+pub type LifecycleTransitionMinimum = lifecycle_reader.TransitionMinimum
+
+pub type LifecycleRule = lifecycle_policy.Rule
+
+pub type LifecycleAction = lifecycle_policy.Action
+
+pub type LifecycleTiming = lifecycle_policy.Timing
+
+pub type LifecycleStorageClass = lifecycle_policy.StorageClass
+
+/// Binds the lifecycle-only credential and scoped Net to an enrolled AWS bucket.
+pub fn open_lifecycle_reader(n: Net, clock: Clock, take bucket: Bucket,
+    take credentials: cred.Credentials, take expected_owner: String) -> Result[LifecycleReader,
+    LifecycleUnknown] {
+    lifecycle_reader.bind(n, clock, take bucket, take credentials, take expected_owner)
+}
+
+/// Checks the literal protected prefix, including its trailing slash, by the absolute monotonic deadline.
+pub fn inspect_lifecycle(mut reader: LifecycleReader, prefix: String, deadline_ns: u64) ->
+    LifecycleOutcome waits {
+    lifecycle_reader.inspect(reader, prefix, deadline_ns)
 }
 
 /// A nonempty byte interval, inclusive at lo and exclusive at hi.

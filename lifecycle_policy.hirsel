@@ -1,0 +1,358 @@
+pkg type Reason = lifecycle_reader.UnknownReason
+
+type Element = lifecycle_xml.Element
+
+pub type Rule: send {
+    id: Option[String],
+    prefix: String,
+    actions: List[Action]
+}
+
+pub type Action: send =
+    ExpireCurrent(Timing)
+    | ExpireNoncurrent(days: u32, newer_versions: Option[u32])
+    | RemoveDeleteMarker(enabled: bool)
+    | AbortIncompleteMultipart(days_after_initiation: u32)
+    | TransitionCurrent(Timing, StorageClass)
+    | TransitionNoncurrent(days: u32, newer_versions: Option[u32], storage: StorageClass)
+
+pub type Timing: send = Days(u32) | Date(String)
+
+pub type StorageClass: key + send =
+    StandardIa
+    | OneZoneIa
+    | IntelligentTiering
+    | GlacierIr
+    | Glacier
+    | DeepArchive
+
+type Selector: key {
+    prefix: String,
+    tagged: bool
+}
+
+fn natural(text: String, lower: u64, upper: u64) -> Result[u64, Reason] {
+    for ch in string.as_bytes(text) {
+        if !int.is_ascii_digit(ch) {
+            return Error(MalformedPolicy)
+        }
+    }
+    let Ok(value) = int.parse_uint(text, 10) else {
+        return Error(MalformedPolicy)
+    }
+    if value < lower || value > upper {
+        return Error(MalformedPolicy)
+    }
+    Ok(value)
+}
+
+fn required(values: Map[String, String], name: String) -> Result[String, Reason] {
+    let Some(value) = map.get(values, name) else {
+        return Error(MalformedPolicy)
+    }
+    Ok(clone(value))
+}
+
+fn days(text: String, lower: u64) -> Result[u32, Reason] {
+    Ok(int.narrow(natural(text, lower, 2147483647)?))
+}
+
+fn schedule(values: Map[String, String], lower_days: u64) -> Result[Timing, Reason] {
+    match (map.get(values, "Days"), map.get(values, "Date")) {
+        (Some(n), None) => Ok(Days(days(n, lower_days)?)),
+        (None, Some(date)) => {
+            let Some((ymd, utc)) = string.split_once(date, "T") else {
+                return Error(MalformedPolicy)
+            }
+            if (utc != "00:00:00Z" && utc != "00:00:00.000Z" && utc != "00:00:00+00:00" && utc !=
+                "00:00:00.000+00:00") {
+                return Error(MalformedPolicy)
+            }
+            let Ok(_) = std.time.parse_date(ymd) else {
+                return Error(MalformedPolicy)
+            }
+            Ok(Date(clone(date)))
+        },
+        _ => Error(MalformedPolicy),
+    }
+}
+
+fn storage_class(values: Map[String, String]) -> Result[StorageClass, Reason] {
+    let name = required(values, "StorageClass")?
+    match name {
+        "STANDARD_IA" => Ok(StandardIa),
+        "ONEZONE_IA" => Ok(OneZoneIa),
+        "INTELLIGENT_TIERING" => Ok(IntelligentTiering),
+        "GLACIER_IR" => Ok(GlacierIr),
+        "GLACIER" => Ok(Glacier),
+        "DEEP_ARCHIVE" => Ok(DeepArchive),
+        _ => Error(UnknownPolicyField),
+    }
+}
+
+fn noncurrent(values: Map[String, String]) -> Result[(u32, Option[u32]), Reason] {
+    let age = days(required(values, "NoncurrentDays")?, 1)?
+    let newer: Option[u32] = if let Some(text) = map.get(values, "NewerNoncurrentVersions") {
+        Some(int.narrow(natural(text, 1, 100)?))
+    } else {
+        None
+    }
+    Ok((age, newer))
+}
+
+fn action(node: Element) -> Result[Action, Reason] {
+    match node.name {
+        "Expiration" => {
+            let values = lifecycle_xml.fields(node, ["Days", "Date", "ExpiredObjectDeleteMarker"])?
+            match map.get(values, "ExpiredObjectDeleteMarker") {
+                Some(marker) => {
+                    if map.len(values) != 1 || (marker != "true" && marker != "false") {
+                        return Error(MalformedPolicy)
+                    }
+                    Ok(RemoveDeleteMarker(enabled: marker == "true"))
+                },
+                None => Ok(ExpireCurrent(schedule(values, 1)?)),
+            }
+        },
+        "NoncurrentVersionExpiration" => {
+            let values = lifecycle_xml.fields(node, ["NoncurrentDays", "NewerNoncurrentVersions"])?
+            let (age, newer) = noncurrent(values)?
+            Ok(ExpireNoncurrent(days: age, newer_versions: newer))
+        },
+        "AbortIncompleteMultipartUpload" => {
+            let values = lifecycle_xml.fields(node, ["DaysAfterInitiation"])?
+            Ok(AbortIncompleteMultipart(
+                days_after_initiation: days(required(values, "DaysAfterInitiation")?, 1)?))
+        },
+        "Transition" => {
+            let values = lifecycle_xml.fields(node, ["Days", "Date", "StorageClass"])?
+            Ok(TransitionCurrent(schedule(values, 0)?, storage_class(values)?))
+        },
+        "NoncurrentVersionTransition" => {
+            let values = lifecycle_xml.fields(node, ["NoncurrentDays", "NewerNoncurrentVersions",
+                "StorageClass"])?
+            let (age, newer) = noncurrent(values)?
+            Ok(TransitionNoncurrent(days: age, newer_versions: newer,
+                storage: storage_class(values)?))
+        },
+        _ => Error(UnknownPolicyField),
+    }
+}
+
+fn literal_prefix(node: Element) -> Result[String, Reason] {
+    let prefix = lifecycle_xml.scalar(node)?
+    if string.byte_len(prefix) > 1024 {
+        return Error(MalformedPolicy)
+    }
+    Ok(take prefix)
+}
+
+fn size(node: Element) -> Result[u64, Reason] {
+    natural(lifecycle_xml.scalar(node)?, 0, 9223372036854775807)
+}
+
+fn tag_key(node: Element) -> Result[String, Reason] {
+    let tag = lifecycle_xml.fields(node, ["Key", "Value"])?
+    let key = required(tag, "Key")?
+    if key == "" || map.get(tag, "Value") == None {
+        return Error(MalformedPolicy)
+    }
+    Ok(take key)
+}
+
+fn conjunction(node: Element) -> Result[Selector, Reason] {
+    if node.text != "" || list.len(node.children) < 2 {
+        return Error(MalformedPolicy)
+    }
+    let mut prefix: Option[String] = None
+    let mut tags: Map[String, bool] = map.new()
+    let mut greater: Option[u64] = None
+    let mut less: Option[u64] = None
+    for part in node.children {
+        match part.name {
+            "Prefix" if prefix == None => {
+                prefix = Some(literal_prefix(part)?)
+            },
+            "Tag" => {
+                let key = tag_key(part)?
+                if map.get(tags, key) != None || map.len(tags) == 10 {
+                    return Error(MalformedPolicy)
+                }
+                map.insert(mut tags, take key, true)
+            },
+            "ObjectSizeGreaterThan" if greater == None => {
+                greater = Some(size(part)?)
+            },
+            "ObjectSizeLessThan" if less == None => {
+                less = Some(size(part)?)
+            },
+            "Prefix" | "ObjectSizeGreaterThan" | "ObjectSizeLessThan" => return Error(
+                MalformedPolicy),
+            _ => return Error(UnknownPolicyField),
+        }
+    }
+    if let (Some(lo), Some(hi)) = (greater, less) {
+        if lo >= hi {
+            return Error(MalformedPolicy)
+        }
+    }
+    Ok(Selector(prefix: match take prefix {
+        Some(take p) => take p,
+        None => "",
+    }, tagged: map.len(tags) != 0))
+}
+
+fn filter(node: Element) -> Result[Selector, Reason] {
+    if list.len(node.children) == 0 {
+        for ch in string.as_bytes(node.text) {
+            if ch != b' ' && ch != b'\t' && ch != b'\n' && ch != b'\r' {
+                return Error(MalformedPolicy)
+            }
+        }
+        return Ok(Selector(prefix: "", tagged: false))
+    }
+    if list.len(node.children) != 1 {
+        return Error(MalformedPolicy)
+    }
+    let part = node.children[0]
+    match part.name {
+        "And" => conjunction(part),
+        "Prefix" => Ok(Selector(prefix: literal_prefix(part)?, tagged: false)),
+        "Tag" => {
+            let _ = tag_key(part)?
+            Ok(Selector(prefix: "", tagged: true))
+        },
+        "ObjectSizeGreaterThan" | "ObjectSizeLessThan" => {
+            let _ = size(part)?
+            Ok(Selector(prefix: "", tagged: false))
+        },
+        _ => Error(UnknownPolicyField),
+    }
+}
+
+fn valid_actions(actions: List[Action], tagged: bool, has_filter: bool) -> bool noalloc {
+    for step in actions {
+        match step {
+            RemoveDeleteMarker(..) | AbortIncompleteMultipart(..) if tagged => return false,
+                ExpireNoncurrent(newer_versions: Some(_), ..)
+                | TransitionNoncurrent(newer_versions: Some(_), ..) if !has_filter => return false,
+            _ => (),
+        }
+    }
+    true
+}
+
+fn rule(node: Element) -> Result[(bool, Rule), Reason] {
+    if node.text != "" {
+        return Error(MalformedPolicy)
+    }
+    let mut id: Option[String] = None
+    let mut enabled: Option[bool] = None
+    let mut selector: Option[Selector] = None
+    let mut has_filter = false
+    let mut singletons: Map[String, bool] = map.new()
+    let mut actions: List[Action] = list.new()
+    for part in node.children {
+        match part.name {
+            "ID" if id == None => {
+                let value = lifecycle_xml.scalar(part)?
+                if value == "" || string.byte_len(value) > 255 {
+                    return Error(MalformedPolicy)
+                }
+                id = Some(take value)
+            },
+            "Status" if enabled == None => {
+                let status = lifecycle_xml.scalar(part)?
+                enabled = match status {
+                    "Enabled" => Some(true),
+                    "Disabled" => Some(false),
+                    _ => return Error(MalformedPolicy),
+                }
+            },
+            "Prefix" if selector == None => {
+                selector = Some(Selector(prefix: literal_prefix(part)?, tagged: false))
+            },
+            "Filter" if selector == None => {
+                selector = Some(filter(part)?)
+                has_filter = true
+            },
+            "ID" | "Status" | "Prefix" | "Filter" => return Error(MalformedPolicy),
+            _ => {
+                let step = action(part)?
+                if part.name != "Transition" && part.name != "NoncurrentVersionTransition" {
+                    if map.get(singletons, part.name) != None {
+                        return Error(MalformedPolicy)
+                    }
+                    map.insert(mut singletons, clone(part.name), true)
+                }
+                list.push(mut actions, take step)
+            },
+        }
+    }
+    let Some(is_enabled) = enabled else {
+        return Error(MalformedPolicy)
+    }
+    let Some(Selector(prefix: take prefix, tagged)) = take selector else {
+        return Error(MalformedPolicy)
+    }
+    if list.len(actions) == 0 || !valid_actions(actions, tagged, has_filter) {
+        return Error(MalformedPolicy)
+    }
+    Ok((is_enabled, Rule(id: take id, prefix: take prefix, actions: take actions)))
+}
+
+pkg fn interpret(body: Bytes, protected: String) -> Result[List[Rule], Reason] {
+    let root = lifecycle_xml.document(body)?
+    if root.name != "LifecycleConfiguration" || root.text != "" || list.len(root.children) == 0 {
+        return Error(MalformedPolicy)
+    }
+    if list.len(root.children) > 1000 {
+        return Error(PolicyLimit)
+    }
+    let mut ids: Map[String, bool] = map.new()
+    let mut matches: List[Rule] = list.new()
+    for child in root.children {
+        if child.name != "Rule" {
+            return Error(UnknownPolicyField)
+        }
+        let (enabled, take parsed) = rule(child)?
+        if let Some(id) = parsed.id {
+            if map.get(ids, id) != None {
+                return Error(MalformedPolicy)
+            }
+            map.insert(mut ids, clone(id), true)
+        }
+        if enabled && (string.starts_with(protected, parsed.prefix) || string.starts_with(
+            parsed.prefix, protected)) {
+            list.push(mut matches, take parsed)
+        }
+    }
+    Ok(take matches)
+}
+
+pkg fn absence(body: Bytes, bucket: String, aws_region: String) -> Result[(), Reason] {
+    if list.len(body) == 0 {
+        return Error(AmbiguousAbsence)
+    }
+    let root = lifecycle_xml.document(body)?
+    if root.name != "Error" {
+        return Error(MalformedPolicy)
+    }
+    let fields = lifecycle_xml.fields(root, ["Code", "Message", "RequestId", "HostId", "Resource",
+        "BucketName", "Region"])?
+    if let Some(value) = map.get(fields, "BucketName") {
+        if value != bucket {
+            return Error(InvalidResponse)
+        }
+    }
+    if let Some(value) = map.get(fields, "Region") {
+        if value != aws_region {
+            return Error(InvalidResponse)
+        }
+    }
+    match map.get(fields, "Code") {
+        Some(code) if code == "NoSuchLifecycleConfiguration" => Ok(()),
+        Some(code) if code == "NoSuchBucket" => Error(BucketMissing),
+        _ => Error(AmbiguousAbsence),
+    }
+}

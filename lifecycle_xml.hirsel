@@ -1,0 +1,204 @@
+pkg type Reason = lifecycle_reader.UnknownReason
+
+pkg type Element {
+    name: String,
+    text: String,
+    children: List[Element]
+}
+
+type Cursor {
+    at: u64,
+    elements: u64
+}
+
+fn xml_space(ch: u8) -> bool noalloc {
+    ch == b' ' || ch == b'\t' || ch == b'\n' || ch == b'\r'
+}
+
+fn skip_space(body: Bytes, mut cursor: Cursor) {
+    while cursor.at < list.len(body) && xml_space(body[cursor.at]) {
+        cursor.at += 1
+    }
+}
+
+fn scalar_text(raw: String) -> Result[String, Reason] {
+    if string.contains(raw, "]]>") || string.contains(raw, "\r") {
+        return Error(MalformedPolicy)
+    }
+    // XML character references use digits only. Keep the decoded characters
+    // literal, including whitespace represented by a numeric reference.
+    let mut at = 0u64
+    while let Some(amp) = string.find(raw, at, "&") {
+        let Some(end) = string.find(raw, amp + 1, ";") else {
+            return Error(MalformedPolicy)
+        }
+        let entity = string.slice(raw, amp + 1, end)
+        if string.starts_with(entity, "#") {
+            let from = if string.starts_with(entity, "#x") {
+                2u64
+            } else {
+                1u64
+            }
+            let digits = string.as_bytes(entity)
+            if list.len(digits) <= from {
+                return Error(MalformedPolicy)
+            }
+            for ch in list.slice(digits, from, list.len(digits)) {
+                if !int.is_ascii_digit(ch) && (from != 2 || std.hex.digit(ch) == 255) {
+                    return Error(MalformedPolicy)
+                }
+            }
+        }
+        at = end + 1
+    }
+    let mut decoded = string.new()
+    if let Error(_) = xml_reply.decode_xml(mut decoded, raw) {
+        return Error(MalformedPolicy)
+    }
+    at = 0
+    while let Some((ch, next)) = string.next_scalar(decoded, at) {
+        let n = char.to_u32(ch)
+        if (n < 32 && n != 9 && n != 10 && n != 13) || n == 0xfffe || n == 0xffff {
+            return Error(MalformedPolicy)
+        }
+        at = next
+    }
+    Ok(take decoded)
+}
+
+fn only_space(b: Bytes) -> bool noalloc {
+    for ch in b {
+        if !xml_space(ch) {
+            return false
+        }
+    }
+    true
+}
+
+fn allowed_attributes(raw: Bytes, root: bool) -> bool {
+    let mut lo = 0u64
+    let mut hi = list.len(raw)
+    while lo < hi && xml_space(raw[lo]) {
+        lo += 1
+    }
+    while lo < hi && xml_space(raw[hi - 1]) {
+        hi -= 1
+    }
+    let attributes = list.slice(raw, lo, hi)
+    list.len(attributes) == 0 || (root && (attributes ==
+        b"xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"" || attributes ==
+        b"xmlns='http://s3.amazonaws.com/doc/2006-03-01/'"))
+}
+
+// Every opening tag must finish in this element's own closing tag. A node
+// contains scalar text or child elements and formatting whitespace.
+fn element(body: String, mut cursor: Cursor, depth: u64) -> Result[Element, Reason] {
+    if depth >= 8 || cursor.elements >= 32000 {
+        return Error(PolicyLimit)
+    }
+    let octets = string.as_bytes(body)
+    let Open(name_start, name_end, local_start, tag_end, self_closing) = xml_reply.scan_tag(octets,
+        cursor.at) else {
+        return Error(MalformedPolicy)
+    }
+    let attributes_end = tag_end - (if self_closing {
+        2
+    } else {
+        1
+    })
+    if name_start != local_start || !allowed_attributes(list.slice(octets, name_end,
+        attributes_end), depth == 0) {
+        return Error(UnknownPolicyField)
+    }
+    let name = string.from(string.slice(body, name_start, name_end))
+    cursor.at = tag_end
+    cursor.elements += 1
+    let mut children: List[Element] = list.new()
+    if self_closing {
+        return Ok(Element(name: take name, text: "", children: take children))
+    }
+    loop {
+        let from = cursor.at
+        let Some(lt) = list.find_byte(octets, from, list.len(octets), b'<') else {
+            return Error(MalformedPolicy)
+        }
+        let text = list.slice(octets, from, lt)
+        let tag = xml_reply.scan_tag(octets, lt)
+        if let Close(name_start: close_start, name_end: close_end, tag_end: end, ..) = tag {
+            if list.slice(octets, close_start, close_end) != string.as_bytes(name) {
+                return Error(MalformedPolicy)
+            }
+            cursor.at = end
+            let value = if list.len(children) == 0 {
+                scalar_text(string.slice(body, from, lt))?
+            } else {
+                if !only_space(text) {
+                    return Error(MalformedPolicy)
+                }
+                string.new()
+            }
+            return Ok(Element(name: take name, text: take value, children: take children))
+        }
+        if !only_space(text) {
+            return Error(MalformedPolicy)
+        }
+        cursor.at = lt
+        let child = element(body, mut cursor, depth + 1)?
+        list.push(mut children, take child)
+    }
+}
+
+pkg fn document(octets: Bytes) -> Result[Element, Reason] {
+    let Some(body) = string.view_utf8(octets) else {
+        return Error(MalformedPolicy)
+    }
+    let mut cursor = Cursor(at: 0, elements: 0)
+    if string.starts_with(body, "\u{feff}") {
+        cursor.at = 3
+    }
+    if string.starts_with(string.slice(body, cursor.at, list.len(octets)), "<?xml") {
+        let Some(end) = xml_reply.fragment(octets, cursor.at, b"?>") else {
+            return Error(MalformedPolicy)
+        }
+        let decl = string.slice(body, cursor.at, end + 2)
+        if decl != "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" && decl !=
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>" && decl !=
+            "<?xml version='1.0' encoding='UTF-8'?>" && decl != "<?xml version=\"1.0\"?>" && decl !=
+            "<?xml version='1.0'?>" {
+            return Error(MalformedPolicy)
+        }
+        cursor.at = end + 2
+    }
+    skip_space(octets, mut cursor)
+    let root = element(body, mut cursor, 0)?
+    skip_space(octets, mut cursor)
+    if cursor.at != list.len(octets) {
+        return Error(MalformedPolicy)
+    }
+    Ok(take root)
+}
+
+pkg fn scalar(node: Element) -> Result[String, Reason] {
+    if list.len(node.children) != 0 {
+        return Error(MalformedPolicy)
+    }
+    Ok(clone(node.text))
+}
+
+pkg fn fields(node: Element, known: List[String]) -> Result[Map[String, String], Reason] {
+    if node.text != "" {
+        return Error(MalformedPolicy)
+    }
+    let mut values: Map[String, String] = map.new()
+    for child in node.children {
+        if !list.contains(known, child.name) {
+            return Error(UnknownPolicyField)
+        }
+        if map.get(values, child.name) != None {
+            return Error(MalformedPolicy)
+        }
+        let value = scalar(child)?
+        map.insert(mut values, clone(child.name), take value)
+    }
+    Ok(take values)
+}

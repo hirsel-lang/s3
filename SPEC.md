@@ -206,6 +206,46 @@ or the current credentials expire. Static credentials enter through
 
 `range_lanes` gives the number of lanes available through an opener. `read_range_joined` reads on one of those lanes. Once the lane accepts the read, the caller waits for the lane to return the buffer, including during cancellation cleanup. The read uses the supplied request deadline.
 
+### Lifecycle inspection
+
+`open_lifecycle_reader(net, clock, bucket, credentials, expected_owner)`
+binds a read-only reader to a general-purpose AWS bucket and a 12-digit
+owner account ID. Grant its dedicated credentials only
+`s3:GetLifecycleConfiguration` on that bucket. Use scoped Net and an HTTPS
+regional `s3.<region>.amazonaws.com` or China
+`s3.<region>.amazonaws.com.cn` service endpoint. The original
+`s3.amazonaws.com` endpoint is supported in `us-east-1`. The reader uses
+system TLS verification, the configured addressing style, and a signed
+`x-amz-expected-bucket-owner` header. Other endpoints return
+`UnsupportedBinding` until the package supports their ownership and
+absence contracts.
+
+`inspect_lifecycle(mut reader, prefix, deadline_ns)` reads
+[GetBucketLifecycleConfiguration](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketLifecycleConfiguration.html)
+with an absolute monotonic deadline. Supply a literal key prefix ending in
+`/`. The request uses the bucket's coordinates and does not send the
+protected prefix or the `Bucket.prefix` from the configuration. The reader
+follows no redirects and has no write operation.
+
+`VerifiedNoMatch` requires either a complete configuration with no
+potentially matching enabled rule or a bound 404 with the structured code
+`NoSuchLifecycleConfiguration`. For matching, literal ancestor, equal and
+descendant prefixes overlap. Tag and size predicates cannot exclude future
+objects. `Matching` reports the overlapping rule IDs, decoded prefixes
+and action facts. Current expiration and transition, noncurrent expiration
+and transition, delete-marker removal and multipart abort have distinct
+action cases. Both outcomes carry the monotonic response observation time
+and either `Absent` or the whole XML body's SHA-256 and any declared
+transition-size default.
+
+An HTTP 401 or 403 returns `Denied`. Other failures return a typed
+`Unknown`, including an unstructured 404, a missing bucket, unknown or
+conflicting XML fields, and exhausted document limits. A read validates the
+whole policy, including disabled rules, before returning evidence. It
+rejects partial bodies and bounds policy XML to 1 MiB, 1000 rules, 32000
+elements and eight levels. An unsupported XML representation also returns
+`Unknown`.
+
 ### S3-2: Range reads
 
 `content_range` parses a response of the form `bytes first-last/size` and rejects reversed or out-of-bounds ranges. `decimal` parses an unsigned 64-bit decimal field.

@@ -28,12 +28,12 @@ fn object_bytes() -> Bytes {
 }
 
 fn blob_config() -> std.http.Config {
-    std.http.Config(ingress: list.new(), sockets_max: 2, http_max: 2, upgrades_max: 0, conns_max: 2,
-        ip_sockets_max: 2, refuse_max: 1, refuse_ms: 5, inbox_cap: 2, head_max: 8192,
-        fields_max: 64, pipeline_max: 8192, body_inline: 1024, body_max: 1024, out_cap: 512,
-        handler_bytes: 262144, first_head_ms: 1000, idle_ms: 1000, head_ms: 1000, body_ms: 1000,
-        handler_ms: 2000, write_ms: 4000, drain_ms: 10, linger_ms: 5, drain_max: 16, streams_max: 1,
-        state_max: 0, reads_max: 0, heartbeat_ms: 10, lease: result.unwrap(std.stream.lease(8000)))
+    std.http.Config(sockets_max: 2, http_max: 2, upgrades_max: 0, conns_max: 2, ip_sockets_max: 2,
+        refuse_max: 1, refuse_ms: 5, inbox_cap: 2, head_max: 8192, fields_max: 64,
+        pipeline_max: 8192, body_inline: 1024, body_max: 1024, out_cap: 512, handler_bytes: 262144,
+        first_head_ms: 1000, idle_ms: 1000, head_ms: 1000, body_ms: 1000, handler_ms: 2000,
+        write_ms: 4000, drain_ms: 10, linger_ms: 5, drain_max: 16, streams_max: 1, state_max: 0,
+        reads_max: 0, heartbeat_ms: 10, lease: result.unwrap(std.stream.lease(8000)))
 }
 
 type Blobs: send {

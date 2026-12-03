@@ -1,0 +1,311 @@
+const BODY_MAX: u64 = 1048576
+
+pub opaque type Reader: send {
+    network: Net,
+    clock: Clock,
+    server: s3.Endpoint,
+    path: String,
+    aws_region: String,
+    bucket: String,
+    owner: String,
+    credentials: cred.Credentials
+}
+
+pub type UnknownReason: send =
+    UnsupportedBinding
+    | InvalidOwner
+    | InvalidPrefix
+    | ExpiredCredential
+    | SigningFailed
+    | DeadlinePassed
+    | ResolveFailure(NetError)
+    | HttpFailure(std.http_client.Error)
+    | ResponseTooLarge
+    | InvalidResponse
+    | AmbiguousAbsence
+    | BucketMissing
+    | UnsupportedOperation
+    | UnexpectedStatus(u16)
+    | MalformedPolicy
+    | UnknownPolicyField
+    | PolicyLimit
+
+pub type Outcome: send =
+    VerifiedNoMatch(Evidence)
+    | Matching(Evidence, List[lifecycle_policy.Rule])
+    | Unknown(UnknownReason)
+    | Denied
+
+pub type Evidence: send {
+    observed_ns: u64,
+    policy: Policy
+}
+
+pub type Policy: send =
+    Absent
+    | Configured(xml_sha256: Inline[u8, 32], transition_minimum: Option[TransitionMinimum])
+
+pub type TransitionMinimum: key + send = AllStorageClasses128K | VariesByStorageClass
+
+fn lower_alnum(ch: u8) -> bool noalloc {
+    (ch >= b'a' && ch <= b'z') || int.is_ascii_digit(ch)
+}
+
+fn valid_bucket(bucket: String) -> bool {
+    let b = string.as_bytes(bucket)
+    let n = list.len(b)
+    if n < 3 || n > 63 || !lower_alnum(b[0]) || !lower_alnum(b[n - 1]) {
+        return false
+    }
+    let mut numeric = true
+    let mut previous = b'.'
+    for ch in b {
+        if ch == b'.' {
+            if previous == b'.' || previous == b'-' {
+                return false
+            }
+        } else {
+            if !lower_alnum(ch) && (ch != b'-' || previous == b'.') {
+                return false
+            }
+            numeric = numeric && int.is_ascii_digit(ch)
+        }
+        previous = ch
+    }
+    !numeric && !string.starts_with(bucket, "xn--") && !string.starts_with(bucket, "sthree-") &&
+        !string.starts_with(bucket, "amzn-s3-demo-") && !string.ends_with(bucket, "-s3alias") &&
+        !string.ends_with(bucket, "--ol-s3") && !string.ends_with(bucket, ".mrap") &&
+        !string.ends_with(bucket, "--x-s3") && !string.ends_with(bucket, "--table-s3")
+}
+
+// Only endpoint forms with documented GetBucketLifecycleConfiguration ownership
+// and 404 semantics can produce evidence. TLS verifies the computed authority.
+fn aws_endpoint(bucket: s3.Bucket) -> bool {
+    let aws_region = string.as_bytes(bucket.aws_region)
+    let n = list.len(aws_region)
+    if n == 0 || n > 32 || !lower_alnum(aws_region[0]) || !lower_alnum(aws_region[n - 1]) {
+        return false
+    }
+    for ch in aws_region {
+        if !lower_alnum(ch) && ch != b'-' {
+            return false
+        }
+    }
+    let mut url = string.from("https://s3.")
+    string.push(mut url, bucket.aws_region)
+    string.push(mut url, if string.starts_with(bucket.aws_region, "cn-") {
+        ".amazonaws.com.cn"
+    } else {
+        ".amazonaws.com"
+    })
+    let bare = if string.ends_with(bucket.endpoint, "/") {
+        string.slice(bucket.endpoint, 0, string.byte_len(bucket.endpoint) - 1)
+    } else {
+        view bucket.endpoint
+    }
+    bare == url || (bucket.aws_region == "us-east-1" && bare == "https://s3.amazonaws.com")
+}
+
+fn valid_owner(owner: String) -> bool noalloc {
+    let digits = string.as_bytes(owner)
+    if list.len(digits) != 12 {
+        return false
+    }
+    for ch in digits {
+        if !int.is_ascii_digit(ch) {
+            return false
+        }
+    }
+    true
+}
+
+pkg fn bind(n: Net, clock: Clock, take bucket: s3.Bucket, take credentials: cred.Credentials,
+    take expected_owner: String) -> Result[Reader, UnknownReason] {
+    if !valid_bucket(bucket.bucket) || !aws_endpoint(bucket) {
+        return Error(UnsupportedBinding)
+    }
+    if !valid_owner(expected_owner) {
+        return Error(InvalidOwner)
+    }
+    let Ok(take server) = s3.endpoint(bucket, System) else {
+        return Error(UnsupportedBinding)
+    }
+    let path = s3.request_path(bucket, "", true)
+    let s3.Bucket(aws_region: take aws_region, bucket: take name, ..) = take bucket
+    Ok(Reader(network: n, clock, server: take server, path: take path, aws_region: take aws_region,
+        bucket: take name, owner: take expected_owner, credentials: take credentials))
+}
+
+fn field(mut headers: List[std.http_client.Header], name: String, value: Bytes) {
+    list.push(mut headers,
+        std.http_client.Header(name: string.from(name), value: Public(clone(value))))
+}
+
+fn request(r: Reader) -> Result[std.http_client.Request, UnknownReason] {
+    let now = host.wall_ms(r.clock)
+    let Ok(take signer) = aws_sigv4.open(now, secret.share(r.credentials.secret),
+        clone(r.aws_region), "s3", signing_keys.key_ops()) else {
+        return Error(SigningFailed)
+    }
+    let mut timestamp: Bytes = list.with_capacity(16)
+    if let Error(_) = aws_sigv4.write_date(mut timestamp, now) {
+        return Error(SigningFailed)
+    }
+    let mut headers: List[std.http_client.Header] = list.with_capacity(7)
+    // The signer requires header names in canonical order.
+    field(mut headers, "cache-control", b"no-cache")
+    field(mut headers, "host", string.as_bytes(r.server.authority))
+    field(mut headers, "x-amz-content-sha256", b"UNSIGNED-PAYLOAD")
+    field(mut headers, "x-amz-date", timestamp)
+    field(mut headers, "x-amz-expected-bucket-owner", string.as_bytes(r.owner))
+    if r.credentials.session_token != "" {
+        field(mut headers, "x-amz-security-token", string.as_bytes(r.credentials.session_token))
+    }
+    let signed = aws_sigv4.Request(method: "GET", uri: clone(r.path), query: "lifecycle=",
+        headers: take headers, payload: Tls)
+    let mut auth: Bytes = list.with_capacity(1024)
+    let mut scratch: Bytes = list.with_capacity(16384)
+    if let Error(_) = aws_sigv4.authorize(aws_sigv4.share_keys(signer), mut auth, mut scratch, now,
+        now, r.credentials.access_key_id, signed) {
+        return Error(SigningFailed)
+    }
+    let aws_sigv4.Request(headers: take signed_headers, ..) = take signed
+    let mut actual = take signed_headers
+    let _ = list.remove(mut actual, 1) // HTTP writes Host from the same bound authority.
+    list.push(mut actual, std.http_client.Header(name: "authorization", value: Public(take auth)))
+    let mut target = string.from(r.path)
+    string.push(mut target, "?lifecycle=")
+    Ok(std.http_client.Request(method: "GET", target: take target, headers: take actual,
+        body: Fixed(0)))
+}
+
+fn open(r: Reader, deadline: u64) -> Result[std.http_client.Connection, UnknownReason] waits {
+    let mut ips: List[Ip] = list.with_capacity(32)
+    match host.resolve(r.network, r.server.name, mut ips, At(r.clock, deadline)) {
+        Error(e) => return Error(ResolveFailure(e)),
+        Ok(0) => return Error(ResolveFailure(Reset)),
+        _ => (),
+    }
+    let mut error: std.http_client.Error = Connect(Reset)
+    for ip in ips {
+        match s3.connect_to(r.network, r.server, Addr(ip, port: r.server.port), r.clock, deadline) {
+            Ok(take conn) => return Ok(take conn),
+            Error(e) => {
+                error = e
+            },
+        }
+    }
+    Error(http_failure(error))
+}
+
+fn http_failure(e: std.http_client.Error) -> UnknownReason noalloc {
+    match e {
+        TooLarge => ResponseTooLarge,
+        Deadline => DeadlinePassed,
+        _ => HttpFailure(e),
+    }
+}
+
+fn response_metadata(head: std.http_client.ResponseHead, aws_region: String) -> Result[Option[
+    TransitionMinimum], UnknownReason] {
+    let mut minimum: Option[TransitionMinimum] = None
+    let mut saw_region = false
+    let mut chunked = false
+    for i in 0u64 .. std.http_client.field_count(head) {
+        let (name, value) = option.unwrap(std.http_client.field_at(head, i))
+        if std.http1.equal_ascii(name, b"x-amz-bucket-region") {
+            if saw_region || value != string.as_bytes(aws_region) {
+                return Error(InvalidResponse)
+            }
+            saw_region = true
+        } else if std.http1.equal_ascii(name, b"x-amz-transition-default-minimum-object-size") {
+            if minimum != None {
+                return Error(InvalidResponse)
+            }
+            minimum = match value {
+                b"all_storage_classes_128K" => Some(AllStorageClasses128K),
+                b"varies_by_storage_class" => Some(VariesByStorageClass),
+                _ => return Error(InvalidResponse),
+            }
+        } else if std.http1.equal_ascii(name, b"transfer-encoding") {
+            if chunked || !std.http1.equal_ascii(value, b"chunked") {
+                return Error(InvalidResponse)
+            }
+            chunked = true
+        } else if std.http1.equal_ascii(name, b"content-range") || (std.http1.equal_ascii(name,
+            b"content-encoding") && !std.http1.equal_ascii(value, b"identity")) {
+            return Error(InvalidResponse)
+        }
+    }
+    if std.http_client.advertised_length(head) == None && !chunked {
+        return Error(InvalidResponse)
+    }
+    Ok(minimum)
+}
+
+fn exchange(r: Reader, prefix: String, deadline: u64) -> Result[Outcome, UnknownReason] waits {
+    let wire = request(r)?
+    let mut c = open(r, deadline)?
+    if cred.expired(r.clock, r.credentials.expires_ns) {
+        return Error(ExpiredCredential)
+    }
+    if let Error(e) = std.http_client.start(mut c, wire, deadline) {
+        return Error(http_failure(e))
+    }
+    if let Error(e) = std.http_client.finish_request(mut c, BODY_MAX) {
+        return Error(http_failure(e))
+    }
+    let status = std.http_client.status(std.http_client.head(c))
+    if status == 401 || status == 403 {
+        return Ok(Denied)
+    }
+    if status == 405 || status == 501 {
+        return Error(UnsupportedOperation)
+    }
+    if status != 200 && status != 404 {
+        return Error(UnexpectedStatus(status))
+    }
+    let minimum = response_metadata(std.http_client.head(c), r.aws_region)?
+    let mut body: Bytes = list.with_capacity(BODY_MAX)
+    let mut overflow: Bytes = list.with_capacity(1)
+    if let Error(e) = s3.collect(mut c, mut body, mut overflow) {
+        return Error(http_failure(e))
+    }
+    let observed_ns = host.mono_ns(r.clock)
+    let outcome = if status == 404 {
+        if minimum != None {
+            return Error(InvalidResponse)
+        }
+        lifecycle_policy.absence(body, r.bucket, r.aws_region)?
+        VerifiedNoMatch(Evidence(observed_ns, policy: Absent))
+    } else {
+        let matches = lifecycle_policy.interpret(body, prefix)?
+        let policy = Configured(xml_sha256: std.sha256.hash(body), transition_minimum: minimum)
+        let evidence = Evidence(observed_ns, policy)
+        if list.len(matches) == 0 {
+            VerifiedNoMatch(evidence)
+        } else {
+            Matching(evidence, take matches)
+        }
+    }
+    if host.mono_ns(r.clock) >= deadline {
+        return Error(DeadlinePassed)
+    }
+    Ok(take outcome)
+}
+
+pkg fn inspect(r: Reader, prefix: String, deadline: u64) -> Outcome waits {
+    if !string.ends_with(prefix, "/") || string.byte_len(prefix) > 1024 {
+        return Unknown(InvalidPrefix)
+    }
+    if host.mono_ns(r.clock) >= deadline {
+        return Unknown(DeadlinePassed)
+    }
+    if cred.expired(r.clock, r.credentials.expires_ns) {
+        return Unknown(ExpiredCredential)
+    }
+    match exchange(r, prefix, deadline) {
+        Ok(take outcome) => take outcome,
+        Error(reason) => Unknown(reason),
+    }
+}

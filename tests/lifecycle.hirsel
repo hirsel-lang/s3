@@ -1,0 +1,410 @@
+const HOST: String = "s3.us-east-1.amazonaws.com"
+
+const VIRTUAL_HOST: String = "enrolled-bucket.s3.us-east-1.amazonaws.com"
+
+const OWNER: String = "123456789012"
+
+const TERM: String = "archive/a&b/"
+
+const EXPIRE: String = "<Expiration><Days>19</Days></Expiration>"
+
+type NetworkJob: send {
+    port: Served[NetOp],
+    network: Net,
+    clock: Clock,
+    tasks: Tasks,
+    hostname: String
+}
+
+fn serve_clock(take world: std.sim.world.World) waits {
+    let mut w = take world
+    std.sim.world.run(mut w)
+}
+
+fn serve_network(take job: NetworkJob) waits {
+    let NetworkJob(port: take port, network, clock, tasks, hostname: take hostname) = take job
+    let mut n = std.sim.net.new(
+        std.sim.net.Config(queue_bytes: 8192, fragment_bytes: 8192, latency_ns: 0))
+    let mut ips: List[Ip] = list.with_capacity(1)
+    list.push(mut ips, net.LOCALHOST_V4)
+    std.sim.net.resolve_as(mut n, clone(hostname), take ips)
+    std.sim.net.handshake_as(mut n, take hostname, Ok(Handshake(protocol: None, peer: (0, 0, 0,
+        0))))
+    let mut plan = std.sim.world.plan(11)
+    let _ = std.sim.net.serve(tasks, network, n, mut plan, clock, take port)
+}
+
+fn credentials() -> cred.Credentials {
+    let key = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+    cred.from_secret("AKIAIOSFODNN7EXAMPLE",
+        result.unwrap(secret.seal(string.into_bytes(string.from(key)), "kdf")), "inspection-token")
+}
+
+fn bucket(style: s3.Style) -> s3.Bucket {
+    s3.Bucket(endpoint: "https://s3.us-east-1.amazonaws.com", aws_region: "us-east-1",
+        bucket: "enrolled-bucket", prefix: "writer-only/", style)
+}
+
+type PeerJob: send {
+    listener: Listener,
+    clock: Clock,
+    replies: List[String],
+    hostname: String,
+    target: String
+}
+
+fn authenticated_owner(mut input: ReadHalf, until: Until, destination: String, path: String,
+    verifier: Secret) -> String waits {
+    let mut wire: Bytes = list.with_capacity(4096)
+    let mut head = std.http1.head()
+    loop {
+        match std.http1.request(wire, mut head) {
+            Complete => break,
+            Partial => (),
+            _ => fail("invalid lifecycle request"),
+        }
+        let room = 4096 - list.len(wire)
+        assert(room > 0)
+        let Ok(n) = host.recv_bounded(mut input, mut wire, room, until) else {
+            fail("fixture could not read the request")
+        }
+        if n == 0 {
+            fail("fixture received EOF before the request")
+        }
+    }
+    assert(list.len(wire) == head.end)
+    let method = option.unwrap(
+        string.view_utf8(list.slice(wire, head.method.start, head.method.end)))
+    let target = option.unwrap(
+        string.view_utf8(list.slice(wire, head.target.start, head.target.end)))
+    assert(method == "GET")
+    assert(target == path)
+    let fields = option.unwrap(sim_wire.parse_headers(wire, head))
+    assert(option.unwrap(map.get(fields, "host")) == destination)
+    assert(option.unwrap(map.get(fields, "x-amz-security-token")) == "inspection-token")
+    assert(sim_wire.body_length(fields) == Some(0))
+    let owner = option.unwrap(map.get(fields, "x-amz-expected-bucket-owner"))
+    let authorization = option.unwrap(map.get(fields, "authorization"))
+    if !string.contains(authorization, ";x-amz-expected-bucket-owner;") {
+        fail("expected bucket owner was not signed")
+    }
+    let request = sim_wire.WireRequest(method: string.from(method),
+        target: option.unwrap(sim_wire.parse_target(target)), fields: clone(fields))
+    assert(sim_wire.authenticated("AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request",
+        verifier, request, target, b""))
+    clone(owner)
+}
+
+fn reply(status: String, body: String, header: String, missing: u64) -> String {
+    let mut wire = string.from("HTTP/1.1 ")
+    string.push(mut wire, status)
+    string.push(mut wire, "\r\nConnection: close\r\n")
+    string.push(mut wire, header)
+    string.push(mut wire, "Content-Length: ")
+    string.push_u64(mut wire, string.byte_len(body) + missing)
+    string.push(mut wire, "\r\n\r\n")
+    string.push(mut wire, body)
+    take wire
+}
+
+fn peer(take job: PeerJob) waits {
+    let PeerJob(listener: take listener, clock, replies: take replies, hostname: take hostname,
+        target: take target) = take job
+    let mut incoming = take listener
+    // AWS's example secret derived for 20130524/us-east-1/s3/aws4_request.
+    let digest: Inline[u8, 32] = [219, 184, 147, 172, 192, 16, 150, 73, 24, 241, 253, 67, 58, 221,
+        135, 199, 14, 139, 13, 182, 190, 48, 193, 251, 234, 254, 250, 94, 198, 186, 131, 120]
+    let mut key: Bytes = list.with_capacity(32)
+    let _ = bytebuf.append_inline(mut key, digest, 0, 32)
+    let verifier = result.unwrap(secret.seal(take key, "verify"))
+    for i in 0u64 .. list.len(replies) {
+        let wire = replies[i]
+        let until = At(clock, host.mono_ns(clock) + 1000000000)
+        let Ok((take socket, _)) = host.accept(mut incoming, until) else {
+            fail("fixture did not receive a connection")
+        }
+        let (take rx, take tx) = net.split(take socket)
+        let mut input = take rx
+        let mut output = take tx
+        let owner = authenticated_owner(mut input, until, hostname, target, verifier)
+        let response = if owner == OWNER {
+            string.from(wire)
+        } else {
+            reply("403 Forbidden", "<Error><Code>AccessDenied</Code></Error>", "", 0)
+        }
+        let data = string.as_bytes(response)
+        let mut at = 0u64
+        while at < list.len(data) {
+            match host.send_pair(mut output, list.slice(data, at, list.len(data)), b"", until) {
+                // A head refusal can close before the fixture finishes sending the body.
+                Error(Reset) => break,
+                Error(_) => fail("fixture could not send response \(i)"),
+                Ok(sent) => {
+                    assert(sent > 0)
+                    at += sent
+                },
+            }
+        }
+    }
+}
+
+fn inspect(tasks: Tasks, style: s3.Style, expected_owner: String, take replies: List[String]) ->
+    List[s3.LifecycleOutcome] waits {
+    let (take world, clock) = std.sim.world.new(11, 0, 1369353600000)
+    let time = task.spawn(tasks, bytes 65536, take world, serve_clock)
+    let (network, take port) = provide.net(bytes 65536)
+    let hostname = if style == Path {
+        HOST
+    } else {
+        VIRTUAL_HOST
+    }
+    let serving = task.spawn(tasks, bytes 4194304,
+        NetworkJob(port: take port, network, clock, tasks, hostname: string.from(hostname)),
+        serve_network)
+    let (take listener, _) = result.unwrap(host.listen(network, net.localhost(443), 4))
+    let target = if style == Path {
+        "/enrolled-bucket/?lifecycle="
+    } else {
+        "/?lifecycle="
+    }
+    let count = list.len(replies)
+    let fixture = task.spawn(tasks, bytes 1048576, PeerJob(listener: take listener, clock,
+        replies: take replies, hostname: string.from(hostname), target: string.from(target)), peer)
+    let mut reader = result.unwrap(s3.open_lifecycle_reader(network, clock, bucket(style),
+        credentials(), string.from(expected_owner)))
+    let mut outcomes: List[s3.LifecycleOutcome] = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        let answer = s3.inspect_lifecycle(mut reader, TERM, host.mono_ns(clock) + 1000000000)
+        list.push(mut outcomes, take answer)
+    }
+    match task.join(take fixture) {
+        Ok(()) => (),
+        Error(Failed(causes) | Cancelled(causes)) => fail(std.task.causes_text(causes)),
+    }
+    result.unwrap(task.join(take serving))
+    result.unwrap(task.join(take time))
+    take outcomes
+}
+
+fn rule(id: String, status: String, selector: String, actions: String) -> String {
+    let mut xml = string.from("<Rule><ID>")
+    string.push(mut xml, id)
+    string.push(mut xml, "</ID><Status>")
+    string.push(mut xml, status)
+    string.push(mut xml, "</Status>")
+    string.push(mut xml, selector)
+    string.push(mut xml, actions)
+    string.push(mut xml, "</Rule>")
+    take xml
+}
+
+fn policy(rules: List[String]) -> String {
+    let mut xml = string.from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><LifecycleConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">")
+    for item in rules {
+        string.push(mut xml, item)
+    }
+    string.push(mut xml, "</LifecycleConfiguration>")
+    take xml
+}
+
+fn ok(rules: List[String]) -> String {
+    reply("200 OK", policy(rules), "", 0)
+}
+
+@test
+fn lifecycle_distinguishes_bound_absence_and_refusal(tasks: Tasks) -> Result[(), ()] waits {
+    let missing = reply("404 Not Found",
+        "<Error><Code>NoSuchLifecycleConfiguration</Code><BucketName>enrolled-bucket</BucketName></Error>",
+        "", 0)
+    let outcomes = inspect(tasks, Path, OWNER, [
+        clone(missing),
+        reply("404 Not Found", "", "", 0),
+        reply("404 Not Found", "<Error><Code>NoSuchBucket</Code></Error>", "", 0),
+        reply("404 Not Found",
+            "<Error><Detail><Code>NoSuchLifecycleConfiguration</Code></Detail></Error>", "", 0),
+        reply("404 Not Found",
+            "<Error><Code>NoSuchLifecycleConfiguration</Code><BucketName>other</BucketName></Error>",
+            "", 0),
+        reply("501 Not Implemented", "", "", 0),
+        reply("403 Forbidden", "<Error><Code>AccessDenied</Code></Error>", "", 0),
+    ])
+    let VerifiedNoMatch(evidence) = outcomes[0] else {
+        fail("missing configuration was not verified")
+    }
+    let Absent = evidence.policy else {
+        fail("missing configuration returned a policy digest")
+    }
+    let Unknown(AmbiguousAbsence) = outcomes[1] else {
+        fail("bare 404 proved absence")
+    }
+    let Unknown(BucketMissing) = outcomes[2] else {
+        fail("missing bucket proved absence")
+    }
+    let Unknown(UnknownPolicyField) = outcomes[3] else {
+        fail("nested error code proved absence")
+    }
+    let Unknown(InvalidResponse) = outcomes[4] else {
+        fail("wrong bucket proved absence")
+    }
+    let Unknown(UnsupportedOperation) = outcomes[5] else {
+        fail("unsupported policy read was treated as evidence")
+    }
+    let Denied = outcomes[6] else {
+        fail("access denial was treated as evidence")
+    }
+    let owner_mismatch = inspect(tasks, Virtual, "000000000001", [take missing])
+    let Denied = owner_mismatch[0] else {
+        fail("owner mismatch was treated as evidence")
+    }
+    Ok(())
+}
+
+@test
+fn lifecycle_checks_every_rule_and_preserves_matching_actions(tasks: Tasks) -> Result[(),
+    ()] waits {
+    let sibling = rule("sibling", "Enabled", "<Prefix>archive/a&amp;bx/</Prefix>", EXPIRE)
+    let disabled = rule("disabled", "Disabled", "<Filter/>", EXPIRE)
+    let percent = rule("percent", "Enabled", "<Prefix>archive/a%26b/</Prefix>", EXPIRE)
+    let ancestor = rule("ancestor", "Enabled", "<Prefix>archive/</Prefix>", EXPIRE)
+    let equal = rule("equal", "Enabled", "<Filter><Prefix>archive/a&#38;b/</Prefix></Filter>",
+        "<Expiration><ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker></Expiration>")
+    let tagged = rule("tagged", "Enabled",
+        "<Filter><Tag><Key>restore</Key><Value>yes</Value></Tag></Filter>", EXPIRE)
+    let sized = rule("sized", "Enabled",
+        "<Filter><ObjectSizeLessThan>64</ObjectSizeLessThan></Filter>", EXPIRE)
+    let whole = rule("whole", "Enabled", "<Filter> \n </Filter>", EXPIRE)
+    let actions =
+        "<Expiration><Days>30</Days></Expiration><NoncurrentVersionExpiration><NoncurrentDays>55</NoncurrentDays><NewerNoncurrentVersions>2</NewerNoncurrentVersions></NoncurrentVersionExpiration><Transition><Date>2030-01-01T00:00:00.000Z</Date><StorageClass>GLACIER_IR</StorageClass></Transition><NoncurrentVersionTransition><NoncurrentDays>71</NoncurrentDays><StorageClass>DEEP_ARCHIVE</StorageClass></NoncurrentVersionTransition><AbortIncompleteMultipartUpload><DaysAfterInitiation>7</DaysAfterInitiation></AbortIncompleteMultipartUpload>"
+    let descendant = rule("descendant", "Enabled",
+        "<Filter><And><Prefix>archive/a&amp;b/base/</Prefix><ObjectSizeGreaterThan>100000</ObjectSizeGreaterThan></And></Filter>",
+        actions)
+    let matched = policy([clone(sibling), clone(disabled), clone(percent), take ancestor,
+        take equal, take tagged, take sized, take whole, take descendant])
+    let results = inspect(tasks, Virtual, OWNER, [
+        ok([take sibling, take disabled, take percent]),
+        reply("200 OK", matched,
+            "x-amz-transition-default-minimum-object-size: varies_by_storage_class\r\n", 0),
+    ])
+    let VerifiedNoMatch(a) = results[0] else {
+        fail("the sibling, escaped or disabled rules matched")
+    }
+    let Configured(xml_sha256: first, transition_minimum: None) = a.policy else {
+        fail("missing policy digest")
+    }
+    let Matching(b, rules) = results[1] else {
+        fail("the complete overlapping policy was not reported")
+    }
+    let Configured(xml_sha256: second, transition_minimum: Some(VariesByStorageClass)) =
+        b.policy else {
+        fail("missing transition minimum")
+    }
+    let disjoint_sha256: Inline[u8, 32] = [64, 176, 57, 237, 159, 74, 41, 194, 106, 117, 28, 246,
+        50, 169, 43, 35, 231, 227, 57, 199, 181, 229, 164, 73, 229, 98, 79, 43, 232, 5, 183, 178]
+    assert(first == disjoint_sha256 && first != second)
+    assert(list.len(rules) == 6)
+    assert(rules[0].prefix == "archive/")
+    assert(rules[1].prefix == TERM)
+    let RemoveDeleteMarker(enabled: true) = rules[1].actions[0] else {
+        fail("delete marker action changed")
+    }
+    assert(rules[2].id == Some("tagged"))
+    assert(rules[3].id == Some("sized"))
+    assert(rules[4].id == Some("whole"))
+    assert(rules[5].prefix == "archive/a&b/base/")
+    let steps = rules[5].actions
+    assert(list.len(steps) == 5)
+    let ExpireCurrent(Days(30)) = steps[0] else {
+        fail("current expiration changed")
+    }
+    let ExpireNoncurrent(days: 55, newer_versions: Some(2)) = steps[1] else {
+        fail("noncurrent expiration changed")
+    }
+    let TransitionCurrent(Date(date), GlacierIr) = steps[2] else {
+        fail("current transition changed")
+    }
+    assert(date == "2030-01-01T00:00:00.000Z")
+    let TransitionNoncurrent(days: 71, newer_versions: None, storage: DeepArchive) = steps[3] else {
+        fail("noncurrent transition changed")
+    }
+    let AbortIncompleteMultipart(days_after_initiation: 7) = steps[4] else {
+        fail("multipart abort changed")
+    }
+    Ok(())
+}
+
+@test
+fn lifecycle_partial_or_uninterpretable_policy_cannot_prove_absence(tasks: Tasks) -> Result[(),
+    ()] waits {
+    let disjoint = rule("disjoint", "Enabled", "<Prefix>other/</Prefix>", EXPIRE)
+    let complete = policy([clone(disjoint), rule("final", "Enabled", "<Prefix>archive/</Prefix>",
+        "<AbortIncompleteMultipartUpload><DaysAfterInitiation>7</DaysAfterInitiation></AbortIncompleteMultipartUpload>")])
+    let cut = option.unwrap(string.find(complete, 0, "<AbortIncompleteMultipartUpload>"))
+    let partial = string.slice(complete, 0, cut)
+    let results = inspect(tasks, Path, OWNER, [
+        reply("200 OK", partial, "", string.byte_len(complete) - cut),
+        reply("200 OK", partial, "", 0),
+        ok([clone(disjoint), rule("unknown", "Disabled", "<Filter/>", "<FutureAction/>")]),
+        ok([clone(disjoint), rule("conflict", "Enabled", "<Filter/><Prefix>other/</Prefix>",
+            EXPIRE)]),
+        ok([clone(disjoint), rule("bad-end", "Enabled", "<Filter><Prefix>other/</Other></Filter>",
+            EXPIRE)]),
+        reply("200 OK", policy([clone(disjoint)]),
+            "x-amz-transition-default-minimum-object-size: newer-mode\r\n", 0),
+        reply("200 OK", "", "", 1048577),
+        ok([take disjoint, rule("last", "Enabled", "<Prefix>archive/a&amp;b/base/</Prefix>",
+            EXPIRE)]),
+    ])
+    let Unknown(HttpFailure(_)) = results[0] else {
+        fail("transport truncation proved absence")
+    }
+    let Unknown(MalformedPolicy) = results[1] else {
+        fail("XML truncation proved absence")
+    }
+    let Unknown(UnknownPolicyField) = results[2] else {
+        fail("unknown action in disabled rule proved absence")
+    }
+    let Unknown(MalformedPolicy) = results[3] else {
+        fail("conflicting selectors proved absence")
+    }
+    let Unknown(MalformedPolicy) = results[4] else {
+        fail("mismatched XML tags proved absence")
+    }
+    let Unknown(InvalidResponse) = results[5] else {
+        fail("unknown transition default proved absence")
+    }
+    let Unknown(ResponseTooLarge) = results[6] else {
+        fail("oversized response proved absence")
+    }
+    let Matching(_, rules) = results[7] else {
+        fail("the last rule was skipped after a disjoint rule")
+    }
+    assert(rules[0].id == Some("last"))
+    Ok(())
+}
+
+@test
+fn lifecycle_requires_an_enrolled_aws_owner_and_endpoint(clock: Clock) -> Result[(), ()] {
+    let (n, _port) = provide.net(bytes 65536)
+    let mut compatible = bucket(Path)
+    compatible.endpoint = "https://s3.example.test"
+    let Error(UnsupportedBinding) = s3.open_lifecycle_reader(n, clock, take compatible,
+        credentials(), OWNER) else {
+        fail("unqualified compatible endpoint got a lifecycle reader")
+    }
+    let Error(InvalidOwner) = s3.open_lifecycle_reader(n, clock, bucket(Path), credentials(),
+        "") else {
+        fail("missing expected owner got a lifecycle reader")
+    }
+    let mut reader = result.unwrap(
+        s3.open_lifecycle_reader(n, clock, bucket(Path), credentials(), OWNER))
+    let now = host.mono_ns(clock)
+    let Unknown(InvalidPrefix) = s3.inspect_lifecycle(mut reader, "archive", now +
+        1000000000) else {
+        fail("the reader accepted a prefix without its trailing slash")
+    }
+    let Unknown(DeadlinePassed) = s3.inspect_lifecycle(mut reader, TERM, now) else {
+        fail("the reader issued a request at its deadline")
+    }
+    Ok(())
+}
