@@ -999,6 +999,44 @@ fn node_wire(wire: Wire, port: u16) -> Wire {
 }
 
 @test
+fn admitted_peers_match_request_history(tasks: Tasks) -> Result[(), ()] waits {
+    let (take wire, _, take server, take driver) = wire_fixture(tasks, 41, sequence("00"), 412,
+        list.new())
+    let a = node_wire(wire, 8081)
+    let b = node_wire(wire, 8082)
+    let refused = net.localhost(8083)
+    result.unwrap(sim_node.join(a.network, a.address))
+    result.unwrap(sim_node.join(b.network, b.address))
+    assert(plain(a, "PUT", "/head", "from A").status == 200)
+    result.unwrap(sim_node.cut(a.network, a.address))
+    if let Error(Refused) = host.connect(wire.network, refused, Never) {} else {
+        fail("the unjoined peer was not refused")
+    }
+    let read = plain(b, "GET", "/head", "")
+    assert(read.status == 200 && read.data == b"from A")
+    let observed = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    assert(list.len(observed.connects) == 3)
+    let (first, _) = observed.connects[0]
+    let (second, _) = observed.connects[1]
+    let (third, _) = observed.connects[2]
+    assert(first == a.address && second == refused && third == b.address)
+    assert(observed.attempts == 2 && map.len(observed.admitted_peers) == 2)
+    assert(list.len(observed.requests) == 2 && list.len(observed.head_writes) == 1)
+    let put = observed.requests[0]
+    let get = observed.requests[1]
+    let head = observed.head_writes[0]
+    assert(put.request == 1 && put.method == "PUT" && put.key == "head" && put.applied)
+    assert(get.request == 2 && get.method == "GET" && get.key == "head")
+    assert(head.request == put.request && head.key == "head" && head.data == b"from A")
+    let put_peer: Addr = clone(option.unwrap(map.get(observed.admitted_peers, put.request)))
+    let get_peer: Addr = clone(option.unwrap(map.get(observed.admitted_peers, get.request)))
+    let head_peer: Addr = clone(option.unwrap(map.get(observed.admitted_peers, head.request)))
+    assert(put_peer == a.address && get_peer == b.address && head_peer == a.address)
+    Ok(())
+}
+
+@test
 fn node_cut_from_bucket(tasks: Tasks) -> Result[(), ()] waits {
     laws_support.holds(node_cut_from_bucket_holds(tasks))
 }

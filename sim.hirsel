@@ -86,6 +86,9 @@ pub type Report: send {
     requests: List[Request],
     /// Served Net connect attempts with their virtual timestamps.
     connects: List[(Addr, u64)],
+    /// Served Net connection IDs and their destination addresses, retained after close or sever.
+    /// The IDs are shared with `Request.request` and `sim_history.HeadWrite.request`.
+    admitted_peers: Map[u64, Addr],
     objects: Map[String, Object],
     // The keys of multipart uploads neither completed nor aborted.
     pending: List[String],
@@ -1473,6 +1476,7 @@ pub fn serve(tasks: Tasks, network: Net, n: Config, mut plan: std.sim.world.Plan
     let mut bucket = new_bucket()
     let mut peers: Map[u64, Peer] = map.new()
     let mut connects: List[(Addr, u64)] = list.new()
+    let mut admitted_peers: Map[u64, Addr] = map.new()
     let mut next = 1u64
     let mut schedule = Schedule(counts: map.new(), pending: list.new(), watches: list.new(),
         timers: map.new())
@@ -1518,6 +1522,7 @@ pub fn serve(tasks: Tasks, network: Net, n: Config, mut plan: std.sim.world.Plan
                         std.sim.world.pick(mut plan, 0xffffffffffffffff))
                     map.insert(mut peers, next, new_peer(next, fault, take stream, spare))
                     sim_node.admit(mut nodes, next, addr)
+                    map.insert(mut admitted_peers, next, addr)
                     next += 1
                 }
             },
@@ -1573,7 +1578,7 @@ pub fn serve(tasks: Tasks, network: Net, n: Config, mut plan: std.sim.world.Plan
         flush(n, gate, mut schedule, mut bucket, mut peers, mut port, clock, mut withdrawn)
         wake(n, mut bucket, mut peers, mut port, clock, mut withdrawn)
     }
-    report(take bucket, next - 1, withdrawn, take connects)
+    report(take bucket, next - 1, withdrawn, take connects, take admitted_peers)
 }
 
 fn new_bucket() -> Bucket noalloc {
@@ -1582,8 +1587,8 @@ fn new_bucket() -> Bucket noalloc {
         fragment_trace: 0xcbf29ce484222325)
 }
 
-fn report(take bucket: Bucket, attempts: u64, withdrawn: u64, take connects: List[(Addr, u64)]) ->
-    Report {
+fn report(take bucket: Bucket, attempts: u64, withdrawn: u64, take connects: List[(Addr, u64)],
+    take admitted_peers: Map[u64, Addr]) -> Report {
     let Bucket(head_writes: take head_writes, requests: take requests, objects: take objects,
         uploads: take uploads, next_upload, writes, fragment_trace, ..) = take bucket
     let mut pending: List[String] = list.with_capacity(map.len(uploads))
@@ -1593,8 +1598,9 @@ fn report(take bucket: Bucket, attempts: u64, withdrawn: u64, take connects: Lis
         list.push(mut pending, clone(option.unwrap(map.get(uploads, id)).key))
     }
     Report(head_writes: take head_writes, requests: take requests, connects: take connects,
-        objects: take objects, pending: take pending, multipart_uploads: next_upload - 1,
-        writes: writes, attempts: attempts, withdrawn: withdrawn, fragment_trace)
+        admitted_peers: take admitted_peers, objects: take objects, pending: take pending,
+        multipart_uploads: next_upload - 1, writes: writes, attempts: attempts,
+        withdrawn: withdrawn, fragment_trace)
 }
 
 const LOOPBACK_IO_NS: u64 = 30000000000
@@ -1656,5 +1662,5 @@ pub fn serve_loopback(mut listener: Listener, take service: Loopback, clock: Clo
         accepted += 1
         serve_connection(accepted, gate, mut bucket, take conn, clock)
     }
-    report(take bucket, accepted, 0, list.new())
+    report(take bucket, accepted, 0, list.new(), map.new())
 }

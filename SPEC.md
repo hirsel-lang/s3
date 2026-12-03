@@ -331,6 +331,10 @@ A reset before dispatch has status zero. A held request dropped without a
 decision leaves no record.
 `Report.connects` records each served Net connect address and its virtual time,
 including refused and unreachable attempts.
+`Report.admitted_peers` maps each admitted served Net connection number to its
+destination address. `Request.request` and `sim_history.HeadWrite.request` use
+these numbers. The map retains entries after close or sever. Refused and
+unreachable attempts have no entry. The loopback server returns an empty map.
 
 Requests use HTTP/1.1 with a fixed content length and one request per
 connection. The bucket is selected by the endpoint, so the path is the

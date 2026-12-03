@@ -10,7 +10,7 @@ edges = ["std@1"]
 
 [[package]]
 id = "hirsel.ai/s3@1"
-version = "1.0.1"
+version = "1.0.2"
 source = "member:."
 edges = ["hirsel.ai/aws_sigv4@1", "std@1"]
 
