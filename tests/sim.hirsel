@@ -513,13 +513,13 @@ fn object_network_fixture(tasks: Tasks, seed: u64, tape: String, dialect: u16, a
     take net_model: std.sim.net.Network, cut: Option[sim.Cut]) -> (s3.Client, Clock, Task[
     sim.Report], Task[()]) waits {
     let (take client, time, _, take server, take driver) = object_service_fixture(tasks, seed, tape,
-        dialect, address, take net_model, cut, list.new())
+        dialect, address, take net_model, cut, list.new(), 65536)
     (take client, time, take server, take driver)
 }
 
 fn object_service_fixture(tasks: Tasks, seed: u64, tape: String, dialect: u16, address: Addr,
-    take net_model: std.sim.net.Network, cut: Option[sim.Cut], take holds: List[sim.Hold]) -> (
-    s3.Client, Clock, sim.Endpoint, Task[sim.Report], Task[()]) waits {
+    take net_model: std.sim.net.Network, cut: Option[sim.Cut], take holds: List[sim.Hold],
+    max_body: u64) -> (s3.Client, Clock, sim.Endpoint, Task[sim.Report], Task[()]) waits {
     let key = signing_key()
     let verify = result.unwrap(secret.narrow(key, "verify"))
     let mut faults: List[sim.Fault] = list.with_capacity(16)
@@ -546,7 +546,7 @@ fn object_service_fixture(tasks: Tasks, seed: u64, tape: String, dialect: u16, a
         0)
     let config = sim.Config(address, cut, network: take net_model, after_resolve: None,
         credential: string.from(access), signing_key: take verify, faults: take faults,
-        holds: take holds, exists_status: dialect, fragment_bytes: 64, max_body: 65536)
+        holds: take holds, exists_status: dialect, fragment_bytes: 64, max_body)
     let (world, time) = std.sim.world.new(seed, 0, 1369353600000)
     let driver = task.spawn(tasks, bytes 65536, take world, live_clock)
     let (endpoint, server_task) = sim.start_service(tasks, take config, take plan, time, 131072,
@@ -1144,7 +1144,7 @@ fn cancelled_call_keeps_its_reply_holds(tasks: Tasks) -> bool waits {
     list.push(mut holds,
         sim.Hold(method: "GET", key: "b", from: 1, count: 1, until: At(2000000000), then: Apply))
     let (client, _, endpoint, server, driver) = object_service_fixture(tasks, 47,
-        "0000000000000000", 412, address, take net_model, None, take holds)
+        "0000000000000000", 412, address, take net_model, None, take holds, 65536)
     let mut c = take client
     let (wrote_a, _) = s3.store(mut c, "a", string.into_bytes(string.from("alpha")), OBJECT_END)
     let (wrote_b, _) = s3.store(mut c, "b", string.into_bytes(string.from("bravo")), OBJECT_END)
@@ -1567,4 +1567,140 @@ fn sim_bucket_location_us_east_1_and_non_default(tasks: Tasks) -> Result[(), ()]
         }
         v1 == "" && v2 == "eu-west-1"
     })
+}
+
+type SourceJob: send {
+    body: Bytes,
+    reads: Receiver[s3.PutRead],
+    fail_at: Option[u64],
+}
+
+type SourceTrace: send {
+    starts: u64,
+    eofs: u64,
+    max_read: u64,
+}
+
+fn serve_put_source(take job: SourceJob) -> SourceTrace waits {
+    let mut trace = SourceTrace(starts: 0, eofs: 0, max_read: 0)
+    while let Ok(take pull) = channel.receive(job.reads) {
+        let s3.PutRead(offset, length, reply: take reply) = take pull
+        trace.max_read = order.max(trace.max_read, length)
+        if offset == 0 {
+            trace.starts += 1
+        }
+        let response: Result[Bytes, ()] = if job.fail_at == Some(offset) {
+            Error(())
+        } else if offset >= list.len(job.body) {
+            trace.eofs += 1
+            Ok(list.new())
+        } else {
+            // Short successful reads exercise advancing by the returned length.
+            let n = order.min(32768, order.min(length, list.len(job.body) - offset))
+            Ok(clone(list.slice(job.body, offset, offset + n)))
+        }
+        if let Error(_) = channel.try_send(reply, take response) {
+            break
+        }
+    }
+    trace
+}
+
+fn put_source_fixture(tasks: Tasks, mut client: s3.Client, key: String, payload: Bytes, length: u64,
+    crc: u32, fail_at: Option[u64]) -> (Result[s3.Created, s3.Error], SourceTrace) waits {
+    let (to, from): (Sender[s3.PutRead], Receiver[s3.PutRead]) = channel.new(1)
+    let worker = task.spawn(tasks, bytes 524288,
+        SourceJob(body: clone(payload), reads: take from, fail_at: fail_at), serve_put_source)
+    let source = s3.PutSource(length: length, crc32c: crc, reads: take to)
+    let wrote = s3.store_no_clobber_source(mut client, key, take source, OBJECT_END)
+    (take wrote, result.unwrap(task.join(take worker)))
+}
+
+@test
+fn fixed_source_put_replays_and_keeps_no_clobber(tasks: Tasks) -> Result[(), String] waits {
+    let address = net.localhost(8080)
+    let mut network = std.sim.net.new(std.sim.net.defaults())
+    let mut peers: List[Ip] = list.new()
+    list.push(mut peers, address.ip)
+    std.sim.net.resolve_as(mut network, "bucket.s3.test", take peers)
+    let mut holds: List[sim.Hold] = list.new()
+    list.push(mut holds,
+        sim.Hold(method: "PUT", key: "replay", from: 1, count: 1, until: At(0), then: Drop))
+    list.push(mut holds, sim.Hold(method: "PUT", key: "settle", from: 1, count: 1, until: At(0),
+        then: ApplyLoseReply))
+    let (initial, _, _, server, driver) = object_service_fixture(tasks, 761, "000000000000", 412,
+        address, take network, None, take holds, 262144)
+    let mut client = take initial
+    let mut body: Bytes = list.with_capacity(151789)
+    host.random(provide.random(762), mut body)
+    let size = list.len(body)
+    let checksum = crc32c.update(0, body)
+    let (replayed, attempts) = put_source_fixture(tasks, mut client, "replay", body, size, checksum,
+        None)
+    if !created(replayed, size) || attempts.starts != 2 || attempts.eofs != 2 ||
+        attempts.max_read != 65536 {
+        return Error("missing object reconciliation must restart the bounded source at zero")
+    }
+    let (settled, probes) = put_source_fixture(tasks, mut client, "settle", body, size, checksum,
+        None)
+    if !created(settled, size) || probes.starts != 1 || probes.eofs != 1 {
+        return Error("lost success must resolve by put-id without replay")
+    }
+    let (duplicate, _) = put_source_fixture(tasks, mut client, "replay", b"replacement", 11,
+        crc32c.update(0, b"replacement"), None)
+    if !exists(duplicate) {
+        return Error("the signed conditional PUT must refuse an existing key")
+    }
+    let (empty, _) = put_source_fixture(tasks, mut client, "empty", b"", 0, 0, None)
+    if !created(empty, 0) {
+        return Error("an exactly empty source must publish an empty object")
+    }
+    let _ = take client
+    let observed = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    for key in ["replay", "settle"] {
+        let Some(object) = map.get(observed.objects, key) else {
+            return Error("signed fixed-source object missing")
+        }
+        if object.data != body {
+            return Error("staged object differs from the original source")
+        }
+    }
+    if !has_saved(observed, "empty", "") {
+        return Error("exactly empty source saved a nonempty object")
+    }
+    Ok(())
+}
+
+@test
+fn fixed_source_put_cannot_commit_without_exact_eof(tasks: Tasks) -> Result[(), String] waits {
+    let (initial, _, server, driver) = object_fixture(tasks, 763, "000000000000", 412)
+    let mut client = take initial
+    let mut body: Bytes = list.with_capacity(49152)
+    host.random(provide.random(764), mut body)
+    let size = list.len(body)
+    let checksum = crc32c.update(0, body)
+    let (short, _) = put_source_fixture(tasks, mut client, "short", body, size + 1, checksum, None)
+    let (long, _) = put_source_fixture(tasks, mut client, "long", body, size - 1,
+        crc32c.update(0, list.slice(body, 0, size - 1)), None)
+    let (failed, _) = put_source_fixture(tasks, mut client, "failed", body, size, checksum,
+        Some(32768))
+    let (wrong_crc, _) = put_source_fixture(tasks, mut client, "checksum", body, size, checksum ^ 1,
+        None)
+    let (not_empty, _) = put_source_fixture(tasks, mut client, "not-empty", b"x", 0, 0, None)
+    let _ = take client
+    let observed = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    match (take short, take long, take failed, take wrong_crc, take not_empty) {
+        (Error(Fatal(Source(Short))), Error(Fatal(Source(Overlong))), Error(Fatal(Source(
+            ReadFailed))), Error(Fatal(Source(ChecksumMismatch))), Error(Fatal(Source(
+            Overlong)))) => (),
+        _ => return Error("source errors must be explicit and terminal"),
+    }
+    for key in ["short", "long", "failed", "checksum", "not-empty"] {
+        if map.contains(observed.objects, key) {
+            return Error("invalid source published an object")
+        }
+    }
+    Ok(())
 }

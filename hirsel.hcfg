@@ -1,6 +1,6 @@
 pkg_v1.Package(
     name: "hirsel.ai/s3",
-    version: "1.0.3",
+    version: "1.0.4",
     min_hirsel: "0.4.4",
     description: Some(
         "Amazon S3 client with AWS Signature Version 4, conditional writes, multipart uploads, ranged reads, an object route over HTTP, and a simulated S3 bucket for laws."),

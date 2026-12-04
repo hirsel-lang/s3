@@ -45,11 +45,31 @@ pub type CredentialRefreshError: shareable + cross =
     | ProofRefused(String)
     | ProofTimedOut
 
+pub const PUT_READ_BYTES: u64 = 65536
+
+/// One positional pull from an immutable object. An empty reply is EOF.
+/// Reply once with a positive prefix up to length, EOF or a read error.
+pub type PutRead: send {
+    offset: u64,
+    length: u64,
+    reply: Sender[Result[Bytes, ()]],
+}
+
+/// The fixed-length body and its CRC32C. The source must answer offsets repeatedly.
+pub type PutSource: send {
+    length: u64,
+    crc32c: u32,
+    reads: Sender[PutRead],
+}
+
+pub type SourceError: shareable + cross = ReadFailed | Short | Overlong | ChecksumMismatch
+
 pub type Reason: shareable + cross =
     Status(u16, Bytes)
     | Net(NetError)
     | Http(std.http_client.Error)
     | CredentialRefresh(CredentialRefreshError)
+    | Source(SourceError)
     | Malformed
     | Deadline
     | Cancelled
@@ -246,6 +266,7 @@ type Job: send {
     path: String,
     query: String,
     data: Bytes,
+    source: Option[PutSource],
     tag: ETag,
     id: Option[Inline[u8, 16]],
     lo: u64,
@@ -258,6 +279,13 @@ type Job: send {
     // The bucket prefix a listing's keys are stripped of.
     prefix: String,
     entries: List[Entry]
+}
+
+fn body_length(job: Job) -> u64 noalloc {
+    match job.source {
+        Some(source) => source.length,
+        None => list.len(job.data),
+    }
 }
 
 type Value: send =
@@ -492,7 +520,7 @@ fn signed_request(mut job: Job, op: Operation, server: Endpoint, keys: aws_sigv4
     set_header(mut actual_fields, AUTH_FIELD, take authorization)
     Ok(std.http_client.Request(method: wire_request.method(op), target: take target,
         headers: take actual_fields, body: Fixed(if wire_request.uploads_body(op) {
-        list.len(job.data)
+        body_length(job)
     } else {
         0
     })))
@@ -1671,7 +1699,7 @@ fn exchange_once(mut lane: Lane, mut job: Job, op: Operation, mut progress: Read
     } else {
         (0u64, MAX_U64)
     }
-    let sent_size = list.len(job.data)
+    let sent_size = body_length(job)
     let keys = aws_sigv4.share_keys(lane.auth.signer)
     let expected_tag = progress.tag
     let req = signed_request(mut job, op, lane.server, keys, lane.auth.credentials.access_key_id,
@@ -1680,9 +1708,9 @@ fn exchange_once(mut lane: Lane, mut job: Job, op: Operation, mut progress: Read
     let result = match take req {
         Error(take e) => Invalid(take e),
         Ok(take wire) => {
-            let response = transact(mut h.connection, wire, lane.proof, lane.server.secure, mut job,
-                op, mut progress, from, to, mut lane.control, mut lane.probe, mut lane.list_parsing,
-                mut seen)
+            let response = transact(mut h.connection, wire, lane.proof, lane.server.secure,
+                lane.clock, mut job, op, mut progress, from, to, mut lane.control, mut lane.probe,
+                mut lane.list_parsing, mut seen)
             reclaim_request(mut lane.wire, take wire)
             take response
         },
@@ -1762,10 +1790,67 @@ fn proven_answer(head: std.http_client.ResponseHead, wire: std.http_client.Reque
     false
 }
 
+fn pull_body(source: PutSource, offset: u64, length: u64, deadline: Until) -> Result[Bytes,
+    Exchange] waits {
+    let (to, from): (Sender[Result[Bytes, ()]], Receiver[Result[Bytes, ()]]) = channel.new(1)
+    if let Error(_) = channel.try_send(source.reads, PutRead(offset, length, reply: take to)) {
+        return Error(Invalid(Fatal(Source(ReadFailed))))
+    }
+    match channel.receive_until(from, deadline) {
+        Ok(Ok(take data)) if list.len(data) <= length => Ok(take data),
+        Ok(Ok(_)) => Error(Invalid(Fatal(Source(Overlong)))),
+        Error(Empty) => Error(Invalid(Retriable(Deadline))),
+        _ => Error(Invalid(Fatal(Source(ReadFailed)))),
+    }
+}
+
+fn verify_source_end(source: PutSource, actual_crc: u32, deadline: Until) -> Result[(),
+    Exchange] waits {
+    let end = pull_body(source, source.length, 1, deadline)?
+    if list.len(end) != 0 {
+        return Error(Invalid(Fatal(Source(Overlong))))
+    }
+    if actual_crc != source.crc32c {
+        return Error(Invalid(Fatal(Source(ChecksumMismatch))))
+    }
+    Ok(())
+}
+
+fn write_source(mut c: std.http_client.Connection, source: PutSource, deadline: Until) -> Result[(),
+    Exchange] waits {
+    let mut at: u64 = 0
+    let mut crc: u32 = 0
+    while at < source.length {
+        let block = pull_body(source, at, order.min(PUT_READ_BYTES, source.length - at), deadline)?
+        if list.len(block) == 0 {
+            return Error(Invalid(Fatal(Source(Short))))
+        }
+        at += list.len(block)
+        crc = crc32c.update(crc, block)
+        if at == source.length {
+            // An unverified final slab must never complete the PUT at the origin.
+            verify_source_end(source, crc, deadline)?
+        }
+        std.http_client.write(mut c, block) ?=> |e| failure(RequestSent, e)
+    }
+    Ok(())
+}
+
 fn transact(mut c: std.http_client.Connection, wire: std.http_client.Request, proof: Option[Secret],
-    secure: bool, mut job: Job, op: Operation, mut progress: ReadProgress, from: u64, to: u64,
-    mut control: Bytes, mut probe: Bytes, mut scratch: ListScratch, mut seen: AttemptObservation) ->
-    Exchange waits {
+    secure: bool, clock: Clock, mut job: Job, op: Operation, mut progress: ReadProgress, from: u64,
+    to: u64, mut control: Bytes, mut probe: Bytes, mut scratch: ListScratch,
+    mut seen: AttemptObservation) -> Exchange waits {
+    let uploading = wire_request.uploads_body(op)
+    let deadline = At(clock, job.deadline)
+    if uploading {
+        if let Some(source) = view job.source {
+            if source.length == 0 {
+                if let Error(take issue) = verify_source_end(source, 0, deadline) {
+                    return take issue
+                }
+            }
+        }
+    }
     if let Error(e) = wire_request.start_request(mut c, wire, job.deadline, mut seen) {
         return failure(if seen.started {
             RequestSent
@@ -1773,12 +1858,18 @@ fn transact(mut c: std.http_client.Connection, wire: std.http_client.Request, pr
             BeforeRequest
         }, e)
     }
-    if wire_request.uploads_body(op) {
-        match std.http_client.write(mut c, job.data) {
-            Error(Write(Reset)) if !secure && op == S3PutIf => return failure(BeforeRequest,
-                Write(Reset)),
-            Error(e) => return failure(RequestSent, e),
-            Ok(()) => (),
+    if uploading {
+        if let Some(source) = view job.source {
+            if let Error(take issue) = write_source(mut c, source, deadline) {
+                return take issue
+            }
+        } else {
+            match std.http_client.write(mut c, job.data) {
+                Error(Write(Reset)) if !secure && op == S3PutIf => return failure(BeforeRequest,
+                    Write(Reset)),
+                Error(e) => return failure(RequestSent, e),
+                Ok(()) => (),
+            }
         }
     }
     if let Error(e) = std.http_client.finish_request(mut c, MAX_U64) {
@@ -1797,7 +1888,7 @@ fn transact(mut c: std.http_client.Connection, wire: std.http_client.Request, pr
     if wire_request.payload_read(op) && status >= 200 && status < 300 {
         return receive_object(mut c, mut job.data, mut progress, status, from, to, mut probe)
     }
-    receive_control(mut c, list.len(job.data), job.id, op, status, job.prefix, job.list_limit,
+    receive_control(mut c, body_length(job), job.id, op, status, job.prefix, job.list_limit,
         mut job.entries, mut control, mut probe, mut scratch)
 }
 
@@ -1869,11 +1960,11 @@ fn retry_job(mut lane: Lane, mut job: Job, mut uncertain: Option[Reason]) -> Res
         job.tag
     }
     let mut progress = ReadProgress(initial: list.len(job.data), size: None, tag: initial_tag)
-    let crc = if job.op == S3Put || job.op == S3PutConditional || job.op == S3PutIf || job.op ==
-        S3Part {
-        Some(crc32c.update(0, job.data))
-    } else {
-        None
+    let crc = match job.source {
+        Some(source) => Some(source.crc32c),
+        None if job.op == S3Put || job.op == S3PutConditional || job.op == S3PutIf || job.op ==
+            S3Part => Some(crc32c.update(0, job.data)),
+        None => None,
     }
     let mut pending = false
     let mut probed = false
@@ -2423,7 +2514,7 @@ pub fn endpoint_secure(c: Client) -> bool noalloc {
 }
 
 fn new_job(op: Operation, take path: String, take data: Bytes, deadline: u64) -> Job {
-    Job(ticket: 0, op, path: take path, query: string.from(""), data: take data,
+    Job(ticket: 0, op, path: take path, query: string.from(""), data: take data, source: None,
         tag: wire_request.empty_tag(), id: None, lo: 0, hi: MAX_U64, want: Whole, deadline,
         retry_uncertain: false, resolve_complete: true, list_limit: 0, prefix: string.new(),
         entries: list.new())
@@ -2789,6 +2880,17 @@ pub fn store_no_clobber(mut c: Client, key: String, take body: Bytes, deadline_n
     request.id = Some(wire_request.fresh_id(c.requests.random, mut c.requests.entropy))
     let Reply(result: take result, data: take data, ..) = run(mut c, take request)
     (as_created(take result), take data)
+}
+
+/// Conditionally creates an object by pulling a fixed-length body from an owned source.
+/// Each attempt starts at offset zero. The source retains its backing and charges until closed.
+pub fn store_no_clobber_source(mut c: Client, key: String, take source: PutSource,
+    deadline_ns: u64) -> Result[Created, Error] waits {
+    let mut request = object_job(mut c, S3PutConditional, key, list.new(), deadline_ns)
+    request.source = Some(take source)
+    request.id = Some(wire_request.fresh_id(c.requests.random, mut c.requests.entropy))
+    let Reply(result: take result, ..) = run(mut c, take request)
+    as_created(take result)
 }
 
 /// Conditional PUT. The caller resolves an Uncertain outcome using its own

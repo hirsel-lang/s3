@@ -80,6 +80,7 @@ the operation uses a no-clobber precondition.
 | `fetch_parts(key, take buffers, deadline_ns)` | Reads contiguous ranges sized by each buffer’s spare capacity, with a single ETag pinned across the lanes. Appends bytes to the original buffers in order and leaves unused buffers as supplied. |
 | `store(key, take body, deadline_ns)` | Overwrites a key and returns metadata and the caller's buffer. |
 | `store_no_clobber(key, take body, deadline_ns)` | Conditionally creates the key and returns `Created` or `Exists` with the caller's buffer. |
+| `store_no_clobber_source(key, take source, deadline_ns)` | Uses the same precondition and resolution with a replayable fixed-length `PutSource`. |
 | `store_if(key, pre, take body, deadline_ns)` | Sends `If-Match` for `Match(etag)` or `If-None-Match: *` for `Absent`. Returns `Applied(meta)` or `Mismatch` with the original body. |
 | `store_if_retry(key, pre, take body, deadline_ns)` | Also retries uncertain responses within the same attempt budget. An exhausted budget after possible delivery returns `Uncertain`. Resolve `Mismatch` by reading the object. |
 | `store_if_issue(key, pre, take body, deadline_ns)` | Returns `PendingStore` as soon as the lane accepts the retrying PUT. A precondition refusal or closed lane returns the original body and error. |
@@ -93,6 +94,22 @@ the operation uses a no-clobber precondition.
 | `abort(take upload, deadline_ns)` | Stops a multipart upload. An absent upload is success. |
 | `pending_uploads(mut out, prefix, deadline_ns)` | Appends handles for up to 16 multipart uploads still pending under the prefix and returns true when more remain. Abort them and list again. |
 | `pending_uploads_page(mut out, prefix, after, deadline_ns)` | Lists pending upload handles with their relative object keys. Pass the returned cursor to continue. `None` marks the final page. |
+
+#### Streaming a conditional PUT
+
+A `PutSource` carries the exact content length, its CRC32C and a sender to the
+source owner. The client asks for one `PutRead` at a time, with a positional
+offset and space for at most 64 KiB. Reply with a prefix of that length, empty
+bytes for EOF, or an error. Each PUT attempt starts at offset zero. The same
+immutable source must stay available until the client closes its sender.
+
+The client signs the fixed request with the existing no-clobber precondition,
+put-id and CRC32C. It checks the source's checksum and confirms EOF at the
+declared length before sending the final bytes. An empty object is checked
+before its request head. A short or overlong source, an incorrect checksum or
+a failed source read returns `Fatal(Source(...))`. The client waits for a
+source reply only through the original request deadline. A lost PUT response
+uses the same HEAD and put-id reconciliation as a buffered write.
 
 #### Request counters
 
