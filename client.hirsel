@@ -36,10 +36,20 @@ pub type Conditional: send = Applied(Meta) | Mismatch
 
 pub type Precondition: send = Match(ETag) | Absent
 
+pub type CredentialRefreshError: shareable + cross =
+    NoSource
+    | AlreadyRefreshed
+    | Fetch(CredError)
+    | InvalidSigner(aws_sigv4.Error)
+    | ReplacementExpired
+    | ProofRefused(String)
+    | ProofTimedOut
+
 pub type Reason: shareable + cross =
     Status(u16, Bytes)
     | Net(NetError)
     | Http(std.http_client.Error)
+    | CredentialRefresh(CredentialRefreshError)
     | Malformed
     | Deadline
     | Cancelled
@@ -1342,14 +1352,11 @@ type AuthState: send {
 }
 
 fn auth_state(c: Clock, region_name: String, take set: cred.Credentials) -> Result[AuthState,
-    Error] {
+    aws_sigv4.Error] {
     let key = secret.share(set.secret)
-    match aws_sigv4.open(host.wall_ms(c), take key, string.from(region_name), "s3",
-        signing_keys.key_ops()) {
-        Ok(take signer) => Ok(
-            AuthState(credentials: take set, signer: take signer, day: host.wall_ms(c) / 86400000)),
-        Error(_) => Error(Fatal(Malformed)),
-    }
+    let signer = aws_sigv4.open(host.wall_ms(c), take key, string.from(region_name), "s3",
+        signing_keys.key_ops())?
+    Ok(AuthState(credentials: take set, signer: take signer, day: host.wall_ms(c) / 86400000))
 }
 
 fn has_source(source: Option[Cred]) -> bool noalloc {
@@ -1493,16 +1500,12 @@ fn renewal_loop(take input: Renewal) waits {
     }
 }
 
-fn renew_lane(mut lane: Lane, deadline: u64) -> bool waits {
+fn renew_lane(mut lane: Lane, deadline: u64) -> Result[(), CredentialRefreshError] waits {
     let Some(source) = lane.source else {
-        return false
+        return Error(NoSource)
     }
-    let Ok(set) = cred.credentials(source, At(lane.clock, deadline)) else {
-        return false
-    }
-    let Ok(candidate) = auth_state(lane.clock, lane.region_name, take set) else {
-        return false
-    }
+    let set = cred.credentials(source, At(lane.clock, deadline)) ?=> |e| Fetch(e)
+    let candidate = auth_state(lane.clock, lane.region_name, take set) ?=> |e| InvalidSigner(e)
     let expires_ns = candidate.credentials.expires_ns
     let now_ns = int.saturating_mul(host.wall_ms(lane.clock), 1000000u64)
     let i = wire_request.request_index(ValidateCredentials)
@@ -1510,11 +1513,14 @@ fn renew_lane(mut lane: Lane, deadline: u64) -> bool waits {
         validate_credentials(mut lane.wire, mut lane.counts.rows[i], lane.network, lane.server,
             lane.clock, lane.pool, lane.lease, lane.index, lane.bucket_path, proposed, deadline)
     }
-    if let Ok(take admitted) = std.rotate.admit(take candidate, proof, expires_ns, now_ns) {
-        lane.auth = take admitted
-        return true
+    let admitted = std.rotate.admit(take candidate, proof, expires_ns,
+        now_ns) ?=> |take e| match take e {
+        Expired => ReplacementExpired,
+        Unproven(Refused(take message)) => ProofRefused(take message),
+        Unproven(TimedOut) => ProofTimedOut,
     }
-    false
+    lane.auth = take admitted
+    Ok(())
 }
 
 fn take_refresh(mut lane: Lane) {
@@ -1880,8 +1886,16 @@ fn retry_job(mut lane: Lane, mut job: Job, mut uncertain: Option[Reason]) -> Res
     while attempt < MAX_ATTEMPTS && host.mono_ns(lane.clock) < job.deadline {
         take_refresh(mut lane)
         if cred.expired(lane.clock, lane.auth.credentials.expires_ns) {
-            if refreshed || !renew_lane(mut lane, job.deadline) {
-                return Error(Retriable(Status(403, copy_bytes(string.as_bytes("ExpiredToken")))))
+            let renewal = if refreshed {
+                Error(AlreadyRefreshed)
+            } else {
+                renew_lane(mut lane, job.deadline)
+            }
+            if let Error(take reason) = take renewal {
+                if pending || host.mono_ns(lane.clock) >= job.deadline {
+                    break
+                }
+                return Error(Retriable(CredentialRefresh(take reason)))
             }
             refreshed = true
         }
@@ -1931,8 +1945,10 @@ fn retry_job(mut lane: Lane, mut job: Job, mut uncertain: Option[Reason]) -> Res
                         },
                         Reject => return Error(Fatal(take last)),
                         Refresh => {
-                            if refreshed || attempt == MAX_ATTEMPTS || !renew_lane(mut lane,
-                                job.deadline) {
+                            if refreshed || attempt == MAX_ATTEMPTS {
+                                return Error(Fatal(take last))
+                            }
+                            if let Error(_) = renew_lane(mut lane, job.deadline) {
                                 return Error(Fatal(take last))
                             }
                             refreshed = true
@@ -2310,7 +2326,7 @@ pub fn start(n: Net, tasks: Tasks, take bucket: Bucket, take credentials_set: cr
     } else {
         None
     }
-    let active = auth_state(c, bucket.aws_region, take credentials_set)?
+    let active = auth_state(c, bucket.aws_region, take credentials_set) ?=> |_| Fatal(Malformed)
     let (tx, output): (Sender[LaneEvent], Receiver[LaneEvent]) = channel.new(lanes * 2)
     for index in 0u64 .. lanes {
         let (input, rx): (Sender[LaneMessage], Receiver[LaneMessage]) = channel.new(2)

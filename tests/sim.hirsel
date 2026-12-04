@@ -1309,16 +1309,90 @@ fn canned_server(take job: (Listener, Clock, List[(String, String)])) waits {
 
 fn canned_client(n: Net, c: Clock, tasks: Tasks, at: Addr, take aws_region: String,
     take prefix: String) -> s3.Client waits {
+    canned_client_with_expiry(n, c, tasks, at, take aws_region, take prefix, 18446744073709551615)
+}
+
+fn canned_client_with_expiry(n: Net, c: Clock, tasks: Tasks, at: Addr, take aws_region: String,
+    take prefix: String, expires_ns: u64) -> s3.Client waits {
     let mut endpoint = string.from("http://127.0.0.1:")
     string.push_u64(mut endpoint, int.widen(at.port))
     let b = s3.Bucket(endpoint: take endpoint, aws_region: take aws_region,
         bucket: string.from("bucket"), prefix: take prefix, style: Path)
     let secret_bytes = string.into_bytes(string.from("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"))
     let root = result.unwrap(secret.seal(take secret_bytes, "kdf"))
-    let credentials_set = cred.from_secret("AKIAIOSFODNN7EXAMPLE", take root, "")
+    let credentials_set = cred.Credentials(access_key_id: "AKIAIOSFODNN7EXAMPLE", secret: take root,
+        session_token: "", expires_ns)
     result.unwrap(s3.start(n, tasks, take b, take credentials_set, None, System, c,
         provide.random(7), s3.LaneConfig(requested_lanes: 1, lane_bytes: 1048576), host.mono_ns(c) +
         5000000000))
+}
+
+fn run_expiring_clock(take ticks: ClockHand) waits noalloc {
+    let mut hand = take ticks
+    while let Some(at) = clock.idle(mut hand) {
+        clock.set_wall(mut hand, at / 1000000)
+        clock.advance_to(mut hand, at)
+    }
+}
+
+@test
+fn credential_refresh_distinguishes_local_and_remote_failures(tasks: Tasks) -> Result[(),
+    ()] waits {
+    let (time, take hand) = provide.clock(0, 0)
+    let driver = task.spawn(tasks, bytes 0, take hand, run_expiring_clock)
+    let verdict = laws_support.on_network_with_clock(tasks, time, scoped fn(n: Net, c: Clock,
+        net_tasks: Tasks) -> bool waits {
+        let (listener, addr) = result.unwrap(host.listen(n, net.localhost(0), 8))
+        let mut replies: List[(String, String)] = list.new()
+        let forbidden =
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/xml\r\nContent-Length: 40\r\n"
+        list.push(mut replies, (clone(forbidden), "<Error><Code>AccessDenied</Code></Error>"))
+        list.push(mut replies, (forbidden, "<Error><Code>ExpiredToken</Code></Error>"))
+        let unavailable = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n"
+        list.push(mut replies, (clone(unavailable), ""))
+        list.push(mut replies, (unavailable, ""))
+        let server = task.spawn(net_tasks, bytes 262144, (take listener, c, take replies),
+            canned_server)
+        let mut expired = canned_client_with_expiry(n, c, net_tasks, addr, "us-east-1", "", 0)
+        let before = host.mono_ns(c)
+        let deadline = before + 1000000000
+        let (local, _) = s3.fetch(mut expired, "expired", list.with_capacity(64), deadline)
+        if let Error(Retriable(CredentialRefresh(NoSource))) = local {} else {
+            fail("local expiry did not report the missing credential source")
+        }
+        let monitor = s3.request_monitor(expired)
+        assert(s3.request_counts(monitor, ObjectRequest(S3Fetch)).attempts == 0)
+        assert(host.mono_ns(c) == before)
+        let _ = take expired
+        let mut live = canned_client(n, c, net_tasks, addr, "us-east-1", "")
+        for expected in ["AccessDenied", "ExpiredToken"] {
+            let (remote, _) = s3.fetch(mut live, "forbidden", list.with_capacity(64), deadline)
+            if let Error(Fatal(Status(403, code))) = remote {
+                assert(code == string.as_bytes(expected))
+            } else {
+                fail("the peer's 403 lost its HTTP status")
+            }
+        }
+        let _ = take live
+        // The PUT and its first reconciliation HEAD both return 500.
+        // Credentials expire during the backoff before the next HEAD.
+        let expires_ns = (host.wall_ms(c) + 1) * 1000000
+        let mut writer = canned_client_with_expiry(n, c, net_tasks, addr, "us-east-1", "",
+            expires_ns)
+        let (written, _) = s3.store_no_clobber(mut writer, "pending", list.new(), deadline)
+        if let Error(Uncertain(Status(500, _))) = written {} else {
+            fail("local expiry lost the pending write's uncertainty")
+        }
+        let writes = s3.request_monitor(writer)
+        assert(s3.request_counts(writes, ObjectRequest(S3PutConditional)).attempts == 1)
+        assert(s3.request_counts(writes, ReconcileWrite).attempts == 1)
+        assert(host.wall_ms(c) * 1000000 >= expires_ns && host.mono_ns(c) < deadline)
+        let _ = take writer
+        result.unwrap(task.join(take server))
+        true
+    })
+    result.unwrap(task.join(take driver))
+    verdict
 }
 
 @test

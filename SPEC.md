@@ -173,7 +173,7 @@ missing object and `Precondition` means a pinned version changed.
 | HTTP 429, or HTTP 503 / XML `SlowDown` | Use throttle backoff for idempotent operations. Resolve conditional PUT and complete by HEAD. |
 | HTTP 400 `RequestTimeout` | Retry. |
 | HTTP 400 `RequestTimeTooSkewed` | Correct the signing time and retry once. |
-| HTTP 403 `ExpiredToken` | Refresh and validate new credentials, then retry once. |
+| HTTP 403 `ExpiredToken` | Refresh and validate new credentials, then retry once. If refresh fails, return the server status as `Fatal`. |
 | HTTP 304 or 412 on a no-clobber request | Return `Exists`. Use HEAD when an earlier attempt was uncertain. |
 | HTTP 409 on a pinned range | Retry. |
 | HTTP 404 | Return `NotFound`. Erase and abort succeed. |
@@ -201,6 +201,14 @@ requires a successful signed HEAD and an unexpired replacement before swapping
 credentials. It retains the current credentials until a replacement succeeds
 or the current credentials expire. Static credentials enter through
 `cred.from_secret`.
+
+If the client's credentials have expired and it cannot refresh them, it
+returns `Retriable(CredentialRefresh(reason))` before sending the object request
+or waiting for retry backoff. The reason identifies a missing source, an already
+used refresh attempt, a provider error, a signer error, or a rejected
+replacement. An elapsed request deadline returns `Retriable(Deadline)`.
+A write still awaiting reconciliation returns `Uncertain` with the reason
+that made the write uncertain.
 
 `request_lanes(requests)` returns the active lane count and each lane's byte grant. A caller can size a consumer of a transferred `Requests` endpoint before attaching it.
 

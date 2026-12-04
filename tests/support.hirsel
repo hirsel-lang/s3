@@ -34,12 +34,18 @@ fn law_network(take input: LawNetwork) waits {
 pub fn on_network(tasks: Tasks, law: scoped fn(Net, Clock, Tasks) -> bool waits) -> Result[(),
     ()] waits {
     let (world, time) = std.sim.world.new(1, 0, 0)
-    let (network, port) = provide.net(bytes 65536)
     let driver = task.spawn(tasks, bytes 65536, take world, law_clock)
+    let verdict = on_network_with_clock(tasks, time, law)
+    result.unwrap(task.join(take driver))
+    verdict
+}
+
+pub fn on_network_with_clock(tasks: Tasks, time: Clock, law: scoped fn(Net, Clock, Tasks) ->
+    bool waits) -> Result[(), ()] waits {
+    let (network, port) = provide.net(bytes 65536)
     let server = task.spawn(tasks, bytes 4194304,
         LawNetwork(port: take port, clock: time, window: 8, seed: 1, tasks, network), law_network)
     let verdict = law(network, time, tasks)
     result.unwrap(task.join(take server))
-    result.unwrap(task.join(take driver))
     holds(verdict)
 }
