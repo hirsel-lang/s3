@@ -2200,7 +2200,10 @@ pub opaque type Requests: send {
 pub opaque type Workers {
     lanes: List[Task[()]],
     resolver: Task[()],
-    renewal: Option[Task[()]]
+    renewal: Option[Task[()]],
+    // A simulated client's registration with its S3 simulator, held for the
+    // client's life so the simulator knows it is open.
+    registration: Option[Socket]
 }
 
 pub opaque type Client {
@@ -2475,7 +2478,8 @@ pub fn start(n: Net, tasks: Tasks, take bucket: Bucket, take credentials_set: cr
         lanes: take inputs, lane_bytes, output: take output, next: 0, serial: 0, random,
         entropy: list.with_capacity(16), path: string.with_capacity(4096), clock: c,
         monitor: take monitor)
-    let lifetime = Workers(lanes: take workers, resolver: take resolver, renewal: take renewal_task)
+    let lifetime = Workers(lanes: take workers, resolver: take resolver, renewal: take renewal_task,
+        registration: None)
     Ok(Client(requests: take requests, workers: Some(take lifetime)))
 }
 
@@ -2483,9 +2487,13 @@ pub fn start(n: Net, tasks: Tasks, take bucket: Bucket, take credentials_set: cr
 pub fn start_simulated(n: sim.Endpoint, tasks: Tasks, take bucket: Bucket,
     take credentials_set: cred.Credentials, c: Clock, random: Random, config: LaneConfig,
     deadline: u64) -> Result[Client, Error] waits {
+    let registration = sim.register_client(n) ?=> |e| Fatal(Net(e))
     let mut client = start(sim.endpoint_network(n), tasks, take bucket, take credentials_set, None,
         System, c, random, config, deadline)?
     client.requests.simulated = true
+    if let Some(mut lifetime) = client.workers {
+        lifetime.registration = Some(take registration)
+    }
     Ok(take client)
 }
 

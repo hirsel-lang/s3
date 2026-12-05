@@ -536,7 +536,13 @@ bucket and waits until the driver and the server are both ready. Their port and
 clock are refunded when `finish` stops them (MEM-24). The returned `Bucket` carries the bucket's `endpoint` and `network`,
 the virtual clock `time` that clients of the bucket must use, and the tasks
 `finish` stops. `finish(take bucket)` stops the clock driver and the server
-and returns the server's `Report`.
+and returns the server's `Report`. The bucket does not own its clients: each
+client `s3.start_simulated` starts on the endpoint registers with the server
+and stays registered until it is dropped. While one is registered, `finish`
+fails at once with `s3.bucket.finish: a client started on this bucket is still
+open; drop it first` instead of waiting on a server and clock the client keeps
+alive. `s3.sim.register_client` and `s3.sim.clients_open` give the same
+registration to any `s3.sim.start_service` endpoint.
 
 The driver steps the world whenever a virtual timer is due. When none is due,
 it checks for the stop and otherwise waits one real millisecond on `real`, so

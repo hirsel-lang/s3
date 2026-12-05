@@ -1199,6 +1199,67 @@ fn bucket_port_refund_holds(clock: Clock, tasks: Tasks) -> bool waits {
     true
 }
 
+type OpenFinish: send {
+    real: Clock,
+    tasks: Tasks,
+    // Whether the law drops its client before `bucket.finish`.
+    dropped: bool
+}
+
+fn finish_with_client(take input: OpenFinish) -> u64 waits {
+    let OpenFinish(real, tasks, dropped) = take input
+    let mut spec = bucket.spec(31)
+    spec.server_bytes = 1048576
+    let b = bucket.start(tasks, real, take spec)
+    let secret_bytes = string.into_bytes(string.from("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"))
+    let root = result.unwrap(secret.seal(take secret_bytes, "kdf"))
+    let target = s3.Bucket(endpoint: string.from("http://s3.test:8080"),
+        aws_region: string.from("us-east-1"), bucket: string.from("bucket"), prefix: string.from(
+        ""), style: Virtual)
+    let client = result.unwrap(s3.start_simulated(b.endpoint, tasks, take target,
+        cred.from_secret("AKIAIOSFODNN7EXAMPLE", take root, ""), b.time, provide.random(31),
+        s3.LaneConfig(requested_lanes: 0, lane_bytes: 1048576),
+        host.mono_ns(b.time) + 1000000000))
+    if dropped {
+        let _ = take client
+        return bucket.finish(take b).writes
+    }
+    let report = bucket.finish(take b)
+    let _ = take client
+    report.writes
+}
+
+// S3-11: the bucket does not own its clients, so `finish` with a client still
+// open fails at once with its named refusal; it used to wait forever on the
+// server and clock that client keeps alive. Dropping the client first ends
+// the bucket as before.
+@test
+fn bucket_finish_refuses_open_client(clock: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    let open = task.spawn(tasks, bytes 67108864, OpenFinish(real: clock, tasks, dropped: false),
+        finish_with_client)
+    let refused = match task.join(take open) {
+        Error(Failed(causes)) => {
+            let mut named = false
+            for cause in causes {
+                named = match cause.kind {
+                    Fail(text) => text == bucket.OPEN_CLIENT,
+                    _ => false,
+                }
+                break
+            }
+            named
+        },
+        _ => false,
+    }
+    let closed = task.spawn(tasks, bytes 67108864, OpenFinish(real: clock, tasks, dropped: true),
+        finish_with_client)
+    let ended = match task.join(take closed) {
+        Ok(writes) => writes == 0,
+        _ => false,
+    }
+    laws_support.holds(refused && ended)
+}
+
 fn timed_s3_put(take w: HeldWire) -> (Option[u16], u64) waits {
     let status = s3_call(w.wire, "PUT", w.path)
     (status, host.mono_ns(w.wire.time))

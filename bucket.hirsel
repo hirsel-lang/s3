@@ -11,6 +11,10 @@ pub type Bucket {
     stop: Sender[()]
 }
 
+/// What `finish` fails with while a client started on the bucket is open.
+pub const OPEN_CLIENT: String =
+    "s3.bucket.finish: a client started on this bucket is still open; drop it first"
+
 // What a law varies about its bucket. `spec(seed)` gives the defaults: no
 // cut, faults or holds, the seed's plan, no added latency, 16 MiB request
 // bodies and a 32 MiB service task.
@@ -40,7 +44,7 @@ pub fn spec(seed: u64) -> Spec noalloc {
 }
 
 // Starts the virtual world, its clock driver and the bucket. `finish` stops
-// all three.
+// all three once every client started on the bucket's endpoint is dropped.
 pub fn start(tasks: Tasks, real: Clock, take s: Spec) -> Bucket waits {
     let (ready, wait_ready): (Sender[Clock], Receiver[Clock]) = channel.new(1u64)
     let (stop, stopping): (Sender[()], Receiver[()]) = channel.new(1u64)
@@ -78,7 +82,13 @@ pub fn serve(tasks: Tasks, time: Clock, take s: Spec) -> (sim.Endpoint, Task[sim
 }
 
 // Stops the clock driver and the bucket, and answers what the bucket saw.
+// The bucket does not own its clients, so it cannot stop them: while a
+// client started on its endpoint is open, the server and the clock it keeps
+// alive could never end, and `finish` fails at once instead of waiting.
 pub fn finish(take b: Bucket) -> sim.Report waits {
+    if result.unwrap(sim.clients_open(b.endpoint)) {
+        fail(OPEN_CLIENT)
+    }
     let Bucket(server: take server, driver: take driver, stop: take stop, ..) = take b
     result.unwrap(channel.send(stop, ()))
     let report = result.unwrap(task.join(take server))

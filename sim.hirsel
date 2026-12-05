@@ -252,6 +252,32 @@ const REQUESTED_PATH: String = "sim-s3-requested"
 
 const CLOCK_PATH: String = "sim-s3-clock"
 
+const CLIENT_PATH: String = "sim-s3-client"
+
+const CLIENTS_PATH: String = "sim-s3-clients"
+
+// Client registrations take ids from the top half of the port's id space,
+// which connection ids (counted from 1) never reach.
+const FIRST_CLIENT: u64 = 0x8000000000000000
+
+/// Registers a client of this service. The service counts the client open
+/// until the returned socket is dropped.
+pub fn register_client(e: Endpoint) -> Result[Socket, NetError] waits {
+    host.connect_unix(e.network, "client", CLIENT_PATH, Never)
+}
+
+/// Whether a client registered with `register_client` is still open. The
+/// service answers after every operation issued before this one, so a client
+/// dropped before the call counts as closed.
+pub fn clients_open(e: Endpoint) -> Result[bool, NetError] waits {
+    match host.connect_unix(e.network, "clients", CLIENTS_PATH, Never) {
+        Error(Refused) => Ok(false),
+        Error(InUse) => Ok(true),
+        Error(problem) => Error(problem),
+        Ok(_) => Error(Denied),
+    }
+}
+
 /// Waits until the service receives the nth request for this method and key.
 pub fn requested(e: Endpoint, method: String, key: String, nth: u64) -> Result[(), NetError] waits {
     let mut name = text_number(nth)
@@ -1299,9 +1325,22 @@ fn watch(call: Call[NetOp], size: u64) -> Option[(RequestKey, u64)] {
     Some((RequestKey(method: string.from(method), key: string.from(key)), nth))
 }
 
-fn control(mut schedule: Schedule, mut port: Served[NetOp], take call: Call[NetOp], root: u64,
-    path: u64) waits {
+fn control(mut schedule: Schedule, mut clients: List[u64], mut next_client: u64,
+    mut port: Served[NetOp], take call: Call[NetOp], root: u64, path: u64) waits {
     match read_control(call, 1, path) {
+        Some(value) if value == CLIENT_PATH => {
+            if answer(mut port, take call, UnixSocket(next_client)) {
+                list.push(mut clients, next_client)
+                next_client += 1
+            }
+        },
+        Some(value) if value == CLIENTS_PATH => {
+            let _ = answer(mut port, take call, Failed(if list.len(clients) == 0 {
+                Refused
+            } else {
+                InUse
+            }))
+        },
         Some(value) if value == CLOCK_PATH => {
             let at = read_control(call, 0, root)
             let _ = answer(mut port, take call, Failed(Refused))
@@ -1483,15 +1522,32 @@ pub fn serve(tasks: Tasks, network: Net, n: Config, mut plan: std.sim.world.Plan
     let mut dns_changed = false
     let mut withdrawn = 0u64
     let mut nodes = sim_node.nodes()
+    let mut clients: List[u64] = list.new()
+    let mut next_client = FIRST_CLIENT
     while let Some(take call) = provide.next(mut port) {
         let op = provide.net_op(call)
+        let registered = match op {
+            Released(id: id, ..) => list.position(clients, fn(c: u64) -> bool {
+                c == id
+            }),
+            _ => None,
+        }
+        if let Some(i) = registered {
+            // A client registration ends with its socket; the call needs no reply.
+            let _: u64 = list.swap_remove(mut clients, i)
+            notify(mut schedule, mut port)
+            flush(n, gate, mut schedule, mut bucket, mut peers, mut port, clock, mut withdrawn)
+            wake(n, mut bucket, mut peers, mut port, clock, mut withdrawn)
+            continue
+        }
         match op {
             ConnectUnix(root, path) => {
                 let mut severs: List[u64] = list.new()
                 match sim_node.command(mut nodes, mut severs, call, root, path) {
                     Some(applied) => sever(n, mut schedule, mut bucket, mut peers, mut port,
                         take call, applied, severs, clock, mut withdrawn),
-                    None => control(mut schedule, mut port, take call, root, path),
+                    None => control(mut schedule, mut clients, mut next_client, mut port,
+                        take call, root, path),
                 }
             },
             Connect(addr: addr, ..) => {
