@@ -1,34 +1,23 @@
 name: Package laws
+
 on:
   pull_request:
   push:
     branches: [main]
     tags: ['v*']
+  schedule:
+    - cron: '35 2 * * *'
   workflow_dispatch:
 
 permissions:
   contents: read
 
-jobs:
-  released-toolchain:
-    uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@main
-    with:
-      package-allow: '{".":"Net,Clock,Random,Tasks,Secret,Cred"}'
+concurrency:
+  group: laws-${{ github.ref }}
+  cancel-in-progress: true
 
+jobs:
   laws:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-github@c0d19bc1976d1e777f43f163c7fe201866ac9b8c # v0.4.4-pre
-      - name: Check the format, the package and its authority
-        run: |
-          hirsel fmt --check .
-          hirsel fetch . --locked
-          hirsel check . --frozen
-          hirsel audit . --frozen
-          hirsel pack . --frozen --output "$RUNNER_TEMP/s3.pack"
-      - name: Run the package laws
-        run: hirsel test . --locked --rerun --test-timeout 300 -j 2
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@main
+    with:
+      allow: '{".":"Net,Clock,Random,Tasks,Secret,Cred"}'
