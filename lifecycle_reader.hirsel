@@ -118,10 +118,12 @@ fn under_aws_suffix(host: String) -> bool {
 // https://docs.aws.amazon.com/AmazonS3/latest/userguide/VirtualHosting.html#VirtualHostingBackwardsCompatibility
 // (s3-<region> and the s3.amazonaws.com global endpoint),
 // https://docs.aws.amazon.com/AmazonS3/latest/userguide/transfer-acceleration-getting-started.html
-// (s3-accelerate, virtual-hosted only) and
+// (s3-accelerate, virtual-hosted only),
 // https://docs.amazonaws.cn/en_us/AmazonS3/latest/userguide/VirtualHosting.html
-// (the amazonaws.com.cn partition). The host is the configured endpoint's;
-// virtual-hosted style prepends "<bucket>.".
+// (the amazonaws.com.cn partition) and the S3 entries of AWS's published
+// endpoint data, botocore/data/endpoints.json at
+// https://github.com/boto/botocore/blob/eafc5e206d781347b74210db3059608ca0e8a284/botocore/data/endpoints.json
+// (s3.dualstack.<region>.amazonaws.com.cn and s3-external-1 in us-east-1).
 fn aws_service_host(host: String, aws_region: String, style: s3.Style) -> bool {
     if !aws_region_name(aws_region) {
         return false
@@ -136,14 +138,14 @@ fn aws_service_host(host: String, aws_region: String, style: s3.Style) -> bool {
         return false
     }
     let label = string.slice(host, 0, string.byte_len(host) - string.byte_len(suffix))
-    if !china && label == "s3" {
+    if !china && (label == "s3" || label == "s3-external-1") {
         return aws_region == "us-east-1"
     }
     if !china && (label == "s3-accelerate" || label == "s3-accelerate.dualstack") {
         return style == Virtual
     }
     let forms: List[String] = if china {
-        ["s3.", "s3-"]
+        ["s3.", "s3-", "s3.dualstack."]
     } else {
         ["s3.", "s3-", "s3.dualstack.", "s3-fips.", "s3-fips.dualstack."]
     }
@@ -156,27 +158,34 @@ fn aws_service_host(host: String, aws_region: String, style: s3.Style) -> bool {
     false
 }
 
-// The one AWS-endpoint rule. Every endpoint is HTTPS with a host name. A
-// host under an AWS suffix is AWS only in an exact lowercase form from the
-// grammar without an explicit port; any other host there is refused rather
-// than treated as non-AWS.
-fn endpoint_class(bucket: s3.Bucket) -> EndpointClass {
-    let Ok(parsed) = std.uri.parse(bucket.endpoint) else {
+// The one AWS-endpoint rule, applied to the host the reader connects to:
+// `server` is the one endpoint `s3.endpoint` derives for both the request and
+// this rule, so they cannot disagree. Every endpoint is HTTPS. A connected
+// host under an AWS suffix is AWS only when it is exactly a service host from
+// the grammar (path style) or `<bucket>.` and a service host (virtual-hosted
+// style), with no explicit port; any other host there, such as one a dotted
+// bucket and a non-AWS endpoint spell together, is refused rather than
+// treated as non-AWS.
+fn endpoint_class(server: s3.Endpoint, bucket: s3.Bucket) -> EndpointClass {
+    if !server.secure {
         return Refused
     }
-    let Some(scheme) = parsed.scheme else {
+    if !under_aws_suffix(server.name) {
+        return Other
+    }
+    if server.authority != server.name {
         return Refused
     }
-    let Some(Name(span)) = parsed.host else {
-        return Refused
+    let mut at = 0u64
+    if bucket.style == Virtual {
+        at = string.byte_len(bucket.bucket) + 1
+        if string.byte_len(server.name) <= at || !string.starts_with(server.name, bucket.bucket) ||
+            string.as_bytes(server.name)[at - 1] != b'.' {
+            return Refused
+        }
     }
-    if string.slice(bucket.endpoint, scheme.start, scheme.end) != "https" {
-        return Refused
-    }
-    let host = string.from(string.slice(bucket.endpoint, span.start, span.end))
-    if !under_aws_suffix(host) {
-        Other
-    } else if parsed.port == None && aws_service_host(host, bucket.aws_region, bucket.style) {
+    let service = string.from(string.slice(server.name, at, string.byte_len(server.name)))
+    if aws_service_host(service, bucket.aws_region, bucket.style) {
         Aws
     } else {
         Refused
@@ -201,8 +210,11 @@ pkg fn bind(n: Net, clock: Clock, take bucket: s3.Bucket, take credentials: cred
     if !valid_bucket(bucket.bucket) {
         return Error(UnsupportedBinding)
     }
+    let Ok(take server) = s3.endpoint(bucket, System) else {
+        return Error(UnsupportedBinding)
+    }
     // The expected-owner header is an AWS contract: required there, refused elsewhere.
-    match endpoint_class(bucket) {
+    match endpoint_class(server, bucket) {
         Refused => return Error(UnsupportedBinding),
         Aws => match expected_owner {
             None => return Error(MissingOwner),
@@ -212,9 +224,6 @@ pkg fn bind(n: Net, clock: Clock, take bucket: s3.Bucket, take credentials: cred
         Other => if expected_owner != None {
             return Error(UnexpectedOwner)
         },
-    }
-    let Ok(take server) = s3.endpoint(bucket, System) else {
-        return Error(UnsupportedBinding)
     }
     let path = s3.request_path(bucket, "", true)
     let s3.Bucket(aws_region: take aws_region, bucket: take name, ..) = take bucket

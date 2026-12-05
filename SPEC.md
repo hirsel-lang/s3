@@ -246,15 +246,20 @@ sent as a signed `x-amz-expected-bucket-owner` header; `None` returns
 endpoint the header has no defined meaning, so `Some` returns
 `UnexpectedOwner` rather than dropping the owner. An endpoint that is not
 HTTPS, or a host under an AWS suffix in no recognised form, returns
-`UnsupportedBinding`.
+`UnsupportedBinding`. The rule classifies the host the reader connects to,
+derived once for both the rule and the connection: `<bucket>.<endpoint
+host>` in virtual-hosted style and the endpoint host in path style.
 
 #### AWS endpoints
 
-The endpoint is AWS exactly when its host is one of these service hosts,
-written in lowercase with no trailing dot and no explicit port, where
-`<region>` is the bucket's `aws_region` (lowercase letters, digits and `-`,
-1 to 32 bytes, starting and ending with a letter or digit). Virtual-hosted
-style sends `<bucket>.<host>`; path style sends `<host>` and `/<bucket>/`.
+The endpoint is AWS exactly when the connected host is one of these service
+hosts in path style, or `<bucket>.` followed by one of them in
+virtual-hosted style, written in lowercase with no trailing dot and no
+explicit port, where `<bucket>` is the bucket's name and `<region>` is its
+`aws_region` (lowercase letters, digits and `-`, 1 to 32 bytes, starting and
+ending with a letter or digit). An empty port (`host:`) is the default port
+([RFC 3986 §6.2.3](https://www.rfc-editor.org/rfc/rfc3986#section-6.2.3)),
+not an explicit one.
 
 | Service host | Regions | Style | Source |
 | --- | --- | --- | --- |
@@ -264,14 +269,19 @@ style sends `<bucket>.<host>`; path style sends `<host>` and `/<bucket>/`.
 | `s3-fips.dualstack.<region>.amazonaws.com` | not `cn-*` | both | [S3 endpoints](https://docs.aws.amazon.com/general/latest/gr/s3.html) |
 | `s3-<region>.amazonaws.com` | not `cn-*` | both | [Legacy endpoints](https://docs.aws.amazon.com/AmazonS3/latest/userguide/VirtualHosting.html#s3-dash-region) |
 | `s3.amazonaws.com` | `us-east-1` only | both | [Legacy global endpoint](https://docs.aws.amazon.com/AmazonS3/latest/userguide/VirtualHosting.html#deprecated-global-endpoint) |
+| `s3-external-1.amazonaws.com` | `us-east-1` only | both | [AWS endpoint data](https://github.com/boto/botocore/blob/eafc5e206d781347b74210db3059608ca0e8a284/botocore/data/endpoints.json) |
 | `s3-accelerate.amazonaws.com` | not `cn-*` | virtual only | [Transfer Acceleration](https://docs.aws.amazon.com/AmazonS3/latest/userguide/transfer-acceleration-getting-started.html) |
 | `s3-accelerate.dualstack.amazonaws.com` | not `cn-*` | virtual only | [Transfer Acceleration](https://docs.aws.amazon.com/AmazonS3/latest/userguide/transfer-acceleration-getting-started.html) |
 | `s3.<region>.amazonaws.com.cn` | `cn-*` | both | [China virtual hosting](https://docs.amazonaws.cn/en_us/AmazonS3/latest/userguide/VirtualHosting.html) |
 | `s3-<region>.amazonaws.com.cn` | `cn-*` | both | [China virtual hosting](https://docs.amazonaws.cn/en_us/AmazonS3/latest/userguide/VirtualHosting.html) |
+| `s3.dualstack.<region>.amazonaws.com.cn` | `cn-*` | both | [AWS endpoint data](https://github.com/boto/botocore/blob/eafc5e206d781347b74210db3059608ca0e8a284/botocore/data/endpoints.json) |
 
-The rule fails closed. A host that equals or ends in `.amazonaws.com` or
-`.amazonaws.com.cn`, compared without case and ignoring trailing dots, and
-is not exactly a row above is refused with `UnsupportedBinding`. That covers
+The rule fails closed. A connected host that equals or ends in
+`.amazonaws.com` or `.amazonaws.com.cn`, compared without case and ignoring
+trailing dots, and is not exactly a row above (after `<bucket>.` in
+virtual-hosted style) is refused with `UnsupportedBinding`. So is one that a
+dotted bucket and a non-AWS endpoint host spell together, such as bucket
+`s3.us-east-1.amazonaws` on endpoint `https://com`. That covers
 uppercase or trailing-dot spellings, an explicit port, a region that differs
 from `aws_region` or from the partition, the global endpoint outside
 `us-east-1`, path-style acceleration, FIPS or acceleration in China, access
@@ -542,13 +552,19 @@ and stays registered until it is dropped. While one is registered, `finish`
 fails at once with `s3.bucket.finish: a client started on this bucket is still
 open; drop it first` instead of waiting on a server and clock the client keeps
 alive. `s3.sim.register_client` and `s3.sim.clients_open` give the same
-registration to any `s3.sim.start_service` endpoint.
+registration to any `s3.sim.start_service` endpoint. The driver makes the
+server's port and holds it until `finish` has joined the server, so a
+server that failed has only sealed its port. `finish` then fails with
+`s3.bucket.finish: the bucket's server failed: ` and the server's primary
+cause as `std.task.causes_text` renders it, and likewise with `clock driver
+failed: ` for a failed driver (`s3.bucket.TASK_FAILED` is the common prefix).
 
 The driver steps the world whenever a virtual timer is due. When none is due,
 it checks for the stop and otherwise waits one real millisecond on `real`, so
 clients that also wait on real disks keep making progress. After the stop it
 keeps stepping until no virtual timer is left, so clients the law dropped can
-finish their backoff and the server can end.
+finish their backoff and the server can end, and then waits for `finish` to
+release it.
 
 `serve(tasks, time, take spec)` serves the same bucket on a virtual clock the
 caller already drives, for a second bucket in another law's world or a world

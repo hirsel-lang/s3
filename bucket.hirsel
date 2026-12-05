@@ -31,11 +31,22 @@ pub type Spec {
     server_bytes: u64
 }
 
+// The server's provider queue.
+const QUEUE_BYTES: u64 = 1048576
+
 type Driver: send {
     seed: u64,
-    ready: Sender[Clock],
+    ready: Sender[Ready],
     stop: Receiver[()],
     real: Clock
+}
+
+// What the driver hands `start`: the world's clock, and the server's port,
+// made in the driver so its room stays with a task that outlives the server.
+type Ready: send {
+    time: Clock,
+    network: Net,
+    port: Served[NetOp]
 }
 
 pub fn spec(seed: u64) -> Spec noalloc {
@@ -46,19 +57,26 @@ pub fn spec(seed: u64) -> Spec noalloc {
 // Starts the virtual world, its clock driver and the bucket. `finish` stops
 // all three once every client started on the bucket's endpoint is dropped.
 pub fn start(tasks: Tasks, real: Clock, take s: Spec) -> Bucket waits {
-    let (ready, wait_ready): (Sender[Clock], Receiver[Clock]) = channel.new(1u64)
+    let (ready, wait_ready): (Sender[Ready], Receiver[Ready]) = channel.new(1u64)
     let (stop, stopping): (Sender[()], Receiver[()]) = channel.new(1u64)
-    let driver = task.spawn(tasks, bytes 65536,
+    let driver = task.spawn(tasks, bytes 65536 + QUEUE_BYTES,
         Driver(seed: s.seed, ready: take ready, stop: take stopping, real), drive)
-    let time = result.unwrap(channel.receive(wait_ready))
-    let (endpoint, take server) = serve(tasks, time, take s)
-    Bucket(network: sim.endpoint_network(endpoint), endpoint, time, server: take server,
-        driver: take driver, stop: take stop)
+    let Ready(time, network, port: take port) = result.unwrap(channel.receive(wait_ready))
+    let (take config, take plan, server_bytes) = server_setup(take s)
+    let (endpoint, take server) = sim.start_service_on(tasks, network, take port, take config,
+        take plan, time, server_bytes)
+    Bucket(network, endpoint, time, server: take server, driver: take driver, stop: take stop)
 }
 
 // Serves the bucket on a clock the caller already drives: a second bucket in
 // another law's world, or a world the law pauses itself.
 pub fn serve(tasks: Tasks, time: Clock, take s: Spec) -> (sim.Endpoint, Task[sim.Report]) waits {
+    let (take config, take plan, server_bytes) = server_setup(take s)
+    sim.start_service(tasks, take config, take plan, time, QUEUE_BYTES, server_bytes)
+}
+
+// The server's configuration, plan and memory for a spec.
+fn server_setup(take s: Spec) -> (sim.Config, std.sim.world.Plan, u64) {
     let Spec(cut, faults: take faults, holds: take holds, plan: take plan, latency_ns, max_body,
         server_bytes, ..) = take s
     let address = Addr(ip: V4(127, 0, 0, 1), port: 8080)
@@ -78,34 +96,63 @@ pub fn serve(tasks: Tasks, time: Clock, take s: Spec) -> (sim.Endpoint, Task[sim
         credential: string.from("AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request"),
         signing_key: take verify, faults: take faults, holds: take holds, exists_status: 412,
         fragment_bytes: 4096, max_body)
-    sim.start_service(tasks, take config, take plan, time, 1048576, server_bytes)
+    (take config, take plan, server_bytes)
 }
+
+/// How `finish` fails when the bucket's server or clock driver failed: this
+/// text, then `server failed: ` or `clock driver failed: `, then the task's
+/// primary cause as `std.task.causes_text` renders it.
+pub const TASK_FAILED: String = "s3.bucket.finish: the bucket's "
 
 // Stops the clock driver and the bucket, and answers what the bucket saw.
 // The bucket does not own its clients, so it cannot stop them: while a
 // client started on its endpoint is open, the server and the clock it keeps
 // alive could never end, and `finish` fails at once instead of waiting.
+// The driver holds the server's port, so a server that failed has only
+// sealed it: the client query answers `Reset`, and joining the server
+// reports the server's own failure.
 pub fn finish(take b: Bucket) -> sim.Report waits {
-    if result.unwrap(sim.clients_open(b.endpoint)) {
-        fail(OPEN_CLIENT)
+    let Bucket(endpoint, server: take server, driver: take driver, stop: take stop, ..) = take b
+    match sim.clients_open(endpoint) {
+        Ok(false) | Error(Reset) => (),
+        Ok(true) => fail(OPEN_CLIENT),
+        Error(_) => fail("s3.bucket.finish: the bucket's server did not answer the client query"),
     }
-    let Bucket(server: take server, driver: take driver, stop: take stop, ..) = take b
-    result.unwrap(channel.send(stop, ()))
-    let report = result.unwrap(task.join(take server))
-    result.unwrap(task.join(take driver))
+    let _ = channel.send(stop, ())
+    let report = joined("server", task.join(take server))
+    // Releases the driver, which held the server's port until the server ended.
+    let _ = take stop
+    joined("clock driver", task.join(take driver))
     take report
+}
+
+// Hirsel gap: a joiner cannot re-raise a child's cause chain, so the child's
+// primary cause is carried in a `Fail` message.
+fn joined[R: send](what: String, take r: Result[R, JoinError]) -> R {
+    match take r {
+        Ok(take value) => take value,
+        Error(Failed(causes) | Cancelled(causes)) => {
+            let mut message = string.from(TASK_FAILED)
+            string.push(mut message, what)
+            string.push(mut message, " failed: ")
+            string.push(mut message, std.task.causes_text(causes))
+            fail(take message)
+        },
+    }
 }
 
 // Advances virtual time until the law stops it and no virtual timer is
 // left. `clock.idle` also answers None while a client waits on its real
 // disk, so before the stop None means only that the driver waits a real
 // millisecond and asks again. After the stop, clients the law dropped may
-// still be backing off on virtual time; the driver ends only once they are
-// done, since a frozen clock would keep their tasks, and so the server, alive.
+// still be backing off on virtual time; the driver stops stepping only once
+// they are done, since a frozen clock would keep their tasks, and so the
+// server, alive. It then holds the server's port until `finish` releases it.
 fn drive(take input: Driver) waits {
     let Driver(seed, ready: take ready, stop: take stop, real) = take input
     let (initial, time) = std.sim.world.new(seed, 0, 1369353600000)
-    let _ = channel.try_send(ready, time)
+    let (network, take port) = provide.net(bytes QUEUE_BYTES)
+    let _ = channel.try_send(ready, Ready(time, network, port: take port))
     let _ = take ready
     let mut world = take initial
     // Unbounded: drives the simulated world until the law stops it.
@@ -114,6 +161,8 @@ fn drive(take input: Driver) waits {
             continue
         }
         if let Ok(()) = channel.try_receive(stop) {
+            // Keep the server's port until `finish` has joined the server.
+            let _ = channel.receive(stop)
             return
         }
         host.sleep_until(real, clock.deadline_after_ms(host.mono_ns(real), 1))

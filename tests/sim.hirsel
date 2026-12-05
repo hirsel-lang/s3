@@ -1218,8 +1218,7 @@ fn finish_with_client(take input: OpenFinish) -> u64 waits {
         ""), style: Virtual)
     let client = result.unwrap(s3.start_simulated(b.endpoint, tasks, take target,
         cred.from_secret("AKIAIOSFODNN7EXAMPLE", take root, ""), b.time, provide.random(31),
-        s3.LaneConfig(requested_lanes: 0, lane_bytes: 1048576),
-        host.mono_ns(b.time) + 1000000000))
+        s3.LaneConfig(requested_lanes: 0, lane_bytes: 1048576), host.mono_ns(b.time) + 1000000000))
     if dropped {
         let _ = take client
         return bucket.finish(take b).writes
@@ -1764,4 +1763,38 @@ fn fixed_source_put_cannot_commit_without_exact_eof(tasks: Tasks) -> Result[(), 
         }
     }
     Ok(())
+}
+
+fn finish_after_server_failed(take input: OpenFinish) -> u64 waits {
+    let OpenFinish(real, tasks, ..) = take input
+    let mut spec = bucket.spec(32)
+    // No room for the server's own state, so it fails once it starts serving.
+    spec.server_bytes = 0
+    let b = bucket.start(tasks, real, take spec)
+    bucket.finish(take b).writes
+}
+
+// S3-11: `finish` on a bucket whose server failed fails with the server's own
+// cause; it used to fail with `Bounds` from asking a failed server whether a
+// client was open.
+@test
+fn bucket_finish_reports_a_failed_server(clock: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    let down = task.spawn(tasks, bytes 67108864, OpenFinish(real: clock, tasks, dropped: true),
+        finish_after_server_failed)
+    let reported = match task.join(take down) {
+        Error(Failed(causes)) => {
+            let mut named = false
+            for cause in causes {
+                named = match cause.kind {
+                    Fail(text) => string.starts_with(text,
+                        "s3.bucket.finish: the bucket's server failed: Capacity: "),
+                    _ => false,
+                }
+                break
+            }
+            named
+        },
+        _ => false,
+    }
+    laws_support.holds(reported)
 }

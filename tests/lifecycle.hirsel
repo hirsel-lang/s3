@@ -477,14 +477,15 @@ fn lifecycle_reads_a_non_aws_endpoint_without_an_owner(tasks: Tasks) -> Result[(
     Ok(())
 }
 
-// What binding says about an endpoint: "aws" requires the owner, "other"
-// refuses it, and "refused" binds with neither.
-fn endpoint_class(n: Net, clock: Clock, endpoint: String, aws_region: String, style: s3.Style) ->
-    String {
-    let without = s3.open_lifecycle_reader(n, clock, bucket_at(endpoint, aws_region, style),
-        credentials(), None)
-    let with = s3.open_lifecycle_reader(n, clock, bucket_at(endpoint, aws_region, style),
-        credentials(), Some(string.from(OWNER)))
+// What binding says about a bucket on an endpoint: "aws" requires the
+// owner, "other" refuses it, and "refused" binds with neither.
+fn endpoint_class(n: Net, clock: Clock, endpoint: String, name: String, aws_region: String,
+    style: s3.Style) -> String {
+    let mut target = bucket_at(endpoint, aws_region, style)
+    target.bucket = string.from(name)
+    let without = s3.open_lifecycle_reader(n, clock, clone(target), credentials(), None)
+    let with = s3.open_lifecycle_reader(n, clock, take target, credentials(),
+        Some(string.from(OWNER)))
     match (without, with) {
         (Error(MissingOwner), Ok(_)) => "aws",
         (Ok(_), Error(UnexpectedOwner)) => "other",
@@ -510,11 +511,14 @@ fn lifecycle_classifies_endpoints_by_the_aws_grammar(clock: Clock) -> Result[(),
         ("https://s3-accelerate.dualstack.amazonaws.com", "eu-central-1", Virtual, "aws"),
         ("https://s3.cn-north-1.amazonaws.com.cn", "cn-north-1", Path, "aws"),
         ("https://s3-cn-northwest-1.amazonaws.com.cn", "cn-northwest-1", Virtual, "aws"),
+        ("https://s3.dualstack.cn-north-1.amazonaws.com.cn", "cn-north-1", Virtual, "aws"),
+        ("https://s3-external-1.amazonaws.com", "us-east-1", Path, "aws"),
         ("https://s3.amazonaws.com", "eu-west-1", Path, "refused"),
         ("https://s3.us-west-2.amazonaws.com", "us-east-1", Path, "refused"),
         ("https://S3.US-EAST-1.AMAZONAWS.COM", "us-east-1", Path, "refused"),
         ("https://s3.us-east-1.amazonaws.com.", "us-east-1", Path, "refused"),
         ("https://s3.us-east-1.amazonaws.com:443", "us-east-1", Path, "refused"),
+        ("https://s3.us-east-1.amazonaws.com:", "us-east-1", Path, "aws"),
         ("http://s3.us-east-1.amazonaws.com", "us-east-1", Path, "refused"),
         ("https://s3-accelerate.amazonaws.com", "us-east-1", Path, "refused"),
         ("https://s3.cn-north-1.amazonaws.com", "cn-north-1", Path, "refused"),
@@ -532,9 +536,31 @@ fn lifecycle_classifies_endpoints_by_the_aws_grammar(clock: Clock) -> Result[(),
         ("http://s3.fr-par.scw.cloud", "fr-par", Path, "refused"),
     ]
     for (endpoint, aws_region, style, expected) in cases {
-        let actual = endpoint_class(n, clock, endpoint, aws_region, style)
+        let actual = endpoint_class(n, clock, endpoint, "enrolled-bucket", aws_region, style)
         if actual != expected {
             fail("\(endpoint) \(aws_region) classified \(actual), not \(expected)")
+        }
+    }
+    Ok(())
+}
+
+// The rule classifies the host the reader connects to: in virtual-hosted
+// style the bucket and the endpoint host together, which a dotted bucket can
+// make an AWS host from a non-AWS endpoint, or the reverse.
+@test
+fn lifecycle_classifies_the_host_it_connects_to(clock: Clock) -> Result[(), ()] {
+    let (n, _port) = provide.net(bytes 65536)
+    let cases: List[(String, String, String, s3.Style, String)] = [
+        ("https://com", "s3.us-east-1.amazonaws", "us-east-1", Virtual, "refused"),
+        ("https://com", "enrolled-bucket.s3.us-east-1.amazonaws", "us-east-1", Virtual, "refused"),
+        ("https://cn", "s3.cn-north-1.amazonaws.com", "cn-north-1", Virtual, "refused"),
+        ("https://com", "s3.us-east-1.amazonaws", "us-east-1", Path, "other"),
+        ("https://s3.us-east-1.amazonaws.com", "logs.example.com", "us-east-1", Virtual, "aws"),
+    ]
+    for (endpoint, name, aws_region, style, expected) in cases {
+        let actual = endpoint_class(n, clock, endpoint, name, aws_region, style)
+        if actual != expected {
+            fail("\(name) on \(endpoint) classified \(actual), not \(expected)")
         }
     }
     Ok(())

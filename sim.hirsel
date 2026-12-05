@@ -229,6 +229,32 @@ fn endpoint_service(take service: Service) -> Report waits {
     serve(tasks, network, config, mut plan, clock, take port)
 }
 
+type PortService: send {
+    tasks: Tasks,
+    network: Net,
+    port: Served[NetOp],
+    config: Config,
+    plan: std.sim.world.Plan,
+    clock: Clock
+}
+
+fn port_service(take service: PortService) -> Report waits {
+    let PortService(tasks, network, port: take port, config: take config, plan: take initial,
+        clock) = take service
+    let mut plan = take initial
+    serve(tasks, network, config, mut plan, clock, take port)
+}
+
+// Starts the simulator on a port its caller made and outlives. The port's
+// room stays with the caller's limit (MEM-24), so a service that fails only
+// seals the port: calls on it answer `Reset` rather than fail with `Bounds`.
+pkg fn start_service_on(tasks: Tasks, network: Net, take port: Served[NetOp], take config: Config,
+    take plan: std.sim.world.Plan, clock: Clock, service_bytes: u64) -> (Endpoint, Task[Report]) {
+    let service = PortService(tasks, network, port: take port, config: take config, plan: take plan,
+        clock)
+    (Endpoint(network), task.spawn(tasks, bytes service_bytes, take service, port_service))
+}
+
 /// Starts the simulator with exclusive ownership of its provider port.
 /// The port is created inside the service task, so its room is refunded when
 /// the service task ends (MEM-24).
@@ -1325,8 +1351,8 @@ fn watch(call: Call[NetOp], size: u64) -> Option[(RequestKey, u64)] {
     Some((RequestKey(method: string.from(method), key: string.from(key)), nth))
 }
 
-fn control(mut schedule: Schedule, mut clients: List[u64], mut next_client: u64,
-    mut port: Served[NetOp], take call: Call[NetOp], root: u64, path: u64) waits {
+fn control(mut schedule: Schedule, mut clients: List[u64], mut next_client: u64, mut port: Served[
+    NetOp], take call: Call[NetOp], root: u64, path: u64) waits {
     match read_control(call, 1, path) {
         Some(value) if value == CLIENT_PATH => {
             if answer(mut port, take call, UnixSocket(next_client)) {
@@ -1546,8 +1572,8 @@ pub fn serve(tasks: Tasks, network: Net, n: Config, mut plan: std.sim.world.Plan
                 match sim_node.command(mut nodes, mut severs, call, root, path) {
                     Some(applied) => sever(n, mut schedule, mut bucket, mut peers, mut port,
                         take call, applied, severs, clock, mut withdrawn),
-                    None => control(mut schedule, mut clients, mut next_client, mut port,
-                        take call, root, path),
+                    None => control(mut schedule, mut clients, mut next_client, mut port, take call,
+                        root, path),
                 }
             },
             Connect(addr: addr, ..) => {
