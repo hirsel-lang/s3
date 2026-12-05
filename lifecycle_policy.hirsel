@@ -303,7 +303,7 @@ fn rule(node: Element) -> Result[(bool, Rule), Reason] {
 
 pkg fn interpret(body: Bytes, protected: String) -> Result[List[Rule], Reason] {
     let root = lifecycle_xml.document(body)?
-    if root.name != "LifecycleConfiguration" || root.text != "" || list.len(root.children) == 0 {
+    if root.name != "LifecycleConfiguration" || root.text != "" {
         return Error(MalformedPolicy)
     }
     if list.len(root.children) > 1000 {

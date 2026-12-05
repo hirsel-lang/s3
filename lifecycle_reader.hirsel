@@ -7,12 +7,14 @@ pub opaque type Reader: send {
     path: String,
     aws_region: String,
     bucket: String,
-    owner: String,
+    owner: Option[String],
     credentials: cred.Credentials
 }
 
 pub type UnknownReason: send =
     UnsupportedBinding
+    | MissingOwner
+    | UnexpectedOwner
     | InvalidOwner
     | InvalidPrefix
     | ExpiredCredential
@@ -78,32 +80,107 @@ fn valid_bucket(bucket: String) -> bool {
         !string.ends_with(bucket, "--x-s3") && !string.ends_with(bucket, "--table-s3")
 }
 
-// Only endpoint forms with documented GetBucketLifecycleConfiguration ownership
-// and 404 semantics can produce evidence. TLS verifies the computed authority.
-fn aws_endpoint(bucket: s3.Bucket) -> bool {
-    let aws_region = string.as_bytes(bucket.aws_region)
-    let n = list.len(aws_region)
-    if n == 0 || n > 32 || !lower_alnum(aws_region[0]) || !lower_alnum(aws_region[n - 1]) {
+type EndpointClass = Aws | Other | Refused
+
+fn aws_region_name(aws_region: String) -> bool noalloc {
+    let b = string.as_bytes(aws_region)
+    let n = list.len(b)
+    if n == 0 || n > 32 || !lower_alnum(b[0]) || !lower_alnum(b[n - 1]) {
         return false
     }
-    for ch in aws_region {
+    for ch in b {
         if !lower_alnum(ch) && ch != b'-' {
             return false
         }
     }
-    let mut url = string.from("https://s3.")
-    string.push(mut url, bucket.aws_region)
-    string.push(mut url, if string.starts_with(bucket.aws_region, "cn-") {
+    true
+}
+
+fn ends_in_label(host: Bytes, end: u64, suffix: Bytes) -> bool {
+    let k = list.len(suffix)
+    end >= k && std.http1.equal_ascii(list.slice(host, end - k, end), suffix) && (end == k ||
+        host[end - k - 1] == b'.')
+}
+
+// Any host under an AWS DNS suffix, compared without case and trailing dots.
+fn under_aws_suffix(host: String) -> bool {
+    let b = string.as_bytes(host)
+    let mut end = list.len(b)
+    while end > 0 && b[end - 1] == b'.' {
+        end -= 1
+    }
+    ends_in_label(b, end, b"amazonaws.com") || ends_in_label(b, end, b"amazonaws.com.cn")
+}
+
+// The service-host grammar in SPEC.md "Lifecycle inspection", taken from
+// https://docs.aws.amazon.com/general/latest/gr/s3.html (regional, dual-stack
+// and FIPS forms),
+// https://docs.aws.amazon.com/AmazonS3/latest/userguide/VirtualHosting.html#VirtualHostingBackwardsCompatibility
+// (s3-<region> and the s3.amazonaws.com global endpoint),
+// https://docs.aws.amazon.com/AmazonS3/latest/userguide/transfer-acceleration-getting-started.html
+// (s3-accelerate, virtual-hosted only) and
+// https://docs.amazonaws.cn/en_us/AmazonS3/latest/userguide/VirtualHosting.html
+// (the amazonaws.com.cn partition). The host is the configured endpoint's;
+// virtual-hosted style prepends "<bucket>.".
+fn aws_service_host(host: String, aws_region: String, style: s3.Style) -> bool {
+    if !aws_region_name(aws_region) {
+        return false
+    }
+    let china = string.starts_with(aws_region, "cn-")
+    let suffix = if china {
         ".amazonaws.com.cn"
     } else {
         ".amazonaws.com"
-    })
-    let bare = if string.ends_with(bucket.endpoint, "/") {
-        string.slice(bucket.endpoint, 0, string.byte_len(bucket.endpoint) - 1)
-    } else {
-        view bucket.endpoint
     }
-    bare == url || (bucket.aws_region == "us-east-1" && bare == "https://s3.amazonaws.com")
+    if !string.ends_with(host, suffix) {
+        return false
+    }
+    let label = string.slice(host, 0, string.byte_len(host) - string.byte_len(suffix))
+    if !china && label == "s3" {
+        return aws_region == "us-east-1"
+    }
+    if !china && (label == "s3-accelerate" || label == "s3-accelerate.dualstack") {
+        return style == Virtual
+    }
+    let forms: List[String] = if china {
+        ["s3.", "s3-"]
+    } else {
+        ["s3.", "s3-", "s3.dualstack.", "s3-fips.", "s3-fips.dualstack."]
+    }
+    for form in forms {
+        if string.starts_with(label, form) && string.slice(label, string.byte_len(form),
+            string.byte_len(label)) == aws_region {
+            return true
+        }
+    }
+    false
+}
+
+// The one AWS-endpoint rule. Every endpoint is HTTPS with a host name. A
+// host under an AWS suffix is AWS only in an exact lowercase form from the
+// grammar without an explicit port; any other host there is refused rather
+// than treated as non-AWS.
+fn endpoint_class(bucket: s3.Bucket) -> EndpointClass {
+    let Ok(parsed) = std.uri.parse(bucket.endpoint) else {
+        return Refused
+    }
+    let Some(scheme) = parsed.scheme else {
+        return Refused
+    }
+    let Some(Name(span)) = parsed.host else {
+        return Refused
+    }
+    if string.slice(bucket.endpoint, scheme.start, scheme.end) != "https" {
+        return Refused
+    }
+    let host = string.from(string.slice(bucket.endpoint, span.start, span.end))
+    if !under_aws_suffix(host) {
+        Other
+    } else if parsed.port == None && aws_service_host(host, bucket.aws_region, bucket.style) {
+        Aws
+    } else {
+        Refused
+    }
 }
 
 fn valid_owner(owner: String) -> bool noalloc {
@@ -120,12 +197,21 @@ fn valid_owner(owner: String) -> bool noalloc {
 }
 
 pkg fn bind(n: Net, clock: Clock, take bucket: s3.Bucket, take credentials: cred.Credentials,
-    take expected_owner: String) -> Result[Reader, UnknownReason] {
-    if !valid_bucket(bucket.bucket) || !aws_endpoint(bucket) {
+    take expected_owner: Option[String]) -> Result[Reader, UnknownReason] {
+    if !valid_bucket(bucket.bucket) {
         return Error(UnsupportedBinding)
     }
-    if !valid_owner(expected_owner) {
-        return Error(InvalidOwner)
+    // The expected-owner header is an AWS contract: required there, refused elsewhere.
+    match endpoint_class(bucket) {
+        Refused => return Error(UnsupportedBinding),
+        Aws => match expected_owner {
+            None => return Error(MissingOwner),
+            Some(owner) if !valid_owner(owner) => return Error(InvalidOwner),
+            _ => (),
+        },
+        Other => if expected_owner != None {
+            return Error(UnexpectedOwner)
+        },
     }
     let Ok(take server) = s3.endpoint(bucket, System) else {
         return Error(UnsupportedBinding)
@@ -157,7 +243,9 @@ fn request(r: Reader) -> Result[std.http_client.Request, UnknownReason] {
     field(mut headers, "host", string.as_bytes(r.server.authority))
     field(mut headers, "x-amz-content-sha256", b"UNSIGNED-PAYLOAD")
     field(mut headers, "x-amz-date", timestamp)
-    field(mut headers, "x-amz-expected-bucket-owner", string.as_bytes(r.owner))
+    if let Some(owner) = r.owner {
+        field(mut headers, "x-amz-expected-bucket-owner", string.as_bytes(owner))
+    }
     if r.credentials.session_token != "" {
         field(mut headers, "x-amz-security-token", string.as_bytes(r.credentials.session_token))
     }

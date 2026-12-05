@@ -234,16 +234,49 @@ that made the write uncertain.
 ### Lifecycle inspection
 
 `open_lifecycle_reader(net, clock, bucket, credentials, expected_owner)`
-binds a read-only reader to a general-purpose AWS bucket and a 12-digit
-owner account ID. Grant its dedicated credentials only
-`s3:GetLifecycleConfiguration` on that bucket. Use scoped Net and an HTTPS
-regional `s3.<region>.amazonaws.com` or China
-`s3.<region>.amazonaws.com.cn` service endpoint. The original
-`s3.amazonaws.com` endpoint is supported in `us-east-1`. The reader uses
-system TLS verification, the configured addressing style, and a signed
-`x-amz-expected-bucket-owner` header. Other endpoints return
-`UnsupportedBinding` until the package supports their ownership and
-absence contracts.
+binds a read-only reader to a general-purpose bucket on any S3 endpoint.
+Grant its dedicated credentials only `s3:GetLifecycleConfiguration` on that
+bucket. Use scoped Net and an HTTPS endpoint with a host name. The reader uses
+system TLS verification and the configured addressing style. There is one
+code path: the endpoint decides only whether the expected owner is sent.
+
+On an AWS endpoint, `expected_owner` must be `Some` 12-digit account ID,
+sent as a signed `x-amz-expected-bucket-owner` header; `None` returns
+`MissingOwner` and a malformed ID returns `InvalidOwner`. On any other
+endpoint the header has no defined meaning, so `Some` returns
+`UnexpectedOwner` rather than dropping the owner. An endpoint that is not
+HTTPS, or a host under an AWS suffix in no recognised form, returns
+`UnsupportedBinding`.
+
+#### AWS endpoints
+
+The endpoint is AWS exactly when its host is one of these service hosts,
+written in lowercase with no trailing dot and no explicit port, where
+`<region>` is the bucket's `aws_region` (lowercase letters, digits and `-`,
+1 to 32 bytes, starting and ending with a letter or digit). Virtual-hosted
+style sends `<bucket>.<host>`; path style sends `<host>` and `/<bucket>/`.
+
+| Service host | Regions | Style | Source |
+| --- | --- | --- | --- |
+| `s3.<region>.amazonaws.com` | not `cn-*` | both | [S3 endpoints](https://docs.aws.amazon.com/general/latest/gr/s3.html) |
+| `s3.dualstack.<region>.amazonaws.com` | not `cn-*` | both | [S3 endpoints](https://docs.aws.amazon.com/general/latest/gr/s3.html) |
+| `s3-fips.<region>.amazonaws.com` | not `cn-*` | both | [S3 endpoints](https://docs.aws.amazon.com/general/latest/gr/s3.html) |
+| `s3-fips.dualstack.<region>.amazonaws.com` | not `cn-*` | both | [S3 endpoints](https://docs.aws.amazon.com/general/latest/gr/s3.html) |
+| `s3-<region>.amazonaws.com` | not `cn-*` | both | [Legacy endpoints](https://docs.aws.amazon.com/AmazonS3/latest/userguide/VirtualHosting.html#s3-dash-region) |
+| `s3.amazonaws.com` | `us-east-1` only | both | [Legacy global endpoint](https://docs.aws.amazon.com/AmazonS3/latest/userguide/VirtualHosting.html#deprecated-global-endpoint) |
+| `s3-accelerate.amazonaws.com` | not `cn-*` | virtual only | [Transfer Acceleration](https://docs.aws.amazon.com/AmazonS3/latest/userguide/transfer-acceleration-getting-started.html) |
+| `s3-accelerate.dualstack.amazonaws.com` | not `cn-*` | virtual only | [Transfer Acceleration](https://docs.aws.amazon.com/AmazonS3/latest/userguide/transfer-acceleration-getting-started.html) |
+| `s3.<region>.amazonaws.com.cn` | `cn-*` | both | [China virtual hosting](https://docs.amazonaws.cn/en_us/AmazonS3/latest/userguide/VirtualHosting.html) |
+| `s3-<region>.amazonaws.com.cn` | `cn-*` | both | [China virtual hosting](https://docs.amazonaws.cn/en_us/AmazonS3/latest/userguide/VirtualHosting.html) |
+
+The rule fails closed. A host that equals or ends in `.amazonaws.com` or
+`.amazonaws.com.cn`, compared without case and ignoring trailing dots, and
+is not exactly a row above is refused with `UnsupportedBinding`. That covers
+uppercase or trailing-dot spellings, an explicit port, a region that differs
+from `aws_region` or from the partition, the global endpoint outside
+`us-east-1`, path-style acceleration, FIPS or acceleration in China, access
+point, control and VPC endpoint hosts, and a bucket already in the
+configured host. Every other host is a non-AWS endpoint.
 
 `inspect_lifecycle(mut reader, prefix, deadline_ns)` reads
 [GetBucketLifecycleConfiguration](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketLifecycleConfiguration.html)
@@ -254,7 +287,9 @@ follows no redirects and has no write operation.
 
 `VerifiedNoMatch` requires either a complete configuration with no
 potentially matching enabled rule or a bound 404 with the structured code
-`NoSuchLifecycleConfiguration`. For matching, literal ancestor, equal and
+`NoSuchLifecycleConfiguration`. A bucket with no lifecycle reads as no rules
+whether the endpoint answers that 404, with `Absent` evidence, or a 200 with
+an empty `<LifecycleConfiguration/>`, with its `Configured` digest. For matching, literal ancestor, equal and
 descendant prefixes overlap. Tag and size predicates cannot exclude future
 objects. `Matching` reports the overlapping rule IDs, decoded prefixes
 and action facts. Current expiration and transition, noncurrent expiration

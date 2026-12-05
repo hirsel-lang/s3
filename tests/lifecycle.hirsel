@@ -1,7 +1,3 @@
-const HOST: String = "s3.us-east-1.amazonaws.com"
-
-const VIRTUAL_HOST: String = "enrolled-bucket.s3.us-east-1.amazonaws.com"
-
 const OWNER: String = "123456789012"
 
 const TERM: String = "archive/a&b/"
@@ -40,21 +36,59 @@ fn credentials() -> cred.Credentials {
         result.unwrap(secret.seal(string.into_bytes(string.from(key)), "kdf")), "inspection-token")
 }
 
-fn bucket(style: s3.Style) -> s3.Bucket {
-    s3.Bucket(endpoint: "https://s3.us-east-1.amazonaws.com", aws_region: "us-east-1",
+fn bucket_at(endpoint: String, aws_region: String, style: s3.Style) -> s3.Bucket {
+    s3.Bucket(endpoint: string.from(endpoint), aws_region: string.from(aws_region),
         bucket: "enrolled-bucket", prefix: "writer-only/", style)
+}
+
+fn bucket(style: s3.Style) -> s3.Bucket {
+    bucket_at("https://s3.us-east-1.amazonaws.com", "us-east-1", style)
+}
+
+// One served endpoint: the request host and target the reader must send, the
+// SigV4 key scope the fixture verifies, and the bucket's owner on AWS (None
+// off AWS, where any owner header fails the fixture).
+type Site: send {
+    bucket: s3.Bucket,
+    hostname: String,
+    target: String,
+    scope: String,
+    // The signing key for 20130524/<region>/s3/aws4_request derived from AWS's
+    // example secret by HMAC-SHA256 outside this package.
+    key: Inline[u8, 32],
+    owner: Option[String]
+}
+
+fn aws(style: s3.Style) -> Site {
+    let key: Inline[u8, 32] = [219, 184, 147, 172, 192, 16, 150, 73, 24, 241, 253, 67, 58, 221, 135,
+        199, 14, 139, 13, 182, 190, 48, 193, 251, 234, 254, 250, 94, 198, 186, 131, 120]
+    let (hostname, target) = if style == Path {
+        ("s3.us-east-1.amazonaws.com", "/enrolled-bucket/?lifecycle=")
+    } else {
+        ("enrolled-bucket.s3.us-east-1.amazonaws.com", "/?lifecycle=")
+    }
+    Site(bucket: bucket(style), hostname: string.from(hostname), target: string.from(target),
+        scope: "AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request", key,
+        owner: Some(string.from(OWNER)))
+}
+
+fn scaleway() -> Site {
+    let key: Inline[u8, 32] = [228, 172, 139, 92, 19, 57, 51, 47, 6, 120, 95, 232, 212, 129, 219,
+        138, 47, 76, 47, 37, 48, 218, 39, 226, 214, 249, 86, 5, 15, 111, 74, 232]
+    Site(bucket: bucket_at("https://s3.fr-par.scw.cloud", "fr-par", Virtual),
+        hostname: "enrolled-bucket.s3.fr-par.scw.cloud", target: "/?lifecycle=",
+        scope: "AKIAIOSFODNN7EXAMPLE/20130524/fr-par/s3/aws4_request", key, owner: None)
 }
 
 type PeerJob: send {
     listener: Listener,
     clock: Clock,
     replies: List[String],
-    hostname: String,
-    target: String
+    site: Site
 }
 
-fn authenticated_owner(mut input: ReadHalf, until: Until, destination: String, path: String,
-    verifier: Secret) -> String waits {
+fn authenticated_owner(mut input: ReadHalf, until: Until, site: Site, verifier: Secret) -> Option[
+    String] waits {
     let mut wire: Bytes = list.with_capacity(4096)
     let mut head = std.http1.head()
     loop {
@@ -78,21 +112,28 @@ fn authenticated_owner(mut input: ReadHalf, until: Until, destination: String, p
     let target = option.unwrap(
         string.view_utf8(list.slice(wire, head.target.start, head.target.end)))
     assert(method == "GET")
-    assert(target == path)
+    assert(target == site.target)
     let fields = option.unwrap(sim_wire.parse_headers(wire, head))
-    assert(option.unwrap(map.get(fields, "host")) == destination)
+    assert(option.unwrap(map.get(fields, "host")) == site.hostname)
     assert(option.unwrap(map.get(fields, "x-amz-security-token")) == "inspection-token")
     assert(sim_wire.body_length(fields) == Some(0))
-    let owner = option.unwrap(map.get(fields, "x-amz-expected-bucket-owner"))
+    let owner = map.get(fields, "x-amz-expected-bucket-owner")
     let authorization = option.unwrap(map.get(fields, "authorization"))
-    if !string.contains(authorization, ";x-amz-expected-bucket-owner;") {
+    let signed = string.contains(authorization, ";x-amz-expected-bucket-owner;")
+    if site.owner == None && (owner != None || string.contains(authorization,
+        "x-amz-expected-bucket-owner")) {
+        fail("an expected bucket owner reached a non-AWS endpoint")
+    }
+    if site.owner != None && (owner == None || !signed) {
         fail("expected bucket owner was not signed")
     }
     let request = sim_wire.WireRequest(method: string.from(method),
         target: option.unwrap(sim_wire.parse_target(target)), fields: clone(fields))
-    assert(sim_wire.authenticated("AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request",
-        verifier, request, target, b""))
-    clone(owner)
+    assert(sim_wire.authenticated(site.scope, verifier, request, target, b""))
+    match owner {
+        Some(value) => Some(clone(value)),
+        None => None,
+    }
 }
 
 fn reply(status: String, body: String, header: String, missing: u64) -> String {
@@ -108,14 +149,10 @@ fn reply(status: String, body: String, header: String, missing: u64) -> String {
 }
 
 fn peer(take job: PeerJob) waits {
-    let PeerJob(listener: take listener, clock, replies: take replies, hostname: take hostname,
-        target: take target) = take job
+    let PeerJob(listener: take listener, clock, replies: take replies, site: take site) = take job
     let mut incoming = take listener
-    // AWS's example secret derived for 20130524/us-east-1/s3/aws4_request.
-    let digest: Inline[u8, 32] = [219, 184, 147, 172, 192, 16, 150, 73, 24, 241, 253, 67, 58, 221,
-        135, 199, 14, 139, 13, 182, 190, 48, 193, 251, 234, 254, 250, 94, 198, 186, 131, 120]
     let mut key: Bytes = list.with_capacity(32)
-    let _ = bytebuf.append_inline(mut key, digest, 0, 32)
+    let _ = bytebuf.append_inline(mut key, site.key, 0, 32)
     let verifier = result.unwrap(secret.seal(take key, "verify"))
     for i in 0u64 .. list.len(replies) {
         let wire = replies[i]
@@ -126,8 +163,8 @@ fn peer(take job: PeerJob) waits {
         let (take rx, take tx) = net.split(take socket)
         let mut input = take rx
         let mut output = take tx
-        let owner = authenticated_owner(mut input, until, hostname, target, verifier)
-        let response = if owner == OWNER {
+        let owner = authenticated_owner(mut input, until, site, verifier)
+        let response = if owner == site.owner {
             string.from(wire)
         } else {
             reply("403 Forbidden", "<Error><Code>AccessDenied</Code></Error>", "", 0)
@@ -148,30 +185,21 @@ fn peer(take job: PeerJob) waits {
     }
 }
 
-fn inspect(tasks: Tasks, style: s3.Style, expected_owner: String, take replies: List[String]) ->
-    List[s3.LifecycleOutcome] waits {
+fn inspect(tasks: Tasks, take site: Site, take expected_owner: Option[String], take replies: List[
+    String]) -> List[s3.LifecycleOutcome] waits {
     let (take world, clock) = std.sim.world.new(11, 0, 1369353600000)
     let time = task.spawn(tasks, bytes 65536, take world, serve_clock)
     let (network, take port) = provide.net(bytes 65536)
-    let hostname = if style == Path {
-        HOST
-    } else {
-        VIRTUAL_HOST
-    }
     let serving = task.spawn(tasks, bytes 4194304,
-        NetworkJob(port: take port, network, clock, tasks, hostname: string.from(hostname)),
+        NetworkJob(port: take port, network, clock, tasks, hostname: clone(site.hostname)),
         serve_network)
     let (take listener, _) = result.unwrap(host.listen(network, net.localhost(443), 4))
-    let target = if style == Path {
-        "/enrolled-bucket/?lifecycle="
-    } else {
-        "/?lifecycle="
-    }
     let count = list.len(replies)
-    let fixture = task.spawn(tasks, bytes 1048576, PeerJob(listener: take listener, clock,
-        replies: take replies, hostname: string.from(hostname), target: string.from(target)), peer)
-    let mut reader = result.unwrap(s3.open_lifecycle_reader(network, clock, bucket(style),
-        credentials(), string.from(expected_owner)))
+    let configured: s3.Bucket = clone(site.bucket)
+    let fixture = task.spawn(tasks, bytes 1048576,
+        PeerJob(listener: take listener, clock, replies: take replies, site: take site), peer)
+    let mut reader = result.unwrap(s3.open_lifecycle_reader(network, clock, take configured,
+        credentials(), take expected_owner))
     let mut outcomes: List[s3.LifecycleOutcome] = list.with_capacity(count)
     for _ in 0u64 .. count {
         let answer = s3.inspect_lifecycle(mut reader, TERM, host.mono_ns(clock) + 1000000000)
@@ -217,7 +245,7 @@ fn lifecycle_distinguishes_bound_absence_and_refusal(tasks: Tasks) -> Result[(),
     let missing = reply("404 Not Found",
         "<Error><Code>NoSuchLifecycleConfiguration</Code><BucketName>enrolled-bucket</BucketName></Error>",
         "", 0)
-    let outcomes = inspect(tasks, Path, OWNER, [
+    let outcomes = inspect(tasks, aws(Path), Some(string.from(OWNER)), [
         clone(missing),
         reply("404 Not Found", "", "", 0),
         reply("404 Not Found", "<Error><Code>NoSuchBucket</Code></Error>", "", 0),
@@ -253,7 +281,7 @@ fn lifecycle_distinguishes_bound_absence_and_refusal(tasks: Tasks) -> Result[(),
     let Denied = outcomes[6] else {
         fail("access denial was treated as evidence")
     }
-    let owner_mismatch = inspect(tasks, Virtual, "000000000001", [take missing])
+    let owner_mismatch = inspect(tasks, aws(Virtual), Some("000000000001"), [clone(missing)])
     let Denied = owner_mismatch[0] else {
         fail("owner mismatch was treated as evidence")
     }
@@ -281,7 +309,7 @@ fn lifecycle_checks_every_rule_and_preserves_matching_actions(tasks: Tasks) -> R
         actions)
     let matched = policy([clone(sibling), clone(disabled), clone(percent), take ancestor,
         take equal, take tagged, take sized, take whole, take descendant])
-    let results = inspect(tasks, Virtual, OWNER, [
+    let results = inspect(tasks, aws(Virtual), Some(string.from(OWNER)), [
         ok([take sibling, take disabled, take percent]),
         reply("200 OK", matched,
             "x-amz-transition-default-minimum-object-size: varies_by_storage_class\r\n", 0),
@@ -341,7 +369,7 @@ fn lifecycle_partial_or_uninterpretable_policy_cannot_prove_absence(tasks: Tasks
         "<AbortIncompleteMultipartUpload><DaysAfterInitiation>7</DaysAfterInitiation></AbortIncompleteMultipartUpload>")])
     let cut = option.unwrap(string.find(complete, 0, "<AbortIncompleteMultipartUpload>"))
     let partial = string.slice(complete, 0, cut)
-    let results = inspect(tasks, Path, OWNER, [
+    let results = inspect(tasks, aws(Path), Some(string.from(OWNER)), [
         reply("200 OK", partial, "", string.byte_len(complete) - cut),
         reply("200 OK", partial, "", 0),
         ok([clone(disjoint), rule("unknown", "Disabled", "<Filter/>", "<FutureAction/>")]),
@@ -384,20 +412,23 @@ fn lifecycle_partial_or_uninterpretable_policy_cannot_prove_absence(tasks: Tasks
 }
 
 @test
-fn lifecycle_requires_an_enrolled_aws_owner_and_endpoint(clock: Clock) -> Result[(), ()] {
+fn lifecycle_requires_the_owner_on_aws_and_refuses_it_elsewhere(clock: Clock) -> Result[(), ()] {
     let (n, _port) = provide.net(bytes 65536)
-    let mut compatible = bucket(Path)
-    compatible.endpoint = "https://s3.example.test"
-    let Error(UnsupportedBinding) = s3.open_lifecycle_reader(n, clock, take compatible,
-        credentials(), OWNER) else {
-        fail("unqualified compatible endpoint got a lifecycle reader")
+    let Error(MissingOwner) = s3.open_lifecycle_reader(n, clock, bucket(Path), credentials(),
+        None) else {
+        fail("an AWS endpoint bound without an expected owner")
     }
     let Error(InvalidOwner) = s3.open_lifecycle_reader(n, clock, bucket(Path), credentials(),
-        "") else {
-        fail("missing expected owner got a lifecycle reader")
+        Some("")) else {
+        fail("an empty expected owner bound")
+    }
+    let Site(bucket: take off_aws, ..) = scaleway()
+    let Error(UnexpectedOwner) = s3.open_lifecycle_reader(n, clock, take off_aws, credentials(),
+        Some(string.from(OWNER))) else {
+        fail("a non-AWS endpoint bound with an expected owner")
     }
     let mut reader = result.unwrap(
-        s3.open_lifecycle_reader(n, clock, bucket(Path), credentials(), OWNER))
+        s3.open_lifecycle_reader(n, clock, bucket(Path), credentials(), Some(string.from(OWNER))))
     let now = host.mono_ns(clock)
     let Unknown(InvalidPrefix) = s3.inspect_lifecycle(mut reader, "archive", now +
         1000000000) else {
@@ -405,6 +436,106 @@ fn lifecycle_requires_an_enrolled_aws_owner_and_endpoint(clock: Clock) -> Result
     }
     let Unknown(DeadlinePassed) = s3.inspect_lifecycle(mut reader, TERM, now) else {
         fail("the reader issued a request at its deadline")
+    }
+    Ok(())
+}
+
+@test
+fn lifecycle_reads_a_non_aws_endpoint_without_an_owner(tasks: Tasks) -> Result[(), ()] waits {
+    let results = inspect(tasks, scaleway(), None, [
+        reply("404 Not Found",
+            "<Error><Code>NoSuchLifecycleConfiguration</Code><BucketName>enrolled-bucket</BucketName></Error>",
+            "", 0),
+        reply("200 OK", "<LifecycleConfiguration/>", "", 0),
+        ok([]),
+        ok([rule("scw", "Enabled", "<Filter><Prefix>archive/</Prefix></Filter>", EXPIRE)]),
+        reply("403 Forbidden", "<Error><Code>AccessDenied</Code></Error>", "", 0),
+        reply("500 Internal Server Error", "<Error><Code>InternalError</Code></Error>", "", 0),
+    ])
+    let VerifiedNoMatch(missing) = results[0] else {
+        fail("NoSuchLifecycleConfiguration did not read as no rules")
+    }
+    let Absent = missing.policy else {
+        fail("a missing configuration returned a policy digest")
+    }
+    let VerifiedNoMatch(_) = results[1] else {
+        fail("an empty self-closed configuration did not read as no rules")
+    }
+    let VerifiedNoMatch(_) = results[2] else {
+        fail("an empty configuration did not read as no rules")
+    }
+    let Matching(_, rules) = results[3] else {
+        fail("the non-AWS rule was not read")
+    }
+    assert(list.len(rules) == 1 && rules[0].id == Some("scw"))
+    let Denied = results[4] else {
+        fail("a 403 was not an error")
+    }
+    let Unknown(UnexpectedStatus(500)) = results[5] else {
+        fail("a 500 was not an error")
+    }
+    Ok(())
+}
+
+// What binding says about an endpoint: "aws" requires the owner, "other"
+// refuses it, and "refused" binds with neither.
+fn endpoint_class(n: Net, clock: Clock, endpoint: String, aws_region: String, style: s3.Style) ->
+    String {
+    let without = s3.open_lifecycle_reader(n, clock, bucket_at(endpoint, aws_region, style),
+        credentials(), None)
+    let with = s3.open_lifecycle_reader(n, clock, bucket_at(endpoint, aws_region, style),
+        credentials(), Some(string.from(OWNER)))
+    match (without, with) {
+        (Error(MissingOwner), Ok(_)) => "aws",
+        (Ok(_), Error(UnexpectedOwner)) => "other",
+        (Error(UnsupportedBinding), Error(UnsupportedBinding)) => "refused",
+        _ => "inconsistent",
+    }
+}
+
+// Each row is a row of SPEC.md "AWS endpoints" or one of its refusals.
+@test
+fn lifecycle_classifies_endpoints_by_the_aws_grammar(clock: Clock) -> Result[(), ()] {
+    let (n, _port) = provide.net(bytes 65536)
+    let cases: List[(String, String, s3.Style, String)] = [
+        ("https://s3.us-east-1.amazonaws.com", "us-east-1", Path, "aws"),
+        ("https://s3.us-east-1.amazonaws.com", "us-east-1", Virtual, "aws"),
+        ("https://s3.eu-west-1.amazonaws.com/", "eu-west-1", Virtual, "aws"),
+        ("https://s3-us-west-2.amazonaws.com", "us-west-2", Path, "aws"),
+        ("https://s3.amazonaws.com", "us-east-1", Path, "aws"),
+        ("https://s3.dualstack.us-east-2.amazonaws.com", "us-east-2", Virtual, "aws"),
+        ("https://s3-fips.us-gov-west-1.amazonaws.com", "us-gov-west-1", Path, "aws"),
+        ("https://s3-fips.dualstack.ca-central-1.amazonaws.com", "ca-central-1", Virtual, "aws"),
+        ("https://s3-accelerate.amazonaws.com", "us-west-2", Virtual, "aws"),
+        ("https://s3-accelerate.dualstack.amazonaws.com", "eu-central-1", Virtual, "aws"),
+        ("https://s3.cn-north-1.amazonaws.com.cn", "cn-north-1", Path, "aws"),
+        ("https://s3-cn-northwest-1.amazonaws.com.cn", "cn-northwest-1", Virtual, "aws"),
+        ("https://s3.amazonaws.com", "eu-west-1", Path, "refused"),
+        ("https://s3.us-west-2.amazonaws.com", "us-east-1", Path, "refused"),
+        ("https://S3.US-EAST-1.AMAZONAWS.COM", "us-east-1", Path, "refused"),
+        ("https://s3.us-east-1.amazonaws.com.", "us-east-1", Path, "refused"),
+        ("https://s3.us-east-1.amazonaws.com:443", "us-east-1", Path, "refused"),
+        ("http://s3.us-east-1.amazonaws.com", "us-east-1", Path, "refused"),
+        ("https://s3-accelerate.amazonaws.com", "us-east-1", Path, "refused"),
+        ("https://s3.cn-north-1.amazonaws.com", "cn-north-1", Path, "refused"),
+        ("https://s3.us-east-1.amazonaws.com.cn", "us-east-1", Path, "refused"),
+        ("https://s3-fips.cn-north-1.amazonaws.com.cn", "cn-north-1", Path, "refused"),
+        ("https://s3.amazonaws.com.cn", "cn-north-1", Path, "refused"),
+        ("https://s3-accesspoint.us-east-1.amazonaws.com", "us-east-1", Virtual, "refused"),
+        ("https://other.s3.us-east-1.amazonaws.com", "us-east-1", Path, "refused"),
+        ("https://amazonaws.com", "us-east-1", Path, "refused"),
+        ("https://s3.fr-par.scw.cloud", "fr-par", Virtual, "other"),
+        ("https://s3.fr-par.scw.cloud", "fr-par", Path, "other"),
+        ("https://fly.storage.tigris.dev", "auto", Path, "other"),
+        ("https://s3.us-east-1.amazonaws.com.example.test", "us-east-1", Path, "other"),
+        ("https://s3.notamazonaws.com", "us-east-1", Path, "other"),
+        ("http://s3.fr-par.scw.cloud", "fr-par", Path, "refused"),
+    ]
+    for (endpoint, aws_region, style, expected) in cases {
+        let actual = endpoint_class(n, clock, endpoint, aws_region, style)
+        if actual != expected {
+            fail("\(endpoint) \(aws_region) classified \(actual), not \(expected)")
+        }
     }
     Ok(())
 }

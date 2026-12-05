@@ -2713,10 +2713,11 @@ pub type LifecycleTiming = lifecycle_policy.Timing
 
 pub type LifecycleStorageClass = lifecycle_policy.StorageClass
 
-/// Binds the lifecycle-only credential and scoped Net to an enrolled AWS bucket.
+/// Binds the lifecycle-only credential and scoped Net to an enrolled bucket on any S3 endpoint.
+/// An AWS endpoint requires the 12-digit expected owner; any other endpoint refuses one.
 pub fn open_lifecycle_reader(n: Net, clock: Clock, take bucket: Bucket,
-    take credentials: cred.Credentials, take expected_owner: String) -> Result[LifecycleReader,
-    LifecycleUnknown] {
+    take credentials: cred.Credentials, take expected_owner: Option[String]) -> Result[
+    LifecycleReader, LifecycleUnknown] {
     lifecycle_reader.bind(n, clock, take bucket, take credentials, take expected_owner)
 }
 
