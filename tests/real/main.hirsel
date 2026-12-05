@@ -1,0 +1,363 @@
+// A consumer of `hirsel.ai/s3` against a real S3 server. `run.py` drives one
+// case per run, checks the reports this writes with an independent S3 client
+// and judges the client's outcomes against the S3 specification.
+const PART_BYTES: u64 = 5242880
+
+const FILE_MAX: u64 = 67108864
+
+type Run {
+    client: s3.Client,
+    inputs: Dir,
+    outputs: Dir,
+    report: String,
+    clock: Clock
+}
+
+fn describe(mut out: String, e: s3.Error) {
+    match e {
+        Fatal(r) => {
+            string.push(mut out, "fatal ")
+            reason(mut out, r)
+        },
+        Retriable(r) => {
+            string.push(mut out, "retriable ")
+            reason(mut out, r)
+        },
+        Uncertain(r) => {
+            string.push(mut out, "uncertain ")
+            reason(mut out, r)
+        },
+        TooLarge => string.push(mut out, "toolarge"),
+        NotFound => string.push(mut out, "notfound"),
+        Precondition => string.push(mut out, "precondition"),
+    }
+}
+
+fn reason(mut out: String, r: s3.Reason) {
+    match r {
+        Status(code, _) => {
+            string.push(mut out, "status-")
+            string.push_u64(mut out, int.widen(code))
+        },
+        Net(_) => string.push(mut out, "net"),
+        Http(_) => string.push(mut out, "http"),
+        CredentialRefresh(_) => string.push(mut out, "credential"),
+        Source(_) => string.push(mut out, "source"),
+        Malformed => string.push(mut out, "malformed"),
+        Deadline => string.push(mut out, "deadline"),
+        Cancelled => string.push(mut out, "cancelled"),
+    }
+}
+
+fn push_etag(mut out: String, tag: s3.ETag) {
+    let mut octets: Bytes = list.new()
+    s3.push_tag(mut octets, tag)
+    let Some(text) = string.view_utf8(octets) else {
+        fail("ETag is not UTF-8")
+    }
+    string.push(mut out, text)
+}
+
+/// One report line: `<step> <outcome> [<etag>]`.
+fn line(mut r: Run, step: String, outcome: String) {
+    string.push(mut r.report, step)
+    string.push_char(mut r.report, ' ')
+    string.push(mut r.report, outcome)
+    string.push_char(mut r.report, '\n')
+}
+
+fn meta_line(mut r: Run, step: String, result: Result[s3.Meta, s3.Error]) {
+    let mut outcome = string.new()
+    match result {
+        Ok(meta) => {
+            string.push(mut outcome, "ok ")
+            push_etag(mut outcome, meta.etag)
+        },
+        Error(e) => describe(mut outcome, e),
+    }
+    line(mut r, step, outcome)
+}
+
+fn created_line(mut r: Run, step: String, result: Result[s3.Created, s3.Error]) {
+    let mut outcome = string.new()
+    match result {
+        Ok(Created(meta)) => {
+            string.push(mut outcome, "created ")
+            push_etag(mut outcome, meta.etag)
+        },
+        Ok(Exists) => string.push(mut outcome, "exists"),
+        Error(e) => describe(mut outcome, e),
+    }
+    line(mut r, step, outcome)
+}
+
+fn conditional_line(mut r: Run, step: String, result: Result[s3.Conditional, s3.Error]) -> Option[
+    s3.ETag] {
+    let mut outcome = string.new()
+    let mut tag: Option[s3.ETag] = None
+    match result {
+        Ok(Applied(meta)) => {
+            string.push(mut outcome, "applied ")
+            push_etag(mut outcome, meta.etag)
+            tag = Some(meta.etag)
+        },
+        Ok(Mismatch) => string.push(mut outcome, "mismatch"),
+        Error(e) => describe(mut outcome, e),
+    }
+    line(mut r, step, outcome)
+    tag
+}
+
+fn unit_line(mut r: Run, step: String, result: Result[(), s3.Error]) {
+    let mut outcome = string.new()
+    match result {
+        Ok(()) => string.push(mut outcome, "ok"),
+        Error(e) => describe(mut outcome, e),
+    }
+    line(mut r, step, outcome)
+}
+
+fn input(r: Run, name: String) -> Bytes waits {
+    let mut data: Bytes = list.new()
+    if let Error(_) = std.file.read_bounded(r.inputs, mut data, name, FILE_MAX) {
+        fail("missing input file")
+    }
+    take data
+}
+
+fn output(r: Run, name: String, data: Bytes) waits {
+    if let Error(_) = std.file.write(r.outputs, name, data) {
+        fail("cannot write output file")
+    }
+}
+
+fn until(r: Run) -> u64 noalloc {
+    s3.deadline_after_ms(r.client, 60000)
+}
+
+fn spare(n: u64) -> Bytes {
+    list.with_capacity(n)
+}
+
+/// Splits a body at `PART_BYTES` boundaries for a multipart upload.
+fn split_parts(data: Bytes) -> List[Bytes] {
+    let mut bodies: List[Bytes] = list.new()
+    let mut at = 0u64
+    while at < list.len(data) {
+        let end = order.min(at + PART_BYTES, list.len(data))
+        let mut part: Bytes = list.with_capacity(end - at)
+        list.append(mut part, list.slice(data, at, end))
+        list.push(mut bodies, take part)
+        at = end
+    }
+    take bodies
+}
+
+fn multipart(mut r: Run, step: String, key: String, data: Bytes, mode: s3.Mode) waits {
+    let deadline = until(r)
+    let mut upload = match s3.upload(mut r.client, key, mode, deadline) {
+        Ok(take u) => take u,
+        Error(e) => {
+            let mut outcome = string.from("initiate ")
+            describe(mut outcome, e)
+            line(mut r, step, outcome)
+            return
+        },
+    }
+    let (sent, _) = s3.parts(mut r.client, mut upload, split_parts(data), deadline)
+    if let Error(e) = sent {
+        let mut outcome = string.from("parts ")
+        describe(mut outcome, e)
+        line(mut r, step, outcome)
+        let _ = s3.abort(mut r.client, take upload, deadline)
+        return
+    }
+    let done = s3.complete(mut r.client, take upload, deadline)
+    created_line(mut r, step, done)
+}
+
+fn upload_case(mut r: Run) waits {
+    let small = input(r, "small.bin")
+    let (stored, _) = s3.store(mut r.client, "obj/small", take small, until(r))
+    meta_line(mut r, "put-small", stored)
+    let resume = input(r, "resume.bin")
+    let (created, _) = s3.store_no_clobber(mut r.client, "obj/resume", take resume, until(r))
+    created_line(mut r, "put-resume", created)
+    let multi = input(r, "multi.bin")
+    multipart(mut r, "put-multi", "obj/multi", multi, NoClobber)
+}
+
+fn read_case(mut r: Run, lo: u64, hi: u64) waits {
+    let (whole, small) = s3.fetch(mut r.client, "obj/small", spare(FILE_MAX), until(r))
+    meta_line(mut r, "get-small", whole)
+    output(r, "small.got", small)
+    let (part, range) = s3.fetch_range(mut r.client, "obj/multi", lo, hi, spare(hi - lo), until(r))
+    meta_line(mut r, "get-range", part)
+    output(r, "range.got", range)
+}
+
+fn resume_case(mut r: Run) waits {
+    let monitor = s3.request_monitor(r.client)
+    let (whole, body) = s3.fetch(mut r.client, "obj/resume", spare(FILE_MAX), until(r))
+    meta_line(mut r, "get-resume", whole)
+    output(r, "resume.got", body)
+    let counts = s3.request_counts(monitor, ObjectRequest(S3Fetch))
+    let mut outcome = string.from("retries ")
+    string.push_u64(mut outcome, counts.retries)
+    line(mut r, "resume-attempts", outcome)
+}
+
+fn list_case(mut r: Run) waits {
+    let mut entries: List[s3.Entry] = list.new()
+    let mut text = string.new()
+    let mut after = string.new()
+    loop {
+        list.clear(mut entries)
+        let page = match s3.list(mut r.client, mut entries, "obj/", after, 2, until(r)) {
+            Ok(p) => p,
+            Error(e) => {
+                let mut outcome = string.new()
+                describe(mut outcome, e)
+                line(mut r, "list", outcome)
+                return
+            },
+        }
+        for entry in entries {
+            s3.push_key(mut text, entry.key)
+            string.push_char(mut text, ' ')
+            string.push_u64(mut text, entry.size)
+            string.push_char(mut text, ' ')
+            push_etag(mut text, entry.etag)
+            string.push_char(mut text, '\n')
+        }
+        if !page.truncated {
+            break
+        }
+        string.clear(mut after)
+        s3.push_key(mut after, page.after)
+    }
+    output(r, "list.got", string.as_bytes(text))
+    line(mut r, "list", "ok")
+}
+
+fn abort_case(mut r: Run) waits {
+    let deadline = until(r)
+    let data = input(r, "multi.bin")
+    let mut upload = match s3.upload(mut r.client, "obj/aborted", Overwrite, deadline) {
+        Ok(take u) => take u,
+        Error(e) => {
+            let mut outcome = string.from("initiate ")
+            describe(mut outcome, e)
+            line(mut r, "abort", outcome)
+            return
+        },
+    }
+    let (sent, _) = s3.parts(mut r.client, mut upload, split_parts(data), deadline)
+    unit_line(mut r, "abort-parts", sent)
+    let aborted = s3.abort(mut r.client, take upload, deadline)
+    unit_line(mut r, "abort", aborted)
+}
+
+fn conditional_case(mut r: Run) waits {
+    let a = input(r, "cond-a.bin")
+    let b = input(r, "cond-b.bin")
+    let c = input(r, "cond-c.bin")
+    let (first, _) = s3.store_if(mut r.client, "obj/cond", Absent, take a, until(r))
+    let Some(tag) = conditional_line(mut r, "if-absent-new", first) else {
+        return
+    }
+    let (again, _) = s3.store_no_clobber(mut r.client, "obj/cond", clone(b), until(r))
+    created_line(mut r, "noclobber-existing", again)
+    let (second, _) = s3.store_if(mut r.client, "obj/cond", Absent, clone(b), until(r))
+    let _ = conditional_line(mut r, "if-absent-existing", second)
+    let mut stale = tag
+    stale.octets[1] = if stale.octets[1] == b'0' {
+        b'1'
+    } else {
+        b'0'
+    }
+    let (third, _) = s3.store_if(mut r.client, "obj/cond", Match(stale), take b, until(r))
+    let _ = conditional_line(mut r, "if-match-stale", third)
+    let (fourth, _) = s3.store_if(mut r.client, "obj/cond", Match(tag), take c, until(r))
+    let _ = conditional_line(mut r, "if-match-current", fourth)
+}
+
+fn fault_case(mut r: Run, name: String) waits {
+    if name == "redirect" || name == "throttle" {
+        let mut key = string.from("fault/")
+        string.push(mut key, name)
+        let body = input(r, "fault.bin")
+        let (stored, _) = s3.store(mut r.client, key, take body, until(r))
+        meta_line(mut r, name, stored)
+    } else if name == "truncated-complete" {
+        let data = input(r, "multi.bin")
+        multipart(mut r, name, "fault/multi", data, Overwrite)
+    } else {
+        fail("unknown fault case")
+    }
+}
+
+fn arg(a: Args, i: u64) -> String {
+    let Some(value) = args.get(a, i) else {
+        fail("missing argument")
+    }
+    string.from(value)
+}
+
+fn number(a: Args, i: u64) -> u64 {
+    match int.parse_uint(arg(a, i), 10) {
+        Ok(n) => n,
+        Error(_) => fail("argument is not a number"),
+    }
+}
+
+/// Arguments: case, endpoint, region, bucket, access key id, lanes, then the
+/// case's own. The secret key is the `root` grant and the CA bundle is
+/// `ca.pem` in the input directory.
+pub fn main(n: Net, c: Clock, tasks: Tasks, random: Random, root: Secret, a: Args, inputs: Dir,
+    outputs: Dir, out: Stdout) -> Result[(), Exit] waits {
+    let case_name = arg(a, 0)
+    let config = s3.Bucket(endpoint: arg(a, 1), aws_region: arg(a, 2), bucket: arg(a, 3),
+        prefix: string.new(), style: Path)
+    let mut roots: Bytes = list.new()
+    if let Error(_) = std.file.read_bounded(inputs, mut roots, "ca.pem", 65536) {
+        return Error(Exit(status: 2))
+    }
+    let credentials = cred.from_secret(arg(a, 4), secret.share(root), string.new())
+    let lanes = s3.LaneConfig(requested_lanes: number(a, 5), lane_bytes: 4194304)
+    let deadline = clock.deadline_after_ms(host.mono_ns(c), 60000)
+    let client = match s3.start(n, tasks, take config, take credentials, None, Roots(take roots), c,
+        random, lanes, deadline) {
+        Ok(take opened) => take opened,
+        Error(e) => {
+            let mut text = string.from("start ")
+            describe(mut text, e)
+            string.push_char(mut text, '\n')
+            let _ = stdout.write(out, text)
+            return Error(Exit(status: 3))
+        },
+    }
+    let mut r = Run(client: take client, inputs, outputs, report: string.new(), clock: c)
+    if case_name == "upload" {
+        upload_case(mut r)
+    } else if case_name == "read" {
+        read_case(mut r, number(a, 6), number(a, 7))
+    } else if case_name == "resume" {
+        resume_case(mut r)
+    } else if case_name == "list" {
+        list_case(mut r)
+    } else if case_name == "abort" {
+        abort_case(mut r)
+    } else if case_name == "conditional" {
+        conditional_case(mut r)
+    } else if case_name == "fault" {
+        fault_case(mut r, arg(a, 6))
+    } else {
+        return Error(Exit(status: 2))
+    }
+    let _ = stdout.write(out, r.report)
+    let mut report_name = string.from(case_name)
+    string.push(mut report_name, ".report")
+    output(r, report_name, string.as_bytes(r.report))
+    Ok(())
+}

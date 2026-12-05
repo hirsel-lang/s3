@@ -1,0 +1,43 @@
+name: Real-endpoint interop
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  interop:
+    name: interop (${{ matrix.server }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        server: [garage, seaweedfs]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-github@c0d19bc1976d1e777f43f163c7fe201866ac9b8c # v0.4.4-pre
+      - name: Install the oracle client
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --require-hashes --no-deps -r tests/real/requirements.txt
+      - name: Pull the pinned images
+        run: |
+          python3 - <<'PY' | xargs -n1 docker pull
+          import ast, pathlib
+          tree = ast.parse(pathlib.Path("tests/real/run.py").read_text())
+          for node in tree.body:
+              if isinstance(node, ast.Assign) and node.targets[0].id == "IMAGES":
+                  print("\n".join(ast.literal_eval(node.value).values()))
+          PY
+      - name: Fetch the workspace
+        run: hirsel fetch . --locked
+      - name: Run the interop cases
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" tests/real/run.py --server "${{ matrix.server }}" \
+            --hirsel "$(command -v hirsel)" --work "$RUNNER_TEMP/interop"

@@ -16,6 +16,13 @@ pkg_v1.Lock(
             ),
             edges: ["hirsel.ai/aws_sigv4@1", "std@1"],
         )),
+        ("local/s3_real@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "tests/real",
+            ),
+            edges: ["hirsel.ai/s3@1", "std@1"],
+        )),
         ("std@1", LockRow(
             kind: Toolchain,
             edges: [],
