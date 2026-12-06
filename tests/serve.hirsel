@@ -1,8 +1,8 @@
-// The object route (http.md, "Stream serving a stored object"): serve answers
-// one stored object through the s3 client and stream.spec_relay. Every expected
+// The object route (http.md HTTP-10, "Relaying a response"): serve answers one
+// stored object through the s3 client and http.response_relayed. Every expected
 // status, field and byte below is derived by hand from RFC 9110 §14 and the
-// object each law stores; the client decodes the chunked body with its own
-// RFC 9112 §7.1 decoder.
+// object each law stores; the client frames the body itself by RFC 9112 §6.3,
+// with its own §7.1 decoder for a chunked one.
 const ACCESS_KEY: String = "AKIAIOSFODNN7EXAMPLE"
 
 const SECRET_KEY: String = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
@@ -32,7 +32,7 @@ fn blob_config() -> std.http.Config {
         refuse_max: 1, refuse_ms: 5, inbox_cap: 2, head_max: 8192, fields_max: 64,
         pipeline_max: 8192, body_inline: 1024, body_max: 1024, out_cap: 512, handler_bytes: 262144,
         first_head_ms: 1000, idle_ms: 1000, head_ms: 1000, body_ms: 1000, handler_ms: 2000,
-        write_ms: 4000, drain_ms: 10, linger_ms: 5, drain_max: 16, streams_max: 1, state_max: 0,
+        write_ms: 4000, drain_ms: 10, linger_ms: 5, drain_max: 16, streams_max: 0, state_max: 0,
         reads_max: 0, heartbeat_ms: 10, lease: result.unwrap(std.stream.lease(8000)))
 }
 
@@ -49,9 +49,7 @@ fn blob_route(req: std.http.Request, scratch: Region, mut out: std.http.Responde
         (Some(token), Some(key)) if token == b"Bearer reader" => Granted(string.from(key)),
         _ => Denied,
     }
-    let limits = serve.Limits(
-        room: std.stream.Bounds(event_max: 64, producer_bytes: 4096, producer_steps: 1000000),
-        open_ms: 1000, idle_ms: 1000)
+    let limits = serve.Limits(open_ms: 1000, idle_ms: 1000)
     serve.serve(req, s.opener, take access, limits)
 }
 
@@ -68,8 +66,7 @@ fn serve_blobs(take job: BlobJob) waits {
     list.push(mut listeners, take l)
     let mut routes: std.router.Builder[Blobs] = std.router.builder()
     result.unwrap(std.router.add(mut routes, "GET", "/blob/{key}", std.router.Route(
-        handler: blob_route, body_max: None, upgrade_bytes: None, stream_bytes: Some(65536),
-        steps: None)))
+        handler: blob_route, body_max: None, upgrade_bytes: None, stream_bytes: None, steps: None)))
     let make: scoped[view] fn() -> Blobs = fn() -> Blobs {
         Blobs(opener: s3.share_opener(base))
     }
@@ -241,8 +238,40 @@ fn absent(wire: Bytes, h: std.http1.Head, name: Bytes) -> bool {
     list.len(field_values(wire, h, name)) == 0
 }
 
+// RFC 9112 §6.3: a body with one Content-Length is exactly that many bytes after
+// the head; appends them to body and is true when all arrived and no more did.
+fn measured(wire: Bytes, h: std.http1.Head, mut body: Bytes) -> bool {
+    let values = field_values(wire, h, b"Content-Length")
+    if list.len(values) != 1 || list.len(values[0]) == 0 {
+        return false
+    }
+    let mut length = 0u64
+    for d in values[0] {
+        if d < b'0' || d > b'9' {
+            return false
+        }
+        let digit: u64 = int.widen(d - b'0')
+        length = length * 10 + digit
+    }
+    if list.len(wire) - h.end != length {
+        return false
+    }
+    let _ = list.append(mut body, list.slice(wire, h.end, list.len(wire)))
+    true
+}
+
+// RFC 9112 §6.3: a chunked body ends with its last chunk, any other with its
+// Content-Length.
+fn framed(wire: Bytes, h: std.http1.Head, mut body: Bytes) -> bool {
+    if absent(wire, h, b"Transfer-Encoding") {
+        measured(wire, h, mut body)
+    } else {
+        dechunk(wire, h.end, mut body)
+    }
+}
+
 // One GET through the route: its status, its wire and its decoded body (empty
-// unless the body is chunked and complete).
+// unless the body arrived whole).
 type Answer {
     status: u16,
     wire: Bytes,
@@ -259,7 +288,7 @@ fn get(n: Net, c: Clock, h: Harness, path: String, extra: String) -> Answer wait
     }
     let mut body: Bytes = list.new()
     list.reserve(mut body, SIZE)
-    let whole = absent(wire, head, b"Transfer-Encoding") || dechunk(wire, head.end, mut body)
+    let whole = framed(wire, head, mut body)
     Answer(status: head.status, wire: take wire, head, body: take body, whole)
 }
 
@@ -299,10 +328,14 @@ fn serve_partial_holds(n: Net, c: Clock, tasks: Tasks) -> bool waits {
     if list.len(tags) != 1 || list.len(tags[0]) < 2 || tags[0][0] != b'"' {
         return false
     }
+    // The store's length frames each reply (RFC 9110 §8.6): the object's 10000
+    // bytes, or the 500 of the range, and no chunked coding.
     let whole_ok = whole.status == 200 && whole.whole && whole.body == object_bytes() && has(whole,
-        b"Accept-Ranges", b"bytes") && absent(whole.wire, whole.head, b"Content-Range")
+        b"Accept-Ranges", b"bytes") && absent(whole.wire, whole.head, b"Content-Range") && has(
+        whole, b"Content-Length", b"10000") && absent(whole.wire, whole.head, b"Transfer-Encoding")
     let first_ok = first.status == 206 && first.whole && first.body == slice_of(500, 1000) && has(
-        first, b"Content-Range", b"bytes 500-999/10000") && has(first, b"ETag", tags[0])
+        first, b"Content-Range", b"bytes 500-999/10000") && has(first, b"ETag", tags[0]) && has(
+        first, b"Content-Length", b"500")
     let tail_ok = tail.status == 206 && tail.whole && tail.body == slice_of(9500, 10000) && has(
         tail, b"Content-Range", b"bytes 9500-9999/10000")
     let multi_ok = multi.status == 200 && multi.whole && multi.body == object_bytes() && absent(
@@ -470,10 +503,11 @@ fn flood_store(take job: FloodJob) waits {
 }
 
 // A client that reads nothing bounds what the route takes from the store. The
-// relay reads only against a credit, at most 64 bytes a read, and a credit
-// comes back only when its chunk is on the client's socket; two credits
-// exist, and each sim direction queues at most 8 bytes. So while the client
-// stalls, the store has had at most 8 + 2 * 64 + 8 = 144 body bytes accepted,
+// reply reads one block of at most out_cap (512) bytes into its output buffer
+// and reads the next only when the client's socket has taken the whole block
+// (HTTP-10); a fixed-length body is read from the socket straight into that
+// block, and each sim direction queues at most 8 bytes. So while the client
+// stalls, the store has had at most 8 + 512 + 8 = 528 body bytes accepted,
 // whatever the object's size. When the client reads, all 4096 arrive.
 @test
 fn serve_backpressure(tasks: Tasks) -> Result[(), ()] waits {
@@ -510,14 +544,14 @@ fn serve_backpressure_holds(n: Net, c: Clock, tasks: Tasks) -> bool waits {
     }
     finish(take h)
     let mut head = std.http1.head()
-    if accepted > 144 || std.http1.response(wire, mut head) != Complete || head.status != 200 {
+    if accepted > 528 || std.http1.response(wire, mut head) != Complete || head.status != 200 {
         return false
     }
     let mut body: Bytes = list.new()
     list.reserve(mut body, 4096)
     let mut expected: Bytes = list.with_capacity(4096)
     list.fill(mut expected, 4096, b'x')
-    dechunk(wire, head.end, mut body) && body == expected
+    framed(wire, head, mut body) && body == expected
 }
 
 fn discard_diagnostics() -> Stderr {

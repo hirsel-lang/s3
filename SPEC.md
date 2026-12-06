@@ -349,10 +349,10 @@ package directly to create presigned URLs.
 ### S3-6: Serving an object over HTTP
 
 `serve(request, opener, take access, limits)` answers one GET for one stored
-object under RFC 9110 range semantics and relays its body from the store's
-connection, so a large object never sits in memory. `serve` needs a route allowance to return a stream.
-Set `stream_bytes` on the registered `router.Route`. For example,
-`stream_bytes: Some(32768)` grants 32 KiB. Size the allowance for the stream reservation. A missing allowance returns 500 with that instruction.
+object under RFC 9110 range semantics. Its reply owns the store's connection
+(`std.http.response_relayed`), so a large object never sits in memory: the
+connection task relays the body one block at a time and takes the store's
+`Content-Length`. The route needs no stream allowance.
 
 The route decides access first and passes it as a value:
 `Granted(key)` names the object the caller may read, and `Denied` is
@@ -376,9 +376,8 @@ date, the whole object is served.
 
 A 200 or 206 carries `Accept-Ranges: bytes`, the store's ETag and its
 `Content-Type` and `Last-Modified`, and no other store field.
-`Limits.room` bounds the relayed stream; `open_ms` bounds opening the
-object and should end before the route's handler deadline; `idle_ms`
-bounds each body read.
+`open_ms` bounds opening the object and should end before the route's
+handler deadline; `idle_ms`, which must be nonzero, bounds each body read.
 
 `serve` reads the Range field with `std.http_range.parse_range` ([std.http_range](https://github.com/hirsel-lang/hirsel/blob/main/core/std/api/http_range.md)).
 
@@ -393,8 +392,7 @@ fn blob(req: std.http.Request, scratch: Region, mut out: std.http.Responder, s: 
         (Some(token), Some(key)) if token == string.as_bytes(s.token) => Granted(string.from(key)),
         _ => Denied,
     }
-    let room = std.stream.Bounds(event_max: 65536, producer_bytes: 262144, producer_steps: 1000000)
-    s3.serve.serve(req, s.opener, take access, s3.serve.Limits(room, open_ms: 2000, idle_ms: 10000))
+    s3.serve.serve(req, s.opener, take access, s3.serve.Limits(open_ms: 2000, idle_ms: 10000))
 }
 ```
 

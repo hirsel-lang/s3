@@ -1,17 +1,16 @@
 // Serves one stored object over HTTP with RFC 9110 range semantics: the caller
 // decides access, the bucket is opened through the s3 client with the Range
-// signed into the request, and the body is relayed from the bucket's connection
-// through stream.spec_relay, so at most two reads are in flight whatever its size.
+// signed into the request, and the reply owns the bucket's connection
+// (http.response_relayed), so at most one block is held whatever its size.
 /// The caller's access decision, made before the store is reached. `Granted`
 /// names the object key the caller may read. `Denied` is answered 403 and
 /// sends nothing to the store.
 pub type Access: send = Granted(String) | Denied
 
-/// `room` bounds the relayed stream; `open_ms` bounds dialling the store and
-/// reading its head, and should end before the route's handler deadline so a
-/// slow store is answered 504; `idle_ms` bounds each body read.
+/// `open_ms` bounds dialling the store and reading its head, and should end
+/// before the route's handler deadline so a slow store is answered 504;
+/// `idle_ms`, which must be nonzero, bounds each body read.
 pub type Limits: send {
-    room: std.stream.Bounds,
     open_ms: u64,
     idle_ms: u64
 }
@@ -71,8 +70,8 @@ fn copy_field(mut fields: List[(Bytes, Bytes)], upstream: std.http_client.Connec
     }
 }
 
-fn relay(req: std.http.Request, part: s3.Part, take upstream: Box[std.http_client.Connection],
-    limits: Limits) -> Result[std.http.Outcome, std.http.HandlerError] {
+fn relay(part: s3.Part, take upstream: Box[std.http_client.Connection], limits: Limits) -> Result[
+    std.http.Outcome, std.http.HandlerError] {
     let mut fields: List[(Bytes, Bytes)] = list.with_capacity(5)
     copy_field(mut fields, upstream, b"content-type")
     copy_field(mut fields, upstream, b"last-modified")
@@ -86,8 +85,12 @@ fn relay(req: std.http.Request, part: s3.Part, take upstream: Box[std.http_clien
         list.push(mut fields, (b"content-range", std.http_range.content_range(part.size, Some((
             part.first, part.end)))))
     }
-    Ok(Stream(std.stream.spec_relay(req, part.status, limits.room, take fields,
-        box.unbox(take upstream), limits.idle_ms)?))
+    let mut reply = std.http.response_relayed(part.status, box.unbox(take upstream),
+        limits.idle_ms)?
+    for (name, value) in fields {
+        std.http.header(mut reply, std.http.copy_bytes(name), std.http.copy_bytes(value))?
+    }
+    Ok(Reply(take reply))
 }
 
 /// Answers a GET for one object. `Denied` is 403 before any store request. A
@@ -95,8 +98,8 @@ fn relay(req: std.http.Request, part: s3.Part, take upstream: Box[std.http_clien
 /// one 416 with `Content-Range: bytes */size`; no Range, an ignored one, or an
 /// If-Range that does not match the object's strong tag is 200 with the whole
 /// object. A missing object is 404; a store that fails before its head is 504
-/// past `open_ms`, else 502. The body is relayed from the store's connection
-/// (`stream.spec_relay`); the route needs a `stream_bytes` allowance.
+/// past `open_ms`, else 502. The reply owns the store's connection and takes
+/// its Content-Length (`http.response_relayed`).
 pub fn serve(req: std.http.Request, objects: s3.Opener, take access: Access, limits: Limits) ->
     Result[std.http.Outcome, std.http.HandlerError] waits {
     let Granted(take key) = take access else {
@@ -109,7 +112,7 @@ pub fn serve(req: std.http.Request, objects: s3.Opener, take access: Access, lim
         match s3.open(objects, key, want, deadline) {
             Ok(Ready(part, take upstream)) => {
                 if want == Whole || current(req, part.etag) {
-                    return relay(req, part, take upstream, limits)
+                    return relay(part, take upstream, limits)
                 }
             },
             Ok(Unsatisfiable) => {
