@@ -85,7 +85,7 @@ fn wire_fixture(tasks: Tasks, seed: u64, choices: List[u64], dialect: u16, take 
     }
     let mut scripts: List[List[u64]] = list.new()
     list.push(mut scripts, take words)
-    let plan = std.sim.world.plan_from(std.sim.world.Script(tail_seed: seed, streams: take scripts),
+    let plan = std.sim.world.plan_from(std.sim.world.Script(tail: Some(seed), streams: take scripts),
         0)
     let key = signing_key()
     let verify = result.unwrap(secret.narrow(key, "verify"))
@@ -542,7 +542,7 @@ fn object_service_fixture(tasks: Tasks, seed: u64, tape: String, dialect: u16, a
     }
     let mut scripts: List[List[u64]] = list.with_capacity(1)
     list.push(mut scripts, take words)
-    let plan = std.sim.world.plan_from(std.sim.world.Script(tail_seed: seed, streams: take scripts),
+    let plan = std.sim.world.plan_from(std.sim.world.Script(tail: Some(seed), streams: take scripts),
         0)
     let config = sim.Config(address, cut, network: take net_model, after_resolve: None,
         credential: string.from(access), signing_key: take verify, faults: take faults,

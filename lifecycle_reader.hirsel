@@ -96,6 +96,71 @@ fn aws_region_name(aws_region: String) -> bool noalloc {
     true
 }
 
+// One row per AWS partition, the table SPEC.md "AWS endpoints" gives. The
+// suffixes, the region prefixes and the global region are the partitions'
+// `dnsSuffix`, `dualStackDnsSuffix`, `regionRegex` and `implicitGlobalRegion`
+// in botocore/data/partitions.json at
+// https://github.com/boto/botocore/blob/eafc5e206d781347b74210db3059608ca0e8a284/botocore/data/partitions.json.
+// The service-host labels come from
+// https://docs.aws.amazon.com/general/latest/gr/s3.html (regional, dual-stack
+// and FIPS forms),
+// https://docs.aws.amazon.com/AmazonS3/latest/userguide/VirtualHosting.html#VirtualHostingBackwardsCompatibility
+// (s3-<region> and the s3.amazonaws.com global endpoint),
+// https://docs.aws.amazon.com/AmazonS3/latest/userguide/transfer-acceleration-getting-started.html
+// (s3-accelerate, virtual-hosted only),
+// https://docs.amazonaws.cn/en_us/AmazonS3/latest/userguide/VirtualHosting.html
+// (the amazonaws.com.cn partition) and the S3 hostnames of AWS's endpoint
+// data, botocore/data/endpoints.json at the same commit (China dual-stack,
+// s3-external-1, and the forms of the isolated and sovereign partitions).
+type Partition {
+    // The fixed prefix of the partition's `regionRegex`. The `aws` row, which
+    // botocore picks for a region no other partition matches, has none.
+    regions: String,
+    dns_suffix: String,
+    // No S3 host is built on it, so every host under it is refused.
+    dual_stack_dns_suffix: String,
+    // `<label><region>.<dns_suffix>` for the bucket's own region.
+    regional: List[String],
+    // `<label>.<dns_suffix>` for `global_region` only.
+    global: List[String],
+    global_region: String,
+    // `<label>.<dns_suffix>` for any region, virtual-hosted style only.
+    accelerate: List[String]
+}
+
+fn partitions() -> List[Partition] {
+    [
+        Partition(regions: "", dns_suffix: "amazonaws.com", dual_stack_dns_suffix: "api.aws",
+            regional: ["s3.", "s3-", "s3.dualstack.", "s3-fips.", "s3-fips.dualstack."],
+            global: ["s3", "s3-external-1"], global_region: "us-east-1",
+            accelerate: ["s3-accelerate", "s3-accelerate.dualstack"]),
+        Partition(regions: "cn-", dns_suffix: "amazonaws.com.cn",
+            dual_stack_dns_suffix: "api.amazonwebservices.com.cn",
+            regional: ["s3.", "s3-", "s3.dualstack."], global: [], global_region: "cn-northwest-1",
+            accelerate: []),
+        Partition(regions: "eusc-de-", dns_suffix: "amazonaws.eu",
+            dual_stack_dns_suffix: "api.amazonwebservices.eu", regional: ["s3."], global: [],
+            global_region: "eusc-de-east-1", accelerate: []),
+        Partition(regions: "us-iso-", dns_suffix: "c2s.ic.gov", dual_stack_dns_suffix: "api.aws.ic.gov",
+            regional: ["s3.", "s3-fips.", "s3-fips.dualstack."], global: [],
+            global_region: "us-iso-east-1", accelerate: []),
+        Partition(regions: "us-isob-", dns_suffix: "sc2s.sgov.gov",
+            dual_stack_dns_suffix: "api.aws.scloud",
+            regional: ["s3.", "s3-fips.", "s3-fips.dualstack."], global: [],
+            global_region: "us-isob-east-1", accelerate: []),
+        Partition(regions: "eu-isoe-", dns_suffix: "cloud.adc-e.uk",
+            dual_stack_dns_suffix: "api.cloud-aws.adc-e.uk", regional: ["s3."], global: [],
+            global_region: "eu-isoe-west-1", accelerate: []),
+        Partition(regions: "us-isof-", dns_suffix: "csp.hci.ic.gov",
+            dual_stack_dns_suffix: "api.aws.hci.ic.gov", regional: ["s3."], global: [],
+            global_region: "us-isof-south-1", accelerate: []),
+        Partition(regions: "us-gov-", dns_suffix: "amazonaws.com", dual_stack_dns_suffix: "api.aws",
+            regional: ["s3.", "s3-", "s3.dualstack.", "s3-fips.", "s3-fips.dualstack."],
+            global: [], global_region: "us-gov-west-1",
+            accelerate: ["s3-accelerate", "s3-accelerate.dualstack"]),
+    ]
+}
+
 fn ends_in_label(host: Bytes, end: u64, suffix: Bytes) -> bool {
     let k = list.len(suffix)
     end >= k && std.http1.equal_ascii(list.slice(host, end - k, end), suffix) && (end == k ||
@@ -109,47 +174,52 @@ fn under_aws_suffix(host: String) -> bool {
     while end > 0 && b[end - 1] == b'.' {
         end -= 1
     }
-    ends_in_label(b, end, b"amazonaws.com") || ends_in_label(b, end, b"amazonaws.com.cn")
+    for p in partitions() {
+        if ends_in_label(b, end, string.as_bytes(p.dns_suffix)) ||
+            ends_in_label(b, end, string.as_bytes(p.dual_stack_dns_suffix)) {
+            return true
+        }
+    }
+    false
 }
 
-// The service-host grammar in SPEC.md "Lifecycle inspection", taken from
-// https://docs.aws.amazon.com/general/latest/gr/s3.html (regional, dual-stack
-// and FIPS forms),
-// https://docs.aws.amazon.com/AmazonS3/latest/userguide/VirtualHosting.html#VirtualHostingBackwardsCompatibility
-// (s3-<region> and the s3.amazonaws.com global endpoint),
-// https://docs.aws.amazon.com/AmazonS3/latest/userguide/transfer-acceleration-getting-started.html
-// (s3-accelerate, virtual-hosted only),
-// https://docs.amazonaws.cn/en_us/AmazonS3/latest/userguide/VirtualHosting.html
-// (the amazonaws.com.cn partition) and the S3 entries of AWS's published
-// endpoint data, botocore/data/endpoints.json at
-// https://github.com/boto/botocore/blob/eafc5e206d781347b74210db3059608ca0e8a284/botocore/data/endpoints.json
-// (s3.dualstack.<region>.amazonaws.com.cn and s3-external-1 in us-east-1).
+// The partition row of a region: the first whose prefix it carries, else `aws`.
+fn partition_of(rows: List[Partition], aws_region: String) -> u64 {
+    let mut i = 0u64
+    for p in rows {
+        if string.byte_len(p.regions) > 0 && string.starts_with(aws_region, p.regions) {
+            return i
+        }
+        i += 1
+    }
+    0
+}
+
+// A service host of the bucket's region in its partition's row, without the
+// bucket label.
 fn aws_service_host(host: String, aws_region: String, style: s3.Style) -> bool {
     if !aws_region_name(aws_region) {
         return false
     }
-    let china = string.starts_with(aws_region, "cn-")
-    let suffix = if china {
-        ".amazonaws.com.cn"
-    } else {
-        ".amazonaws.com"
-    }
-    if !string.ends_with(host, suffix) {
+    let rows = partitions()
+    let p = rows[partition_of(rows, aws_region)]
+    let n = string.byte_len(host)
+    let k = string.byte_len(p.dns_suffix)
+    if n <= k + 1 || !string.ends_with(host, p.dns_suffix) || string.as_bytes(host)[n - k - 1] != b'.' {
         return false
     }
-    let label = string.slice(host, 0, string.byte_len(host) - string.byte_len(suffix))
-    if !china && (label == "s3" || label == "s3-external-1") {
-        return aws_region == "us-east-1"
+    let label = string.slice(host, 0, n - k - 1)
+    for name in p.global {
+        if label == name {
+            return aws_region == p.global_region
+        }
     }
-    if !china && (label == "s3-accelerate" || label == "s3-accelerate.dualstack") {
-        return style == Virtual
+    for name in p.accelerate {
+        if label == name {
+            return style == Virtual
+        }
     }
-    let forms: List[String] = if china {
-        ["s3.", "s3-", "s3.dualstack."]
-    } else {
-        ["s3.", "s3-", "s3.dualstack.", "s3-fips.", "s3-fips.dualstack."]
-    }
-    for form in forms {
+    for form in p.regional {
         if string.starts_with(label, form) && string.slice(label, string.byte_len(form),
             string.byte_len(label)) == aws_region {
             return true

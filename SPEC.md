@@ -252,8 +252,8 @@ host>` in virtual-hosted style and the endpoint host in path style.
 
 #### AWS endpoints
 
-The endpoint is AWS exactly when the connected host is one of these service
-hosts in path style, or `<bucket>.` followed by one of them in
+The endpoint is AWS exactly when the connected host is a service host of the
+bucket's partition in path style, or `<bucket>.` followed by one in
 virtual-hosted style, written in lowercase with no trailing dot and no
 explicit port, where `<bucket>` is the bucket's name and `<region>` is its
 `aws_region` (lowercase letters, digits and `-`, 1 to 32 bytes, starting and
@@ -261,32 +261,51 @@ ending with a letter or digit). An empty port (`host:`) is the default port
 ([RFC 3986 §6.2.3](https://www.rfc-editor.org/rfc/rfc3986#section-6.2.3)),
 not an explicit one.
 
-| Service host | Regions | Style | Source |
-| --- | --- | --- | --- |
-| `s3.<region>.amazonaws.com` | not `cn-*` | both | [S3 endpoints](https://docs.aws.amazon.com/general/latest/gr/s3.html) |
-| `s3.dualstack.<region>.amazonaws.com` | not `cn-*` | both | [S3 endpoints](https://docs.aws.amazon.com/general/latest/gr/s3.html) |
-| `s3-fips.<region>.amazonaws.com` | not `cn-*` | both | [S3 endpoints](https://docs.aws.amazon.com/general/latest/gr/s3.html) |
-| `s3-fips.dualstack.<region>.amazonaws.com` | not `cn-*` | both | [S3 endpoints](https://docs.aws.amazon.com/general/latest/gr/s3.html) |
-| `s3-<region>.amazonaws.com` | not `cn-*` | both | [Legacy endpoints](https://docs.aws.amazon.com/AmazonS3/latest/userguide/VirtualHosting.html#s3-dash-region) |
-| `s3.amazonaws.com` | `us-east-1` only | both | [Legacy global endpoint](https://docs.aws.amazon.com/AmazonS3/latest/userguide/VirtualHosting.html#deprecated-global-endpoint) |
-| `s3-external-1.amazonaws.com` | `us-east-1` only | both | [AWS endpoint data](https://github.com/boto/botocore/blob/eafc5e206d781347b74210db3059608ca0e8a284/botocore/data/endpoints.json) |
-| `s3-accelerate.amazonaws.com` | not `cn-*` | virtual only | [Transfer Acceleration](https://docs.aws.amazon.com/AmazonS3/latest/userguide/transfer-acceleration-getting-started.html) |
-| `s3-accelerate.dualstack.amazonaws.com` | not `cn-*` | virtual only | [Transfer Acceleration](https://docs.aws.amazon.com/AmazonS3/latest/userguide/transfer-acceleration-getting-started.html) |
-| `s3.<region>.amazonaws.com.cn` | `cn-*` | both | [China virtual hosting](https://docs.amazonaws.cn/en_us/AmazonS3/latest/userguide/VirtualHosting.html) |
-| `s3-<region>.amazonaws.com.cn` | `cn-*` | both | [China virtual hosting](https://docs.amazonaws.cn/en_us/AmazonS3/latest/userguide/VirtualHosting.html) |
-| `s3.dualstack.<region>.amazonaws.com.cn` | `cn-*` | both | [AWS endpoint data](https://github.com/boto/botocore/blob/eafc5e206d781347b74210db3059608ca0e8a284/botocore/data/endpoints.json) |
+The bucket's partition is the first row below whose region prefix starts
+`aws_region`, and `aws` when none does, as botocore picks the first partition
+for a region that matches no other. Each row is one partition of
+[`partitions.json`](https://github.com/boto/botocore/blob/eafc5e206d781347b74210db3059608ca0e8a284/botocore/data/partitions.json): its
+`dnsSuffix`, `dualStackDnsSuffix`, the fixed prefix of its `regionRegex`, and
+its `implicitGlobalRegion` as the global region.
 
-The rule fails closed. A connected host that equals or ends in
-`.amazonaws.com` or `.amazonaws.com.cn`, compared without case and ignoring
-trailing dots, and is not exactly a row above (after `<bucket>.` in
-virtual-hosted style) is refused with `UnsupportedBinding`. So is one that a
-dotted bucket and a non-AWS endpoint host spell together, such as bucket
-`s3.us-east-1.amazonaws` on endpoint `https://com`. That covers
-uppercase or trailing-dot spellings, an explicit port, a region that differs
-from `aws_region` or from the partition, the global endpoint outside
-`us-east-1`, path-style acceleration, FIPS or acceleration in China, access
-point, control and VPC endpoint hosts, and a bucket already in the
-configured host. Every other host is a non-AWS endpoint.
+| Partition | Region prefix | `dnsSuffix` | `dualStackDnsSuffix` | Regional labels | Global labels | Acceleration labels |
+| --- | --- | --- | --- | --- | --- | --- |
+| `aws` | (any other) | `amazonaws.com` | `api.aws` | `s3.`, `s3-`, `s3.dualstack.`, `s3-fips.`, `s3-fips.dualstack.` | `s3`, `s3-external-1` (global region `us-east-1`) | `s3-accelerate`, `s3-accelerate.dualstack` |
+| `aws-cn` | `cn-` | `amazonaws.com.cn` | `api.amazonwebservices.com.cn` | `s3.`, `s3-`, `s3.dualstack.` | none | none |
+| `aws-eusc` | `eusc-de-` | `amazonaws.eu` | `api.amazonwebservices.eu` | `s3.` | none | none |
+| `aws-iso` | `us-iso-` | `c2s.ic.gov` | `api.aws.ic.gov` | `s3.`, `s3-fips.`, `s3-fips.dualstack.` | none | none |
+| `aws-iso-b` | `us-isob-` | `sc2s.sgov.gov` | `api.aws.scloud` | `s3.`, `s3-fips.`, `s3-fips.dualstack.` | none | none |
+| `aws-iso-e` | `eu-isoe-` | `cloud.adc-e.uk` | `api.cloud-aws.adc-e.uk` | `s3.` | none | none |
+| `aws-iso-f` | `us-isof-` | `csp.hci.ic.gov` | `api.aws.hci.ic.gov` | `s3.` | none | none |
+| `aws-us-gov` | `us-gov-` | `amazonaws.com` | `api.aws` | `s3.`, `s3-`, `s3.dualstack.`, `s3-fips.`, `s3-fips.dualstack.` | none | `s3-accelerate`, `s3-accelerate.dualstack` |
+
+A service host is `<regional label><region>.<dnsSuffix>`,
+`<global label>.<dnsSuffix>` when `<region>` is the global region, or
+`<acceleration label>.<dnsSuffix>` in virtual-hosted style only. No S3 host is
+built on a `dualStackDnsSuffix`. The labels come from
+[S3 endpoints](https://docs.aws.amazon.com/general/latest/gr/s3.html)
+(regional, dual-stack and FIPS),
+[legacy endpoints](https://docs.aws.amazon.com/AmazonS3/latest/userguide/VirtualHosting.html#VirtualHostingBackwardsCompatibility)
+(`s3-<region>` and the global `s3.amazonaws.com`),
+[Transfer Acceleration](https://docs.aws.amazon.com/AmazonS3/latest/userguide/transfer-acceleration-getting-started.html),
+[China virtual hosting](https://docs.amazonaws.cn/en_us/AmazonS3/latest/userguide/VirtualHosting.html),
+and the S3 hostnames of [`endpoints.json`](https://github.com/boto/botocore/blob/eafc5e206d781347b74210db3059608ca0e8a284/botocore/data/endpoints.json)
+(China dual-stack, `s3-external-1`, and the isolated and European Sovereign
+Cloud partitions).
+
+The rule fails closed. A connected host that equals or ends in any
+`dnsSuffix` or `dualStackDnsSuffix` above, compared without case and ignoring
+trailing dots, and is not exactly a service host of the bucket's partition
+(after `<bucket>.` in virtual-hosted style) is refused with
+`UnsupportedBinding`. So is one that a dotted bucket and a non-AWS endpoint
+host spell together, such as bucket `s3.us-east-1.amazonaws` on endpoint
+`https://com`. That covers uppercase or trailing-dot spellings, an explicit
+port, a region that differs from `aws_region` or a host in another
+partition, any host under a `dualStackDnsSuffix`, the global endpoint outside
+`us-east-1`, path-style acceleration, a label the partition's row lacks (such
+as FIPS or acceleration in China), access point, control and VPC endpoint
+hosts, and a bucket already in the configured host. Every other host is a
+non-AWS endpoint.
 
 `inspect_lifecycle(mut reader, prefix, deadline_ns)` reads
 [GetBucketLifecycleConfiguration](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketLifecycleConfiguration.html)
