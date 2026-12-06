@@ -1,0 +1,123 @@
+// What a bucket does to keep overwritten and deleted objects: its
+// versioning state and what its lifecycle rules do to one key prefix. The
+// lifecycle rules are parsed once, by `lifecycle_policy.interpret`, which
+// `inspect_lifecycle` also reads through.
+
+pub type Rule = lifecycle_policy.Rule
+
+/// The answer to GetBucketVersioning. `Off` is a bucket that never had
+/// versioning (no `Status`). `Denied` is a 401 or 403. `Unknown` is any
+/// other failure to answer, including a document this reader does not know.
+pub type Versioning: send = Enabled | Suspended | Off | Unknown(s3.Error) | Denied
+
+/// The answer to GetBucketLifecycleConfiguration for one key prefix.
+pub type Retention: send = Answered(RetentionRules) | Unknown(s3.Error) | Denied
+
+/// What the enabled lifecycle rules do to keys under the prefix.
+///
+/// A rule *covers* the prefix when its filter is a plain key prefix (the
+/// legacy top-level `Prefix`, a `Filter` with only `Prefix`, or an empty
+/// `Filter`) that is itself a prefix of the given prefix, with no tag or
+/// size filter. A rule *reaches* the prefix when its filter can match some
+/// key under it: its key prefix and the given prefix are prefixes one of
+/// the other, whatever its tag or size filter.
+pub type RetentionRules: send {
+    /// The fewest `NoncurrentDays` of a `NoncurrentVersionExpiration`
+    /// without `NewerNoncurrentVersions` in a rule that covers the prefix;
+    /// None when no rule does.
+    noncurrent_days: Option[u32],
+    /// The fewest `NoncurrentDays` of any `NoncurrentVersionExpiration`, with
+    /// or without `NewerNoncurrentVersions`, in any rule that reaches the
+    /// prefix: the soonest any noncurrent version under it can be deleted.
+    shortest_noncurrent_days: Option[u32],
+    /// Whether a rule that covers the prefix removes expired delete markers.
+    delete_markers_removed: bool,
+    /// The IDs of the rules that reach the prefix and expire current objects
+    /// by `Days` or `Date`, in document order; None for a rule with no ID.
+    current_expiry: List[Option[String]],
+    /// Every enabled rule that reaches the prefix, in document order.
+    rules: List[Rule]
+}
+
+fn lower(found: Option[u32], days: u32) -> Option[u32] noalloc {
+    match found {
+        Some(n) if n <= days => Some(n),
+        _ => Some(days),
+    }
+}
+
+pkg fn retention(take rules: List[Rule], prefix: String) -> RetentionRules {
+    let mut noncurrent_days: Option[u32] = None
+    let mut shortest_noncurrent_days: Option[u32] = None
+    let mut delete_markers_removed = false
+    let mut current_expiry: List[Option[String]] = list.new()
+    for rule in rules {
+        let covers = !rule.tagged && !rule.sized && string.starts_with(prefix, rule.prefix)
+        let mut expires_current = false
+        for step in rule.actions {
+            match step {
+                ExpireNoncurrent(days, newer_versions) => {
+                    shortest_noncurrent_days = lower(shortest_noncurrent_days, days)
+                    if covers && newer_versions == None {
+                        noncurrent_days = lower(noncurrent_days, days)
+                    }
+                },
+                RemoveDeleteMarker(enabled: true) if covers => {
+                    delete_markers_removed = true
+                },
+                ExpireCurrent(_) => {
+                    expires_current = true
+                },
+                _ => (),
+            }
+        }
+        if expires_current {
+            list.push(mut current_expiry, clone(rule.id))
+        }
+    }
+    RetentionRules(
+        noncurrent_days,
+        shortest_noncurrent_days,
+        delete_markers_removed,
+        current_expiry: take current_expiry,
+        rules: take rules,
+    )
+}
+
+// Only the documented states are answers: `Status` absent, `Enabled` or
+// `Suspended`, beside an optional `MfaDelete` of `Enabled` or `Disabled`.
+pkg fn versioning(body: Bytes) -> Versioning {
+    let Ok(root) = lifecycle_xml.document(body) else {
+        return Unknown(Fatal(Malformed))
+    }
+    if root.name != "VersioningConfiguration" {
+        return Unknown(Fatal(Malformed))
+    }
+    let Ok(fields) = lifecycle_xml.fields(root, ["Status", "MfaDelete"]) else {
+        return Unknown(Fatal(Malformed))
+    }
+    if let Some(mfa) = map.get(fields, "MfaDelete") {
+        if mfa != "Enabled" && mfa != "Disabled" {
+            return Unknown(Fatal(Malformed))
+        }
+    }
+    match map.get(fields, "Status") {
+        None => Off,
+        Some(status) if status == "Enabled" => Enabled,
+        Some(status) if status == "Suspended" => Suspended,
+        _ => Unknown(Fatal(Malformed)),
+    }
+}
+
+// The `Code` of an S3 error document, or nothing.
+pkg fn error_code(body: Bytes) -> Bytes {
+    let Ok(root) = lifecycle_xml.document(body) else {
+        return list.new()
+    }
+    for child in root.children {
+        if child.name == "Code" && list.len(child.children) == 0 {
+            return string.into_bytes(clone(child.text))
+        }
+    }
+    list.new()
+}

@@ -78,7 +78,7 @@ the operation uses a no-clobber precondition.
 | `fetch_range(key, lo, hi, take into, deadline_ns)` | Appends the requested half-open interval. Metadata includes the full object's size. |
 | `pause_retry(attempt, deadline_ns)` | Waits with bounded transport backoff and jitter between attempts of a multi-request operation. Attempt 0 is the first retry. |
 | `fetch_parts(key, take buffers, deadline_ns)` | Reads contiguous ranges sized by each buffer’s spare capacity, with a single ETag pinned across the lanes. Appends bytes to the original buffers in order and leaves unused buffers as supplied. |
-| `store(key, take body, deadline_ns)` | Overwrites a key and returns metadata and the caller's buffer. |
+| `store(key, take body, deadline_ns)` | Overwrites a key and returns metadata and the caller's buffer. `Meta.version` is the `x-amz-version-id` the bucket answered, or `None` on a bucket without versioning (S3 answers `null` there). Every read and write that returns `Meta` fills it the same way. |
 | `store_no_clobber(key, take body, deadline_ns)` | Conditionally creates the key and returns `Created` or `Exists` with the caller's buffer. |
 | `store_no_clobber_source(key, take source, deadline_ns)` | Uses the same precondition and resolution with a replayable fixed-length `PutSource`. |
 | `store_if(key, pre, take body, deadline_ns)` | Sends `If-Match` for `Match(etag)` or `If-None-Match: *` for `Absent`. Returns `Applied(meta)` or `Mismatch` with the original body. |
@@ -86,7 +86,10 @@ the operation uses a no-clobber precondition.
 | `store_if_issue(key, pre, take body, deadline_ns)` | Returns `PendingStore` as soon as the lane accepts the retrying PUT. A precondition refusal or closed lane returns the original body and error. |
 | `store_if_finish(take pending)` | On the issuing client, waits for that PUT's result and returns the original body. The lane runs the retries even if the caller drops the pending result. |
 | `list(mut out, prefix, after, limit, deadline_ns)` | Appends one lexical page of at most `limit` entries, capped by the S3 maximum `LIST_PAGE_MAX`. Returns `TooLarge` for zero or if it cannot reserve room for the page. If `Page.truncated` is true, use `push_key` to write `Page.after` into an empty string and pass that key as `after` on the next call. |
-| `erase(key, deadline_ns)` | Deletes a key. An absent key is success. |
+| `erase(key, deadline_ns)` | Deletes a key. An absent key is success. Under versioning this adds a delete marker and keeps the object as a noncurrent version. |
+| `erase_version(key, version, deadline_ns)` | Deletes one version for good ([DeleteObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html) with `versionId`). A credential without `s3:DeleteObjectVersion` answers `Fatal(Status(403, code))`; a version the bucket does not have answers `NotFound`. |
+| `inspect_versioning(deadline_ns)` | Reads [GetBucketVersioning](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketVersioning.html). See [Protection inspection](#protection-inspection). |
+| `inspect_retention(prefix, deadline_ns)` | Reads the lifecycle configuration for one key prefix. See [Protection inspection](#protection-inspection). |
 | `upload(key, mode, deadline_ns)` | Begins a multipart upload and assigns the put-id. |
 | `parts(mut upload, take bodies, deadline_ns)` | Uploads a batch concurrently, numbers parts in input order across calls, and returns the buffers. If a batch fails, its part numbers can be reused by retrying it. |
 | `complete(take upload, deadline_ns)` | Publishes the multipart object. In `NoClobber` mode it sends `If-None-Match: *`. |
@@ -335,6 +338,34 @@ rejects partial bodies and bounds policy XML to 1 MiB, 1000 rules, 32000
 elements and eight levels. An unsupported XML representation also returns
 `Unknown`.
 
+### Protection inspection
+
+`inspect_versioning(mut c, deadline_ns) -> Versioning` answers `Enabled`,
+`Suspended`, `Off` (a configuration with no `Status`: the bucket never had
+versioning), `Denied` (HTTP 401 or 403 other than `ExpiredToken`) or
+`Unknown(error)` for any other failure, including an unknown `Status` or
+`MfaDelete` value and a 404.
+
+`inspect_retention(mut c, prefix, deadline_ns) -> Retention` reads
+GetBucketLifecycleConfiguration through the same parser as
+`inspect_lifecycle` and answers `Answered(RetentionRules)`, `Denied` or
+`Unknown(error)` the same way. A bound 404 `NoSuchLifecycleConfiguration`
+is `Answered` with no rules. A rule *reaches* the prefix when it is enabled
+and its prefix and the given prefix are prefixes one of the other; it
+*covers* the prefix when, in addition, its filter has no tag or size
+predicate and its prefix is a prefix of the given one. `RetentionRules`
+holds:
+
+| Field | Meaning |
+|---|---|
+| `noncurrent_days` | The smallest `NoncurrentDays` among covering rules without `NewerNoncurrentVersions`, or `None` |
+| `shortest_noncurrent_days` | The smallest `NoncurrentDays` among all reaching rules, or `None` |
+| `delete_markers_removed` | Whether a covering rule sets `ExpiredObjectDeleteMarker` true |
+| `current_expiry` | The IDs of reaching rules that expire current objects (`Expiration` Days or Date), once each, in document order |
+| `rules` | Every reaching rule as a `LifecycleRule`: ID, prefix, whether it is tagged or sized, and its actions |
+
+A document over the 32 KiB control buffer answers `Unknown(TooLarge)`.
+
 ### S3-2: Range reads
 
 `content_range` parses a response of the form `bytes first-last/size` and rejects reversed or out-of-bounds ranges. `decimal` parses an unsigned 64-bit decimal field.
@@ -471,7 +502,9 @@ test signing key with the `verify` or `mac` policy. The mock accepts a
 signed SHA-256 payload hash or `UNSIGNED-PAYLOAD`. It provides no host network
 access.
 
-PUT and multipart completion support `If-None-Match` and `If-Match`. GET
+PUT and multipart completion support `If-None-Match` and `If-Match`.
+`If-Match` on a key with no current object answers 404 `NoSuchKey`, as S3
+does; only a present object with another ETag answers 412. GET
 supports a single range, optionally pinned with `If-Match`. HEAD
 returns the object's length, ETag and user metadata. A matching `If-None-Match` on GET returns 304. The bucket location fixture returns an empty self-closing `LocationConstraint` for `us-east-1` (or an empty region) and a paired `LocationConstraint` with the configured region otherwise, and its encryption fixture returns `AES256`. ListObjectsV2 orders keys
 lexically and supports prefix, start-after, max-keys and continuation tokens.
@@ -599,6 +632,34 @@ task after the clients are gone. It ignores `spec.seed`.
 | `latency_ns` | 0 | Propagation time of every request on the link |
 | `max_body` | 16 MiB | The largest request body the server accepts |
 | `server_bytes` | 32 MiB | The server task's memory |
+| `protection` | `Protected` | How the bucket keeps versions and answers inspection |
+
+`s3.sim.Protection` defaults to a protected bucket: versioning `Enabled`,
+one enabled whole-bucket lifecycle rule `keep-versions` that expires
+noncurrent versions after 7 days and removes expired delete markers, and a
+credential that may not delete a version (a DELETE with `versionId` answers
+403 `AccessDenied`). Under versioning every put and multipart completion
+answers `x-amz-version-id` and keeps the version it replaces as noncurrent
+(its ID only, not its bytes); a plain delete makes the current object
+noncurrent, adds a delete marker and answers `x-amz-delete-marker: true`; a
+key whose current version is a delete marker is absent to reads and
+conditional writes. The `Report`'s `noncurrent` maps each key to its
+noncurrent versions and delete markers, oldest first. Each other value
+changes one thing:
+
+| Switch | Effect |
+|---|---|
+| `VersioningSuspended`, `VersioningOff` | Versioning answers `Suspended` or no `Status`; the bucket keeps no versions and answers no version IDs |
+| `NoNoncurrentRule` | The rule only removes expired delete markers |
+| `NoncurrentDays(n)` | The rule expires noncurrent versions after `n` days |
+| `NewerNoncurrentVersions(n)` | The rule keeps `n` newer noncurrent versions |
+| `KeepsDeleteMarkers` | The rule's `ExpiredObjectDeleteMarker` is false |
+| `TaggedRule` | The only rule is tag-filtered and expires noncurrent versions after 7 days |
+| `ExpiresCurrent` | A second rule, `expire-current`, expires current objects after 30 days |
+| `InspectionDenied` | Both inspections answer 403 `AccessDenied` |
+| `InspectionUnknown` | Both inspections answer 501 `NotImplemented` |
+| `MayPurge` | A delete by version ID of a noncurrent version succeeds (204); of the current version it answers 501, as the simulator keeps no bytes to promote |
+| `Answers(versioning, lifecycle)` | The inspections answer these statuses and bodies verbatim; versions are kept as under `Protected` |
 
 The bucket answers at `bucket.s3.test` (127.0.0.1:8080, which a `cut` may
 cut) and at `bucket.spare.test` (127.0.0.2:8080, never cut). Clients sign

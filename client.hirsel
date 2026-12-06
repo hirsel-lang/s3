@@ -23,11 +23,21 @@ pub type ETag: key {
     len: u64
 }
 
+/// An object version's ID, from `x-amz-version-id`. A longer ID is refused as malformed.
+pub type VersionId: key {
+    octets: Inline[u8, 256],
+    len: u64
+}
+
+/// `version` is the `x-amz-version-id` the store answered: the version a put
+/// created or a read returned. It is None on a bucket that never had
+/// versioning, and None for the `null` version a suspended bucket writes.
 pub type Meta: send {
     size: u64,
     etag: ETag,
     crc64: Option[u64],
-    put_id: Option[Inline[u8, 16]]
+    put_id: Option[Inline[u8, 16]],
+    version: Option[VersionId]
 }
 
 pub type Created: send = Created(Meta) | Exists
@@ -116,6 +126,14 @@ pub type Page: send {
 }
 
 /// Appends the key's text. Alloc: growth of `out` by the key's length.
+/// Appends the version ID's text. Alloc: growth of `out` by the ID's length.
+pub fn push_version(mut out: String, version: VersionId) {
+    let Some(text) = string.view_utf8(bytebuf.view_inline(version.octets, 0, version.len)) else {
+        fail("version ID is not UTF-8")
+    }
+    string.push(mut out, text)
+}
+
 pub fn push_key(mut out: String, key: Key) {
     let Some(text) = string.view_utf8(bytebuf.view_inline(key.octets, 0, key.len)) else {
         fail("object key is not UTF-8")
@@ -295,6 +313,7 @@ type Value: send =
     | Existing
     | NotModified
     | BucketSetting(String)
+    | BucketDocument(u16, Bytes)
     | Listed(Page)
     | Initiated(String)
     | Pending(List[String], List[String], bool, Option[UploadCursor])
@@ -992,6 +1011,19 @@ fn open_part(head: std.http_client.ResponseHead, want: std.http_range.Want, stat
     Received(Headed(Part(status, first, end, size: range.size, etag: tag)))
 }
 
+// A bucket-configuration read answers with its document, a 404 whose code the
+// caller reads, or a refusal. An expired token still renews and a server
+// failure still retries through `wire_request.classify`.
+fn bucket_answer(status: u16, body: Bytes) -> bool {
+    if status == 200 {
+        return !xml_reply.has_element(body, b"Error")
+    }
+    if status == 401 || status == 403 {
+        return status_failure(status, body).code != string.as_bytes("ExpiredToken")
+    }
+    status == 404
+}
+
 fn receive_control(mut c: std.http_client.Connection, octets: u64, put: Option[Inline[u8, 16]],
     op: Operation, status: u16, prefix: String, list_limit: u32, mut entries: List[Entry],
     mut buffer: Bytes, mut probe: Bytes, mut scratch: ListScratch) -> Exchange waits {
@@ -1004,6 +1036,10 @@ fn receive_control(mut c: std.http_client.Connection, octets: u64, put: Option[I
     }
     if op == S3FetchChanged && status == 304 {
         return Received(NotModified)
+    }
+    if (op == S3GetBucketVersioning || op == S3GetBucketLifecycle) && bucket_answer(status,
+        buffer) {
+        return Received(BucketDocument(status, clone(buffer)))
     }
     if status < 200 || status >= 300 || xml_reply.has_element(buffer, b"Error") {
         return interpret_error(op, status, buffer)
@@ -2405,7 +2441,7 @@ pub fn start(n: Net, tasks: Tasks, take bucket: Bucket, take credentials_set: cr
     let mut inputs: List[Sender[LaneMessage]] = list.with_capacity(lanes)
     let mut workers: List[Task[()]] = list.with_capacity(lanes)
     let mut reports: List[Latest[LaneCounts]] = list.with_capacity(lanes)
-    let initial = wire_request.LaneCounts(rows: [wire_request.EMPTY_REQUEST_COUNTS; 19])
+    let initial = wire_request.LaneCounts(rows: [wire_request.EMPTY_REQUEST_COUNTS; 22])
     let mut replies: List[Sender[PoolReply]] = list.with_capacity(lanes + 1)
     let mut send_credentials: List[Sender[cred.Credentials]] = list.new()
     if has_source(source) {
@@ -2699,6 +2735,69 @@ fn read_bucket_setting(mut c: Client, op: Operation, query: String, deadline_ns:
 
 pub fn bucket_location(mut c: Client, deadline_ns: u64) -> Result[String, Error] waits {
     read_bucket_setting(mut c, S3GetBucketLocation, "location=", deadline_ns)
+}
+
+fn read_bucket_document(mut c: Client, op: Operation, query: String, deadline_ns: u64) -> Result[
+    (u16, Bytes), Error] waits {
+    make_path(mut c.requests.path, c.requests.bucket, "", true)
+    let path = replace(mut c.requests.path, string.new())
+    let mut request = new_job(op, take path, list.new(), deadline_ns)
+    request.query = string.from(query)
+    let Reply(result: take received, ..) = run(mut c, take request)
+    match take received {
+        Ok(BucketDocument(status, take body)) => Ok((status, take body)),
+        Error(take problem) => Error(take problem),
+        _ => Error(Fatal(Malformed)),
+    }
+}
+
+pub type Versioning = protection.Versioning
+
+pub type Retention = protection.Retention
+
+pub type RetentionRules = protection.RetentionRules
+
+/// Reads the bucket's versioning state (GetBucketVersioning) with the
+/// client's credential. `Off` is a bucket that never had versioning;
+/// `Denied` is a 401 or 403; `Unknown` is any other failure to answer.
+pub fn inspect_versioning(mut c: Client, deadline_ns: u64) -> Versioning waits {
+    match read_bucket_document(mut c, S3GetBucketVersioning, "versioning=", deadline_ns) {
+        Ok((status, take body)) => if status == 200 {
+            protection.versioning(body)
+        } else if status == 404 {
+            Unknown(Fatal(Status(404, protection.error_code(body))))
+        } else {
+            Denied
+        },
+        Error(take problem) => Unknown(take problem),
+    }
+}
+
+/// Reads the bucket's lifecycle configuration with the client's credential
+/// and answers what it does to keys under `prefix` (at most 1024 bytes):
+/// see `RetentionRules`. A bucket with no configuration answers with no
+/// rules. `Denied` and `Unknown` are as for `inspect_versioning`.
+pub fn inspect_retention(mut c: Client, prefix: String, deadline_ns: u64) -> Retention waits {
+    if string.byte_len(prefix) > 1024 {
+        return Unknown(Fatal(Malformed))
+    }
+    match read_bucket_document(mut c, S3GetBucketLifecycle, "lifecycle=", deadline_ns) {
+        Ok((status, take body)) => if status == 200 {
+            match lifecycle_policy.interpret(body, prefix) {
+                Ok(take rules) => Answered(protection.retention(take rules, prefix)),
+                Error(_) => Unknown(Fatal(Malformed)),
+            }
+        } else if status == 404 {
+            match lifecycle_policy.absence(body, c.requests.bucket.bucket,
+                c.requests.bucket.aws_region) {
+                Ok(()) => Answered(protection.retention(list.new(), prefix)),
+                Error(_) => Unknown(Fatal(Status(404, protection.error_code(body)))),
+            }
+        } else {
+            Denied
+        },
+        Error(take problem) => Unknown(take problem),
+    }
 }
 
 pub type LifecycleReader = lifecycle_reader.Reader
@@ -3093,6 +3192,21 @@ fn conditional_reply(take reply: Reply) -> (Result[Conditional, Error], Bytes) n
 
 pub fn erase(mut c: Client, key: String, deadline_ns: u64) -> Result[(), Error] waits {
     let request = object_job(mut c, S3Erase, key, list.new(), deadline_ns)
+    let Reply(result: take result, ..) = run(mut c, take request)
+    as_unit(take result)
+}
+
+/// Deletes one version of an object for good (DeleteObject with
+/// `versionId`). A credential without `s3:DeleteObjectVersion` answers
+/// `Fatal(Status(403, code))`; a version the bucket does not have answers
+/// `NotFound`.
+pub fn erase_version(mut c: Client, key: String, version: VersionId, deadline_ns: u64) -> Result[
+    (), Error] waits {
+    let mut request = object_job(mut c, S3EraseVersion, key, list.new(), deadline_ns)
+    let mut query = string.from("versionId=")
+    wire_request.percent_encode(mut query, bytebuf.view_inline(version.octets, 0, version.len),
+        false)
+    request.query = take query
     let Reply(result: take result, ..) = run(mut c, take request)
     as_unit(take result)
 }

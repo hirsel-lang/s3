@@ -17,6 +17,9 @@ pub type Operation: key =
     | S3Head
     | S3ListUploads
     | S3GetBucketLocation
+    | S3GetBucketVersioning
+    | S3GetBucketLifecycle
+    | S3EraseVersion
 
 /// The wire operation or purpose of a Bucket request.
 pub type RequestKind: key = ObjectRequest(Operation) | ReconcileWrite | ValidateCredentials
@@ -43,7 +46,7 @@ pub const EMPTY_REQUEST_COUNTS: RequestCounts = RequestCounts(jobs: 0, attempts:
     starts: 0, responses: 0, successes: 0)
 
 pub type LaneCounts: shareable + send {
-    rows: Inline[RequestCounts, 19]
+    rows: Inline[RequestCounts, 22]
 }
 
 pub fn request_index(kind: RequestKind) -> u64 noalloc {
@@ -65,8 +68,11 @@ pub fn request_index(kind: RequestKind) -> u64 noalloc {
         ObjectRequest(S3Head) => 14,
         ObjectRequest(S3ListUploads) => 15,
         ObjectRequest(S3GetBucketLocation) => 16,
-        ReconcileWrite => 17,
-        ValidateCredentials => 18,
+        ObjectRequest(S3GetBucketVersioning) => 17,
+        ObjectRequest(S3GetBucketLifecycle) => 18,
+        ObjectRequest(S3EraseVersion) => 19,
+        ReconcileWrite => 20,
+        ValidateCredentials => 21,
     }
 }
 
@@ -103,6 +109,8 @@ pub fn method(op: Operation) -> String noalloc {
         S3FetchRange => "GET",
         S3FetchChanged => "GET",
         S3GetBucketLocation => "GET",
+        S3GetBucketVersioning => "GET",
+        S3GetBucketLifecycle => "GET",
         S3ListObjects => "GET",
         S3ListUploads => "GET",
         S3Head => "HEAD",
@@ -111,6 +119,7 @@ pub fn method(op: Operation) -> String noalloc {
         S3PutIf => "PUT",
         S3Part => "PUT",
         S3Erase => "DELETE",
+        S3EraseVersion => "DELETE",
         S3Abort => "DELETE",
         S3Upload => "POST",
         S3Complete => "POST",
@@ -310,7 +319,7 @@ pub fn header(head: std.http_client.ResponseHead, name: String) -> Option[View[
 }
 
 pub fn new_meta() -> s3.Meta noalloc {
-    s3.Meta(size: 0, etag: empty_tag(), crc64: None, put_id: None)
+    s3.Meta(size: 0, etag: empty_tag(), crc64: None, put_id: None, version: None)
 }
 
 pub fn empty_tag() -> s3.ETag noalloc {
@@ -327,6 +336,27 @@ pub fn etag(data: Bytes) -> Result[s3.ETag, s3.Error] noalloc {
         result.octets[i] = data[i]
     }
     Ok(result)
+}
+
+// The `null` version is the one a bucket without versioning, or with it
+// suspended, writes: no version a caller could name apart from the key.
+pub fn version_id(data: Bytes) -> Result[Option[s3.VersionId], s3.Error] noalloc {
+    if list.len(data) == 4 && data[0] == b'n' && data[1] == b'u' && data[2] == b'l' &&
+        data[3] == b'l' {
+        return Ok(None)
+    }
+    if list.len(data) == 0 || list.len(data) > 256 {
+        return Error(Fatal(Malformed))
+    }
+    let mut result = s3.VersionId(octets: [0; 256], len: list.len(data))
+    for i in 0u64 .. result.len {
+        let b = data[i]
+        if b < 33 || b > 126 {
+            return Error(Fatal(Malformed))
+        }
+        result.octets[i] = b
+    }
+    Ok(Some(result))
 }
 
 pub fn strong_tag(tag: s3.ETag) -> bool noalloc {
@@ -350,6 +380,9 @@ pub fn read_meta(head: std.http_client.ResponseHead, size: u64) -> Result[s3.Met
     }
     if let Some(value) = header(head, "x-amz-meta-hirsel-put-id") {
         out.put_id = decode_id(value)
+    }
+    if let Some(value) = header(head, "x-amz-version-id") {
+        out.version = version_id(value)?
     }
     if let Some(value) = header(head, "x-amz-checksum-crc64nvme") {
         let mut raw: Bytes = list.new()

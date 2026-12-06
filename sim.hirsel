@@ -72,13 +72,62 @@ pub type Config: send {
     holds: List[Hold],
     exists_status: u16,
     fragment_bytes: u64,
-    max_body: u64
+    max_body: u64,
+    protection: Protection
 }
 
+/// How the bucket keeps versions, what it answers to GetBucketVersioning and
+/// GetBucketLifecycleConfiguration, and whether the credential may delete a
+/// version. `Protected` keeps versions, answers versioning `Enabled` and one
+/// enabled whole-bucket rule that expires noncurrent versions after 7 days
+/// and removes expired delete markers, and refuses a delete by version ID
+/// with 403 AccessDenied. Every other value changes one thing:
+/// - `VersioningSuspended`, `VersioningOff`: versioning answers `Suspended`
+///   or has no `Status`, and the bucket keeps no versions;
+/// - `NoNoncurrentRule`: the rule only removes expired delete markers;
+/// - `NoncurrentDays(n)`: the rule expires noncurrent versions after n days;
+/// - `NewerNoncurrentVersions(n)`: the rule keeps n newer noncurrent versions;
+/// - `KeepsDeleteMarkers`: the rule's `ExpiredObjectDeleteMarker` is false;
+/// - `TaggedRule`: the only rule is tag-filtered and expires noncurrent versions;
+/// - `ExpiresCurrent`: a second rule, `expire-current`, expires current objects after 30 days;
+/// - `InspectionDenied`: both inspections answer 403 AccessDenied;
+/// - `InspectionUnknown`: both inspections answer 501 NotImplemented;
+/// - `MayPurge`: a delete by version ID of a noncurrent version succeeds;
+/// - `Answers`: the inspections answer these statuses and bodies verbatim,
+///   and the bucket keeps versions as `Protected` does.
+pub type Protection: send =
+    Protected
+    | VersioningSuspended
+    | VersioningOff
+    | NoNoncurrentRule
+    | NoncurrentDays(u32)
+    | NewerNoncurrentVersions(u32)
+    | KeepsDeleteMarkers
+    | TaggedRule
+    | ExpiresCurrent
+    | InspectionDenied
+    | InspectionUnknown
+    | MayPurge
+    | Answers(versioning: Answer, lifecycle: Answer)
+
+pub type Answer: send {
+    status: u16,
+    body: String
+}
+
+/// `version` is the object's version ID, empty on a bucket that keeps no versions.
 pub type Object: send {
     data: Bytes,
     etag: String,
-    metadata: Map[String, String]
+    metadata: Map[String, String],
+    version: String
+}
+
+/// A noncurrent version or delete marker. The simulator keeps a version's
+/// ID, not its bytes: nothing reads a noncurrent version back.
+pub type Version: send {
+    id: String,
+    marker: bool
 }
 
 pub type Report: send {
@@ -90,6 +139,8 @@ pub type Report: send {
     /// The IDs are shared with `Request.request` and `sim_history.HeadWrite.request`.
     admitted_peers: Map[u64, Addr],
     objects: Map[String, Object],
+    /// Each key's noncurrent versions and delete markers, oldest first.
+    noncurrent: Map[String, List[Version]],
     // The keys of multipart uploads neither completed nor aborted.
     pending: List[String],
     multipart_uploads: u64,
@@ -107,7 +158,8 @@ pub opaque type Endpoint: send {
 type Rules: send {
     exists_status: u16,
     max_body: u64,
-    aws_region: String
+    aws_region: String,
+    protection: Protection
 }
 
 fn scope_region(credential: String) -> String {
@@ -328,6 +380,8 @@ type Bucket {
     head_writes: List[sim_history.HeadWrite],
     requests: List[Request],
     objects: Map[String, Object],
+    noncurrent: Map[String, List[Version]],
+    next_version: u64,
     uploads: Map[String, Upload],
     next_upload: u64,
     writes: u64,
@@ -353,24 +407,28 @@ fn error(status: u16, code: String) -> Response {
     reply(status, xml)
 }
 
-fn conditional_failure(rules: Rules, req: sim_wire.WireRequest, mut objects: Map[String, Object],
-    fault: Fault, writing: bool) -> Option[Response] {
+fn conditional_failure(rules: Rules, req: sim_wire.WireRequest, mut bucket: Bucket, fault: Fault,
+    writing: bool) -> Option[Response] {
     match (fault, writing) {
         (Conflict, true) if map.contains(req.fields, "if-match") => return Some(
             error(409, "ConditionalRequestConflict")),
-        (DeleteConflict, true) if map.contains(req.fields, "if-none-match") && map.contains(objects,
-            req.target.key) => {
-            let _ = map.remove(mut objects, req.target.key)
+        (DeleteConflict, true) if map.contains(req.fields, "if-none-match") && map.contains(
+            bucket.objects, req.target.key) => {
+            let _ = remove_current(rules, mut bucket, req.target.key)
             return Some(error(409, "ConditionalRequestConflict"))
         },
         (IgnoreConditions, true) => return None,
         _ => (),
     }
-    let old = map.get(objects, req.target.key)
+    let old = map.get(bucket.objects, req.target.key)
+    // A key with no current object, or whose current version is a delete
+    // marker, answers 404 to If-Match, as S3 does; only a present object
+    // with another ETag answers 412.
     if let Some(tag) = map.get(req.fields, "if-match") {
         match old {
             Some(present) if tag == "*" || tag == present.etag => (),
-            _ => return Some(error(412, "PreconditionFailed")),
+            Some(_) => return Some(error(412, "PreconditionFailed")),
+            None => return Some(error(404, "NoSuchKey")),
         }
     }
     if let (Some(tag), Some(present)) = (map.get(req.fields, "if-none-match"), old) {
@@ -535,16 +593,192 @@ fn list_uploads(uploads: Map[String, Upload], query: Map[String, String]) -> Res
     reply(200, xml)
 }
 
-fn put(mut bucket: Bucket, req: sim_wire.WireRequest, request: u64, take data: Bytes,
-    take meta: Map[String, String]) -> String {
+fn keeps_versions(rules: Rules) -> bool noalloc {
+    match rules.protection {
+        VersioningSuspended | VersioningOff => false,
+        _ => true,
+    }
+}
+
+fn new_version(mut bucket: Bucket) -> String {
+    let mut id = string.from("v")
+    string.push_u64(mut id, bucket.next_version)
+    bucket.next_version += 1
+    take id
+}
+
+// Under versioning the key's current object, if any, becomes noncurrent.
+fn retire(rules: Rules, mut bucket: Bucket, key: String) {
+    let Some(take old) = map.remove(mut bucket.objects, key) else {
+        return
+    }
+    if !keeps_versions(rules) {
+        return
+    }
+    keep(mut bucket, key, Version(id: clone(old.version), marker: false))
+}
+
+fn keep(mut bucket: Bucket, key: String, take version: Version) {
+    let mut versions: List[Version] = match map.remove(mut bucket.noncurrent, key) {
+        Some(take kept) => take kept,
+        None => list.new(),
+    }
+    list.push(mut versions, take version)
+    map.insert(mut bucket.noncurrent, string.from(key), take versions)
+}
+
+// A plain delete: under versioning the current object becomes noncurrent
+// and a delete marker, whose ID this answers, becomes the current version.
+fn remove_current(rules: Rules, mut bucket: Bucket, key: String) -> String {
+    retire(rules, mut bucket, key)
+    if !keeps_versions(rules) {
+        return string.new()
+    }
+    let id = new_version(mut bucket)
+    keep(mut bucket, key, Version(id: clone(id), marker: true))
+    take id
+}
+
+// Answers the new object's ETag and version ID (empty without versioning).
+fn put(rules: Rules, mut bucket: Bucket, req: sim_wire.WireRequest, request: u64, take data: Bytes,
+    take meta: Map[String, String]) -> (String, String) {
     let mut tag = string.new()
     sim_wire.etag(mut tag, data)
     let key = view req.target.key
     sim_history.record(mut bucket.head_writes, request, key, req.fields, tag, data)
+    retire(rules, mut bucket, key)
+    let version = if keeps_versions(rules) {
+        new_version(mut bucket)
+    } else {
+        string.new()
+    }
     map.insert(mut bucket.objects, string.from(key),
-        Object(data: take data, etag: clone(tag), metadata: take meta))
+        Object(data: take data, etag: clone(tag), metadata: take meta, version: clone(version)))
     bucket.writes += 1
-    take tag
+    (take tag, take version)
+}
+
+fn versioned(mut response: Response, version: String) {
+    if version != "" {
+        map.insert(mut response.fields, string.from("x-amz-version-id"), clone(version))
+    }
+}
+
+// A delete by version ID. Only `MayPurge` lets the credential delete a
+// version, and the simulator keeps no bytes to make an older version
+// current, so a delete of the current version is refused as unimplemented.
+fn purge(rules: Rules, mut bucket: Bucket, req: sim_wire.WireRequest, raw: String) -> Response {
+    let MayPurge = rules.protection else {
+        return error(403, "AccessDenied")
+    }
+    let mut id = string.new()
+    if !sim_wire.decode(mut id, raw) {
+        return error(400, "InvalidArgument")
+    }
+    if let Some(present) = map.get(bucket.objects, req.target.key) {
+        if present.version == id {
+            return error(501, "NotImplemented")
+        }
+    }
+    let Some(take kept) = map.remove(mut bucket.noncurrent, req.target.key) else {
+        return error(404, "NoSuchVersion")
+    }
+    let mut versions = take kept
+    let found = list.position(versions, scoped fn(v: Version) -> bool {
+        v.id == id
+    })
+    if let Some(at) = found {
+        let _: Version = list.remove(mut versions, at)
+    }
+    if list.len(versions) > 0 {
+        map.insert(mut bucket.noncurrent, string.from(req.target.key), take versions)
+    }
+    if found == None {
+        return error(404, "NoSuchVersion")
+    }
+    let mut out = reply(204, "")
+    versioned(mut out, id)
+    take out
+}
+
+fn rule_xml(mut xml: String, id: String, filter: String, actions: String) {
+    string.push(mut xml, "<Rule><ID>")
+    string.push(mut xml, id)
+    string.push(mut xml, "</ID><Filter>")
+    string.push(mut xml, filter)
+    string.push(mut xml, "</Filter><Status>Enabled</Status>")
+    string.push(mut xml, actions)
+    string.push(mut xml, "</Rule>")
+}
+
+fn noncurrent_xml(mut xml: String, days: u32, newer: Option[u32]) {
+    string.push(mut xml, "<NoncurrentVersionExpiration>")
+    if let Some(n) = newer {
+        string.push(mut xml, "<NewerNoncurrentVersions>")
+        string.push_u64(mut xml, int.widen(n))
+        string.push(mut xml, "</NewerNoncurrentVersions>")
+    }
+    string.push(mut xml, "<NoncurrentDays>")
+    string.push_u64(mut xml, int.widen(days))
+    string.push(mut xml, "</NoncurrentDays></NoncurrentVersionExpiration>")
+}
+
+fn lifecycle_document(protection: Protection) -> String {
+    let mut actions = string.new()
+    let mut filter = string.from("<Prefix></Prefix>")
+    let markers = match protection {
+        KeepsDeleteMarkers => "false",
+        _ => "true",
+    }
+    let tagged = match protection {
+        TaggedRule => true,
+        _ => false,
+    }
+    if !tagged {
+        string.push(mut actions, "<Expiration><ExpiredObjectDeleteMarker>")
+        string.push(mut actions, markers)
+        string.push(mut actions, "</ExpiredObjectDeleteMarker></Expiration>")
+    } else {
+        filter = string.from(
+            "<And><Prefix></Prefix><Tag><Key>retain</Key><Value>short</Value></Tag></And>")
+    }
+    match protection {
+        NoNoncurrentRule => (),
+        NoncurrentDays(n) => noncurrent_xml(mut actions, n, None),
+        NewerNoncurrentVersions(n) => noncurrent_xml(mut actions, 7, Some(n)),
+        _ => noncurrent_xml(mut actions, 7, None),
+    }
+    let mut xml = string.from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><LifecycleConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">")
+    rule_xml(mut xml, "keep-versions", filter, actions)
+    if let ExpiresCurrent = protection {
+        rule_xml(mut xml, "expire-current", "<Prefix></Prefix>",
+            "<Expiration><Days>30</Days></Expiration>")
+    }
+    string.push(mut xml, "</LifecycleConfiguration>")
+    take xml
+}
+
+fn inspection(rules: Rules, versioning: bool) -> Response {
+    match rules.protection {
+        InspectionDenied => return error(403, "AccessDenied"),
+        InspectionUnknown => return error(501, "NotImplemented"),
+        Answers(versioning: given, ..) if versioning => return reply(given.status, given.body),
+        Answers(lifecycle: given, ..) => return reply(given.status, given.body),
+        _ => (),
+    }
+    if !versioning {
+        return reply(200, lifecycle_document(rules.protection))
+    }
+    let open = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\""
+    let mut xml = string.from(open)
+    match rules.protection {
+        VersioningOff => string.push(mut xml, "/>"),
+        VersioningSuspended => string.push(mut xml,
+            "><Status>Suspended</Status></VersioningConfiguration>"),
+        _ => string.push(mut xml, "><Status>Enabled</Status></VersioningConfiguration>"),
+    }
+    reply(200, xml)
 }
 
 fn begin(mut bucket: Bucket, req: sim_wire.WireRequest) -> Response {
@@ -562,7 +796,8 @@ fn begin(mut bucket: Bucket, req: sim_wire.WireRequest) -> Response {
 fn put_part(mut upload: Upload, n: u64, take body: Bytes) -> Response {
     let mut tag = string.new()
     sim_wire.etag(mut tag, body)
-    map.insert(mut upload.parts, n, Object(data: take body, etag: clone(tag), metadata: map.new()))
+    map.insert(mut upload.parts, n, Object(data: take body, etag: clone(tag), metadata: map.new(),
+            version: string.new()))
     let mut response = reply(200, "")
     map.insert(mut response.fields, string.from("ETag"), take tag)
     take response
@@ -663,20 +898,21 @@ fn multipart(rules: Rules, mut bucket: Bucket, req: sim_wire.WireRequest, reques
             error(200, "InternalError")
         } else if let MalformedComplete = fault {
             reply(200, "<Error/>")
-        } else if let Some(take failed) = conditional_failure(rules, req, mut bucket.objects, fault,
-            true) {
+        } else if let Some(take failed) = conditional_failure(rules, req, mut bucket, fault, true) {
             take failed
         } else {
             match gather(current, body, rules.max_body) {
                 Error(code) => error(400, code),
                 Ok(take data) => {
                     let Upload(metadata: take meta, ..) = take current
-                    let tag = put(mut bucket, req, request, take data, take meta)
+                    let (tag, version) = put(rules, mut bucket, req, request, take data, take meta)
                     let mut xml = string.from("<CompleteMultipartUploadResult>")
                     sim_wire.element(mut xml, "Key", req.target.key)
                     sim_wire.element(mut xml, "ETag", tag)
                     string.push(mut xml, "</CompleteMultipartUploadResult>")
-                    return reply(200, xml)
+                    let mut out = reply(200, xml)
+                    versioned(mut out, version)
+                    return take out
                 }
             }
         }
@@ -734,6 +970,7 @@ fn ranged(object: Object, value: String) -> Response {
     let mut response = Response(status: 206, fields: clone(object.metadata), body: take data)
     map.insert(mut response.fields, string.from("Content-Range"), take content)
     map.insert(mut response.fields, string.from("ETag"), clone(object.etag))
+    versioned(mut response, object.version)
     take response
 }
 
@@ -762,6 +999,12 @@ fn dispatch(rules: Rules, mut bucket: Bucket, req: sim_wire.WireRequest, take bo
             string.push(mut xml, "</LocationConstraint>")
             return reply(200, take xml)
         }
+        if map.contains(req.target.query, "versioning") {
+            return inspection(rules, true)
+        }
+        if map.contains(req.target.query, "lifecycle") {
+            return inspection(rules, false)
+        }
         if map.get(req.target.query, "uploads") != None {
             return list_uploads(bucket.uploads, req.target.query)
         }
@@ -777,19 +1020,31 @@ fn dispatch(rules: Rules, mut bucket: Bucket, req: sim_wire.WireRequest, take bo
         }
         return error(400, "InvalidArgument")
     }
-    if let Some(take failed) = conditional_failure(rules, req, mut bucket.objects, fault,
+    if req.method == "DELETE" {
+        if let Some(raw) = map.get(req.target.query, "versionId") {
+            return purge(rules, mut bucket, req, raw)
+        }
+    }
+    if let Some(take failed) = conditional_failure(rules, req, mut bucket, fault,
         req.method == "PUT") {
         return take failed
     }
     if req.method == "PUT" {
-        let tag = put(mut bucket, req, request, take body, sim_wire.metadata(req.fields))
+        let (tag, version) = put(rules, mut bucket, req, request, take body,
+            sim_wire.metadata(req.fields))
         let mut out = reply(200, "")
         map.insert(mut out.fields, string.from("ETag"), take tag)
+        versioned(mut out, version)
         return take out
     }
     if req.method == "DELETE" {
-        let _ = map.remove(mut bucket.objects, req.target.key)
-        return reply(204, "")
+        let marker = remove_current(rules, mut bucket, req.target.key)
+        let mut out = reply(204, "")
+        if marker != "" {
+            map.insert(mut out.fields, string.from("x-amz-delete-marker"), string.from("true"))
+        }
+        versioned(mut out, marker)
+        return take out
     }
     if req.method == "HEAD" || req.method == "GET" {
         let Some(object) = map.get(bucket.objects, req.target.key) else {
@@ -817,6 +1072,7 @@ fn dispatch(rules: Rules, mut bucket: Bucket, req: sim_wire.WireRequest, take bo
         let mut out = Response(status: 200, fields: clone(object.metadata),
             body: clone(object.data))
         map.insert(mut out.fields, string.from("ETag"), clone(object.etag))
+        versioned(mut out, object.version)
         return take out
     }
     error(405, "MethodNotAllowed")
@@ -1536,7 +1792,8 @@ pub fn serve(tasks: Tasks, network: Net, n: Config, mut plan: std.sim.world.Plan
     assert(!std.sim.net.interrupted(n.network))
     let mut port = take served
     let gate = Gate(rules: Rules(exists_status: n.exists_status, max_body: n.max_body,
-        aws_region: scope_region(n.credential)), cut: clone(n.cut),
+        aws_region: scope_region(n.credential), protection: clone(n.protection)),
+        cut: clone(n.cut),
         signing: Scoped(clone(n.credential), secret.share(n.signing_key)))
     let mut bucket = new_bucket()
     let mut peers: Map[u64, Peer] = map.new()
@@ -1664,7 +1921,8 @@ pub fn serve(tasks: Tasks, network: Net, n: Config, mut plan: std.sim.world.Plan
 }
 
 fn new_bucket() -> Bucket noalloc {
-    Bucket(head_writes: list.new(), requests: list.new(), objects: map.new(), uploads: map.new(),
+    Bucket(head_writes: list.new(), requests: list.new(), objects: map.new(),
+        noncurrent: map.new(), next_version: 1, uploads: map.new(),
         next_upload: 1, writes: 0, served: 0, disconnected: false,
         fragment_trace: 0xcbf29ce484222325)
 }
@@ -1672,7 +1930,7 @@ fn new_bucket() -> Bucket noalloc {
 fn report(take bucket: Bucket, attempts: u64, withdrawn: u64, take connects: List[(Addr, u64)],
     take admitted_peers: Map[u64, Addr]) -> Report {
     let Bucket(head_writes: take head_writes, requests: take requests, objects: take objects,
-        uploads: take uploads, next_upload, writes, fragment_trace, ..) = take bucket
+        noncurrent: take noncurrent, uploads: take uploads, next_upload, writes, fragment_trace, ..) = take bucket
     let mut pending: List[String] = list.with_capacity(map.len(uploads))
     let mut ids: List[String] = list.new()
     sim_wire.sorted_keys(mut ids, uploads)
@@ -1680,7 +1938,8 @@ fn report(take bucket: Bucket, attempts: u64, withdrawn: u64, take connects: Lis
         list.push(mut pending, clone(option.unwrap(map.get(uploads, id)).key))
     }
     Report(head_writes: take head_writes, requests: take requests, connects: take connects,
-        admitted_peers: take admitted_peers, objects: take objects, pending: take pending,
+        admitted_peers: take admitted_peers, objects: take objects,
+        noncurrent: take noncurrent, pending: take pending,
         multipart_uploads: next_upload - 1, writes: writes, attempts: attempts,
         withdrawn: withdrawn, fragment_trace)
 }
@@ -1737,7 +1996,8 @@ pub fn serve_loopback(mut listener: Listener, take service: Loopback, clock: Clo
     Report waits {
     assert(service.exists_status == 412 || service.exists_status == 304)
     let gate = Gate(rules: Rules(exists_status: service.exists_status, max_body: service.max_body,
-        aws_region: clone(service.aws_region)), cut: None, signing: Rooted(take service))
+        aws_region: clone(service.aws_region), protection: Protected), cut: None,
+        signing: Rooted(take service))
     let mut bucket = new_bucket()
     let mut accepted = 0u64
     while let Ok((take conn, _)) = host.accept(mut listener, Never) {

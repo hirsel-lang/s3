@@ -28,7 +28,9 @@ pub type Spec {
     latency_ns: u64,
     // The largest request body the bucket accepts.
     max_body: u64,
-    server_bytes: u64
+    server_bytes: u64,
+    // How the bucket keeps versions and answers inspection; `Protected` by default.
+    protection: sim.Protection
 }
 
 // The server's provider queue.
@@ -51,7 +53,7 @@ type Ready: send {
 
 pub fn spec(seed: u64) -> Spec noalloc {
     Spec(seed, cut: None, faults: list.new(), holds: list.new(), plan: std.sim.world.plan(seed),
-        latency_ns: 0, max_body: 16777216, server_bytes: 33554432)
+        latency_ns: 0, max_body: 16777216, server_bytes: 33554432, protection: Protected)
 }
 
 // Starts the virtual world, its clock driver and the bucket. `finish` stops
@@ -78,7 +80,7 @@ pub fn serve(tasks: Tasks, time: Clock, take s: Spec) -> (sim.Endpoint, Task[sim
 // The server's configuration, plan and memory for a spec.
 fn server_setup(take s: Spec) -> (sim.Config, std.sim.world.Plan, u64) {
     let Spec(cut, faults: take faults, holds: take holds, plan: take plan, latency_ns, max_body,
-        server_bytes, ..) = take s
+        server_bytes, protection: take protection, ..) = take s
     let address = Addr(ip: V4(127, 0, 0, 1), port: 8080)
     let mut link = std.sim.net.defaults()
     link.latency_ns = latency_ns
@@ -95,7 +97,7 @@ fn server_setup(take s: Spec) -> (sim.Config, std.sim.world.Plan, u64) {
     let config = sim.Config(address, cut: cut, network: take net_model, after_resolve: None,
         credential: string.from("AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request"),
         signing_key: take verify, faults: take faults, holds: take holds, exists_status: 412,
-        fragment_bytes: 4096, max_body)
+        fragment_bytes: 4096, max_body, protection: take protection)
     (take config, take plan, server_bytes)
 }
 

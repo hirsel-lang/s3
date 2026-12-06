@@ -2,7 +2,7 @@ pkg_v1.Workspace(
     members: ["tests/real"],
     root_package: Some(Package(
         name: "hirsel.ai/s3",
-        version: "1.0.9",
+        version: "1.1.0",
         min_hirsel: "0.4.4",
         description: Some(
             "Amazon S3 client with AWS Signature Version 4, conditional writes, multipart uploads, ranged reads, an object route over HTTP, and a simulated S3 bucket for laws."),
@@ -12,7 +12,8 @@ pkg_v1.Workspace(
             "signing_keys"), ("serve.hirsel", "serve"), ("sim.hirsel", "sim"), ("sim_wire.hirsel",
             "sim_wire"), ("sim_node.hirsel", "sim_node"), ("sim_history.hirsel", "sim_history"), (
             "bucket.hirsel", "bucket"), ("lifecycle_reader.hirsel", "lifecycle_reader"), (
-            "lifecycle_policy.hirsel", "lifecycle_policy"), ("lifecycle_xml.hirsel", "lifecycle_xml")],
+            "lifecycle_policy.hirsel", "lifecycle_policy"), ("lifecycle_xml.hirsel", "lifecycle_xml"), (
+            "protection.hirsel", "protection")],
         dependencies: [("aws_sigv4", Published(package: "hirsel.ai/aws_sigv4", major: 1,
             root: "sha256:5ea699bda9694b417e0ba06d675cb8fd9b834f01cafc996da340643841405765",
             locator: Git(url: "https://github.com/hirsel-lang/aws_sigv4",

@@ -92,7 +92,7 @@ fn wire_fixture(tasks: Tasks, seed: u64, choices: List[u64], dialect: u16, take 
     let config = sim.Config(address: address, cut: None, network: take first,
         after_resolve: Some(take second), credential: string.from(access), signing_key: take verify,
         faults: take faults, holds: take holds, exists_status: dialect, fragment_bytes: 64,
-        max_body: 65536)
+        max_body: 65536, protection: Protected)
     let (world, time) = std.sim.world.new(seed, 0, 0)
     let driver = task.spawn(tasks, bytes 65536, take world, live_clock)
     let (endpoint, take server) = sim.start_service(tasks, take config, take plan, time, 131072,
@@ -236,7 +236,7 @@ fn plain(w: Wire, method: String, path: String, payload: String) -> WireReply wa
 }
 
 fn wire_semantics(tasks: Tasks) -> bool waits {
-    let (w, server, driver) = fixture(tasks, 17, sequence("00000000000"), 412)
+    let (w, server, driver) = fixture(tasks, 17, sequence("0000000000000"), 412)
     let mut addresses: List[Ip] = list.with_capacity(1)
     let until = At(w.time, 1000)
     let first = result.unwrap(host.resolve(w.network, host_name, mut addresses, until))
@@ -266,6 +266,12 @@ fn wire_semantics(tasks: Tasks) -> bool waits {
     let before_delete = plain(w, "GET", "/match", "")
     let deleted = plain(w, "DELETE", "/match", "")
     let absent = plain(w, "HEAD", "/match", "")
+    // G-81: S3 answers If-Match on a key with no current object (never
+    // written, or deleted to a delete marker) 404 NoSuchKey, not 412.
+    list.clear(mut fields)
+    add(mut fields, "if-match", header_value(valid, "etag"))
+    let match_deleted = result.unwrap(call(w, "PUT", "/match", fields, "late", 1000))
+    let match_never = result.unwrap(call(w, "PUT", "/never", fields, "late", 1000))
     let upload_id = begin_parts(w, "/abort", "dddddddddddddddddddddddddddddddd")
     let body = first_part(w, "/abort", upload_id, "partial")
     let path = complete_path("/abort", upload_id)
@@ -275,7 +281,10 @@ fn wire_semantics(tasks: Tasks) -> bool waits {
     result.unwrap(task.join(take driver))
     first == 1 && second == 1 && old && new_address && tls_failed && written.status == 200 &&
         stale.status == 412 && valid.status == 200 && before_delete.data == string.as_bytes(
-        "new") && deleted.status == 204 && absent.status == 404 && aborted.status == 204 &&
+        "new") && deleted.status == 204 && absent.status == 404 && match_deleted.status == 404 &&
+        string.contains(result.unwrap(string.from_utf8(clone(match_deleted.data))),
+        "<Code>NoSuchKey</Code>") &&
+        match_never.status == 404 && aborted.status == 204 &&
         after_abort.status == 404 && observed.writes == 2 && map.len(observed.objects) == 0
 }
 
@@ -546,7 +555,8 @@ fn object_service_fixture(tasks: Tasks, seed: u64, tape: String, dialect: u16, a
         0)
     let config = sim.Config(address, cut, network: take net_model, after_resolve: None,
         credential: string.from(access), signing_key: take verify, faults: take faults,
-        holds: take holds, exists_status: dialect, fragment_bytes: 64, max_body)
+        holds: take holds, exists_status: dialect, fragment_bytes: 64, max_body,
+        protection: Protected)
     let (world, time) = std.sim.world.new(seed, 0, 1369353600000)
     let driver = task.spawn(tasks, bytes 65536, take world, live_clock)
     let (endpoint, server_task) = sim.start_service(tasks, take config, take plan, time, 131072,
@@ -1277,7 +1287,8 @@ fn stall_does_not_block_healthy_client(tasks: Tasks) -> Result[(), ()] waits {
     let config = sim.Config(address, cut: Some(sim.Cut(after: 100, apply: true, spare)),
         network: std.sim.net.new(std.sim.net.defaults()), after_resolve: None,
         credential: string.from(access), signing_key: take verify, faults: take faults,
-        holds: list.new(), exists_status: 412, fragment_bytes: 64, max_body: 65536)
+        holds: list.new(), exists_status: 412, fragment_bytes: 64, max_body: 65536,
+        protection: Protected)
     let (world, time) = std.sim.world.new(51, 0, 0)
     let driver = task.spawn(tasks, bytes 65536, take world, live_clock)
     let (endpoint, take server) = sim.start_service(tasks, take config, std.sim.world.plan(51),
@@ -1797,4 +1808,255 @@ fn bucket_finish_reports_a_failed_server(clock: Clock, tasks: Tasks) -> Result[(
         _ => false,
     }
     laws_support.holds(reported)
+}
+
+// GetBucketVersioning bodies from the AWS S3 API reference (examples 1-3).
+const VERSIONING_ENABLED: String = "<VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\n        <Status>Enabled</Status>\n     </VersioningConfiguration>"
+
+const VERSIONING_SUSPENDED: String = "<VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\n        <Status>Suspended</Status>\n     </VersioningConfiguration>"
+
+const VERSIONING_NEVER: String = "<VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"/>"
+
+// The S3 error-response shape (Code, Message, BucketName, RequestId) with
+// the code S3 answers for a bucket with no lifecycle configuration.
+const NO_LIFECYCLE: String = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>NoSuchLifecycleConfiguration</Code><Message>The lifecycle configuration does not exist</Message><BucketName>bucket</BucketName><RequestId>51991C342C575321</RequestId></Error>"
+
+const ACCESS_DENIED: String = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>AccessDenied</Code><Message>Access Denied</Message><RequestId>51991C342C575321</RequestId></Error>"
+
+// GetBucketLifecycleConfiguration example 1: the legacy top-level Prefix
+// and a rule that expires current objects.
+const LIFECYCLE_LEGACY: String = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<LifecycleConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\n   <Rule>\n      <ID>Archive and then delete rule</ID>\n      <Prefix>projectdocs/</Prefix>\n      <Status>Enabled</Status>\n      <Transition>\n         <Days>30</Days>\n         <StorageClass>STANDARD_IA</StorageClass>\n      </Transition>\n      <Transition>\n         <Days>365</Days>\n         <StorageClass>GLACIER</StorageClass>\n      </Transition>\n      <Expiration>\n         <Days>3650</Days>\n      </Expiration>\n   </Rule>\n</LifecycleConfiguration>"
+
+// Example 2: an And filter with a prefix and size bounds that expires
+// current objects, and a rule that only aborts multipart uploads.
+const LIFECYCLE_AND: String = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<LifecycleConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\n   <Rule>\n      <ID>Lifecycle expiration rule</ID>\n      <Filter>\n         <And>\n            <Prefix>myprefix/</Prefix>\n            <ObjectSizeGreaterThan>500</ObjectSizeGreaterThan>\n            <ObjectSizeLessThan>64000</ObjectSizeLessThan>\n         </And>\n      </Filter>\n      <Status>Enabled</Status>\n      <Expiration>\n         <Days>7</Days>\n      </Expiration>\n   </Rule>\n   <Rule>\n      <ID>MPU Rule </ID>\n      <Filter>\n         <Prefix>another_prefix </Prefix>\n      </Filter>\n      <Status>Enabled</Status>\n      <AbortIncompleteMultipartUpload>\n         <DaysAfterInitiation>3</DaysAfterInitiation>\n      </AbortIncompleteMultipartUpload>\n   </Rule>\n</LifecycleConfiguration>"
+
+// The S3 user guide's lifecycle examples are request bodies; a GET answers
+// them inside the namespace, which these copies add.
+//
+// User guide example 4: an enabled and a disabled rule.
+const LIFECYCLE_DISABLED: String = "<LifecycleConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\n  <Rule>\n    <ID>Rule1</ID>\n    <Filter>\n      <Prefix>logs/</Prefix>\n    </Filter>\n    <Status>Enabled</Status>\n    <Transition>\n      <Days>0</Days>\n      <StorageClass>GLACIER</StorageClass>\n    </Transition>\n  </Rule>\n  <Rule>\n    <ID>Rule2</ID>\n    <Filter>\n      <Prefix>documents/</Prefix>\n    </Filter>\n    <Status>Disabled</Status>\n    <Transition>\n      <Days>0</Days>\n      <StorageClass>GLACIER</StorageClass>\n    </Transition>\n  </Rule>\n</LifecycleConfiguration>"
+
+// User guide example 7: noncurrent expiry that keeps 5 newer versions.
+const LIFECYCLE_NEWER: String = "<LifecycleConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\n    <Rule>\n        <ID>sample-rule</ID>\n        <Filter>\n           <Prefix></Prefix>\n        </Filter>\n        <Status>Enabled</Status>\n        <Transition>\n           <Days>90</Days>\n           <StorageClass>STANDARD_IA</StorageClass>\n        </Transition>\n        <NoncurrentVersionTransition>      \n            <NoncurrentDays>30</NoncurrentDays>      \n            <StorageClass>GLACIER</StorageClass>   \n        </NoncurrentVersionTransition>    \n       <NoncurrentVersionExpiration>     \n            <NewerNoncurrentVersions>5</NewerNoncurrentVersions>\n            <NoncurrentDays>365</NoncurrentDays>    \n       </NoncurrentVersionExpiration> \n    </Rule>\n</LifecycleConfiguration>"
+
+// User guide example 10: a rule that removes expired delete markers.
+const LIFECYCLE_MARKERS: String = "<LifecycleConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\n    <Rule>\n       <ID>Rule 1</ID>\n        <Filter>\n          <Prefix>logs/</Prefix>\n        </Filter>\n        <Status>Enabled</Status>\n        <Expiration>\n           <ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker>\n        </Expiration>\n        <NoncurrentVersionExpiration>     \n            <NewerNoncurrentVersions>10</NewerNoncurrentVersions>\n            <NoncurrentDays>30</NoncurrentDays>    \n        </NoncurrentVersionExpiration>\n    </Rule>\n</LifecycleConfiguration>"
+
+// User guide example 14: a size-filtered noncurrent rule.
+const LIFECYCLE_SIZED: String = "<LifecycleConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\n  <Rule>\n    <ID>Expire noncurrent with size less than 1 byte</ID>\n    <Filter>\n       <ObjectSizeLessThan>1</ObjectSizeLessThan>\n    </Filter>\n    <Status>Enabled</Status>\n    <NoncurrentVersionExpiration>     \n       <NoncurrentDays>30</NoncurrentDays>\n    </NoncurrentVersionExpiration>\n  </Rule>\n</LifecycleConfiguration>"
+
+// User guide example 3's tag filter (the guide elides the rest of the rule)
+// on a rule that expires noncurrent versions after 30 days.
+const LIFECYCLE_TAGGED: String = "<LifecycleConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Rule><ID>tagged</ID>\n<Filter>\n   <And>\n      <Prefix>tax/</Prefix>\n      <Tag>\n         <Key>key1</Key>\n         <Value>value1</Value>\n      </Tag>\n      <Tag>\n         <Key>key2</Key>\n         <Value>value2</Value>\n      </Tag>\n    </And>\n</Filter>\n<Status>Enabled</Status><NoncurrentVersionExpiration><NoncurrentDays>30</NoncurrentDays></NoncurrentVersionExpiration></Rule></LifecycleConfiguration>"
+
+fn rig_client(b: bucket.Bucket, tasks: Tasks) -> s3.Client waits {
+    let secret_bytes = string.into_bytes(string.from("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"))
+    let root = result.unwrap(secret.seal(take secret_bytes, "kdf"))
+    let target = s3.Bucket(endpoint: string.from("http://s3.test:8080"),
+        aws_region: string.from("us-east-1"), bucket: string.from("bucket"), prefix: string.from(
+        ""), style: Virtual)
+    result.unwrap(s3.start_simulated(b.endpoint, tasks, take target,
+        cred.from_secret("AKIAIOSFODNN7EXAMPLE", take root, ""), b.time, provide.random(41),
+        s3.LaneConfig(requested_lanes: 0, lane_bytes: 1048576), host.mono_ns(b.time) + 1000000000))
+}
+
+fn rig(tasks: Tasks, real: Clock, take protection: sim.Protection) -> bucket.Bucket waits {
+    let mut spec = bucket.spec(41)
+    spec.server_bytes = 1048576
+    spec.protection = take protection
+    bucket.start(tasks, real, take spec)
+}
+
+// Both inspections of a bucket with this protection, through the client.
+fn inspect_rig(tasks: Tasks, real: Clock, take protection: sim.Protection, prefix: String) -> (
+    s3.Versioning, s3.Retention) waits {
+    let b = rig(tasks, real, take protection)
+    let mut c = rig_client(b, tasks)
+    let deadline = host.mono_ns(b.time) + 1000000000
+    let versioning = s3.inspect_versioning(mut c, deadline)
+    let retention = s3.inspect_retention(mut c, prefix, deadline)
+    let _ = take c
+    let _ = bucket.finish(take b)
+    (take versioning, take retention)
+}
+
+fn answering(tasks: Tasks, real: Clock, versioning: String, status: u16, lifecycle: String,
+    prefix: String) -> (s3.Versioning, s3.Retention) waits {
+    inspect_rig(tasks, real, Answers(versioning: sim.Answer(status: 200, body: clone(versioning)),
+        lifecycle: sim.Answer(status, body: clone(lifecycle))), prefix)
+}
+
+fn versioning_name(v: s3.Versioning) -> String {
+    match v {
+        Enabled => "Enabled",
+        Suspended => "Suspended",
+        Off => "Off",
+        Unknown(_) => "Unknown",
+        Denied => "Denied",
+    }
+}
+
+fn retention_name(r: s3.Retention) -> String {
+    match r {
+        Answered(_) => "Answered",
+        Unknown(_) => "Unknown",
+        Denied => "Denied",
+    }
+}
+
+// The rule IDs, each followed by `;`, of the rules that expire current objects.
+fn expiring(ids: List[Option[String]]) -> String {
+    let mut out = string.new()
+    for id in ids {
+        match id {
+            Some(text) => string.push(mut out, text),
+            None => string.push(mut out, "<no id>"),
+        }
+        string.push(mut out, ";")
+    }
+    take out
+}
+
+fn retained(r: s3.Retention, noncurrent: Option[u32], shortest: Option[u32], markers: bool,
+    expires: String, rules: u64) -> bool {
+    let Answered(found) = r else {
+        return false
+    }
+    found.noncurrent_days == noncurrent && found.shortest_noncurrent_days == shortest &&
+        found.delete_markers_removed == markers && expiring(found.current_expiry) == expires &&
+        list.len(found.rules) == rules
+}
+
+// The three GetBucketVersioning answers AWS documents, a bucket with no
+// lifecycle configuration (no rules, not Unknown) and an access-denied
+// answer to both inspections.
+@test
+fn inspection_reads_aws_versioning_answers(clock: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    let (enabled, none) = answering(tasks, clock, VERSIONING_ENABLED, 404, NO_LIFECYCLE, "store/")
+    let (suspended, _) = answering(tasks, clock, VERSIONING_SUSPENDED, 404, NO_LIFECYCLE, "store/")
+    let (never, _) = answering(tasks, clock, VERSIONING_NEVER, 404, NO_LIFECYCLE, "store/")
+    let (denied, refused) = inspect_rig(tasks, clock, Answers(versioning: sim.Answer(status: 403,
+        body: ACCESS_DENIED), lifecycle: sim.Answer(status: 403, body: ACCESS_DENIED)), "store/")
+    laws_support.holds(versioning_name(enabled) == "Enabled" && versioning_name(suspended) ==
+        "Suspended" && versioning_name(never) == "Off" && retained(none, None, None, false, "", 0) &&
+        versioning_name(denied) == "Denied" && retention_name(refused) == "Denied")
+}
+
+// The lifecycle answers AWS documents, read for a prefix under each rule:
+// only an untagged, unsized rule whose plain prefix covers the prefix and
+// that keeps no newer versions sets `noncurrent_days`; every enabled rule
+// that reaches the prefix counts, and a disabled one does not.
+@test
+fn inspection_reads_aws_lifecycle_answers(clock: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    let (_, legacy) = answering(tasks, clock, VERSIONING_ENABLED, 200, LIFECYCLE_LEGACY,
+        "projectdocs/2026/")
+    let (_, sized_and) = answering(tasks, clock, VERSIONING_ENABLED, 200, LIFECYCLE_AND,
+        "myprefix/a")
+    let (_, disabled) = answering(tasks, clock, VERSIONING_ENABLED, 200, LIFECYCLE_DISABLED,
+        "documents/")
+    let (_, newer) = answering(tasks, clock, VERSIONING_ENABLED, 200, LIFECYCLE_NEWER, "store/")
+    let (_, markers) = answering(tasks, clock, VERSIONING_ENABLED, 200, LIFECYCLE_MARKERS,
+        "logs/2026/")
+    let (_, sized) = answering(tasks, clock, VERSIONING_ENABLED, 200, LIFECYCLE_SIZED, "store/")
+    let (_, tagged) = answering(tasks, clock, VERSIONING_ENABLED, 200, LIFECYCLE_TAGGED,
+        "tax/2026/")
+    laws_support.holds(retained(legacy, None, None, false, "Archive and then delete rule;", 1) &&
+        retained(sized_and, None, None, false, "Lifecycle expiration rule;", 1) && retained(
+        disabled, None, None, false, "", 0) && retained(newer, None, Some(365), false, "", 1) &&
+        retained(markers, None, Some(30), true, "", 1) && retained(sized, None, Some(30), false, "",
+        1) && retained(tagged, None, Some(30), false, "", 1))
+}
+
+// The simulator's default bucket and each of its switches, as the client
+// inspects them for one prefix.
+@test
+fn sim_protection_answers_each_shape(clock: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    let (v0, protected) = inspect_rig(tasks, clock, Protected, "store/")
+    let (v1, _) = inspect_rig(tasks, clock, VersioningSuspended, "store/")
+    let (v2, _) = inspect_rig(tasks, clock, VersioningOff, "store/")
+    let (_, no_rule) = inspect_rig(tasks, clock, NoNoncurrentRule, "store/")
+    let (_, short) = inspect_rig(tasks, clock, NoncurrentDays(3), "store/")
+    let (_, newer) = inspect_rig(tasks, clock, NewerNoncurrentVersions(2), "store/")
+    let (_, keeps) = inspect_rig(tasks, clock, KeepsDeleteMarkers, "store/")
+    let (_, tagged) = inspect_rig(tasks, clock, TaggedRule, "store/")
+    let (_, current) = inspect_rig(tasks, clock, ExpiresCurrent, "store/")
+    let (v9, denied) = inspect_rig(tasks, clock, InspectionDenied, "store/")
+    let (v10, unknown) = inspect_rig(tasks, clock, InspectionUnknown, "store/")
+    let (v11, purging) = inspect_rig(tasks, clock, MayPurge, "store/")
+    laws_support.holds(versioning_name(v0) == "Enabled" && retained(protected, Some(7), Some(7),
+        true, "", 1) && versioning_name(v1) == "Suspended" && versioning_name(v2) == "Off" &&
+        retained(no_rule, None, None, true, "", 1) && retained(short, Some(3), Some(3), true, "", 1) &&
+        retained(newer, None, Some(7), true, "", 1) && retained(keeps, Some(7), Some(7), false, "",
+        1) && retained(tagged, None, Some(7), false, "", 1) && retained(current, Some(7), Some(7),
+        true, "expire-current;", 2) && versioning_name(v9) == "Denied" && retention_name(denied) ==
+        "Denied" && versioning_name(v10) == "Unknown" && retention_name(unknown) == "Unknown" &&
+        versioning_name(v11) == "Enabled" && retained(purging, Some(7), Some(7), true, "", 1))
+}
+
+fn stored_version(mut c: s3.Client, key: String, body: String, deadline: u64) -> Option[
+    s3.VersionId] waits {
+    let (written, _) = s3.store(mut c, key, string.into_bytes(string.from(body)), deadline)
+    let Ok(meta) = written else {
+        return None
+    }
+    meta.version
+}
+
+// Under versioning a put answers its version ID and keeps the version it
+// replaces, a plain delete leaves a delete marker, and a delete by version
+// ID is refused unless the credential may purge; without versioning a put
+// has no version ID and keeps nothing.
+@test
+fn sim_versioned_put_and_delete_round_trip(clock: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    let b = rig(tasks, clock, Protected)
+    let mut c = rig_client(b, tasks)
+    let deadline = host.mono_ns(b.time) + 1000000000
+    let first = stored_version(mut c, "k", "one", deadline)
+    let second = stored_version(mut c, "k", "two", deadline)
+    let (Some(v1), Some(v2)) = (first, second) else {
+        fail("a versioned put answered no version ID")
+    }
+    let (read, _) = s3.fetch(mut c, "k", list.with_capacity(3), deadline)
+    let read_current = match read {
+        Ok(meta) => meta.version == Some(v2),
+        Error(_) => false,
+    }
+    let refused = match s3.erase_version(mut c, "k", v1, deadline) {
+        Error(Fatal(Status(403, _))) => true,
+        _ => false,
+    }
+    let erased = result.is_ok(s3.erase(mut c, "k", deadline))
+    let _ = take c
+    let kept = bucket.finish(take b)
+    let history = match map.get(kept.noncurrent, "k") {
+        Some(versions) => list.len(versions) == 3 && versions[0].id != versions[1].id &&
+            !versions[1].marker && versions[2].marker,
+        None => false,
+    }
+
+    let p = rig(tasks, clock, MayPurge)
+    let mut pc = rig_client(p, tasks)
+    let old = stored_version(mut pc, "k", "one", deadline)
+    let _ = stored_version(mut pc, "k", "two", deadline)
+    let Some(purged) = old else {
+        fail("a versioned put answered no version ID")
+    }
+    let purge = result.is_ok(s3.erase_version(mut pc, "k", purged, deadline))
+    let again = match s3.erase_version(mut pc, "k", purged, deadline) {
+        Error(NotFound) => true,
+        _ => false,
+    }
+    let _ = take pc
+    let after_purge = bucket.finish(take p)
+
+    let o = rig(tasks, clock, VersioningOff)
+    let mut oc = rig_client(o, tasks)
+    let unversioned = stored_version(mut oc, "k", "one", deadline)
+    let _ = stored_version(mut oc, "k", "two", deadline)
+    let _ = take oc
+    let off = bucket.finish(take o)
+    laws_support.holds(v1 != v2 && read_current && refused && erased && map.len(kept.objects) ==
+        0 && history && purge && again && !map.contains(after_purge.noncurrent, "k") &&
+        unversioned == None && map.len(off.noncurrent) == 0 && map.len(off.objects) == 1)
 }

@@ -2,9 +2,13 @@ pkg type Reason = lifecycle_reader.UnknownReason
 
 type Element = lifecycle_xml.Element
 
+/// One rule. `prefix` is its literal key prefix (empty for the whole bucket);
+/// `tagged` and `sized` say its filter also narrows by object tag or size.
 pub type Rule: send {
     id: Option[String],
     prefix: String,
+    tagged: bool,
+    sized: bool,
     actions: List[Action]
 }
 
@@ -28,7 +32,8 @@ pub type StorageClass: key + send =
 
 type Selector: key {
     prefix: String,
-    tagged: bool
+    tagged: bool,
+    sized: bool
 }
 
 fn natural(text: String, lower: u64, upper: u64) -> Result[u64, Reason] {
@@ -199,7 +204,7 @@ fn conjunction(node: Element) -> Result[Selector, Reason] {
     Ok(Selector(prefix: match take prefix {
         Some(take p) => take p,
         None => "",
-    }, tagged: map.len(tags) != 0))
+    }, tagged: map.len(tags) != 0, sized: greater != None || less != None))
 }
 
 fn filter(node: Element) -> Result[Selector, Reason] {
@@ -209,7 +214,7 @@ fn filter(node: Element) -> Result[Selector, Reason] {
                 return Error(MalformedPolicy)
             }
         }
-        return Ok(Selector(prefix: "", tagged: false))
+        return Ok(Selector(prefix: "", tagged: false, sized: false))
     }
     if list.len(node.children) != 1 {
         return Error(MalformedPolicy)
@@ -217,14 +222,14 @@ fn filter(node: Element) -> Result[Selector, Reason] {
     let part = node.children[0]
     match part.name {
         "And" => conjunction(part),
-        "Prefix" => Ok(Selector(prefix: literal_prefix(part)?, tagged: false)),
+        "Prefix" => Ok(Selector(prefix: literal_prefix(part)?, tagged: false, sized: false)),
         "Tag" => {
             let _ = tag_key(part)?
-            Ok(Selector(prefix: "", tagged: true))
+            Ok(Selector(prefix: "", tagged: true, sized: false))
         },
         "ObjectSizeGreaterThan" | "ObjectSizeLessThan" => {
             let _ = size(part)?
-            Ok(Selector(prefix: "", tagged: false))
+            Ok(Selector(prefix: "", tagged: false, sized: true))
         },
         _ => Error(UnknownPolicyField),
     }
@@ -270,7 +275,7 @@ fn rule(node: Element) -> Result[(bool, Rule), Reason] {
                 }
             },
             "Prefix" if selector == None => {
-                selector = Some(Selector(prefix: literal_prefix(part)?, tagged: false))
+                selector = Some(Selector(prefix: literal_prefix(part)?, tagged: false, sized: false))
             },
             "Filter" if selector == None => {
                 selector = Some(filter(part)?)
@@ -292,13 +297,13 @@ fn rule(node: Element) -> Result[(bool, Rule), Reason] {
     let Some(is_enabled) = enabled else {
         return Error(MalformedPolicy)
     }
-    let Some(Selector(prefix: take prefix, tagged)) = take selector else {
+    let Some(Selector(prefix: take prefix, tagged, sized)) = take selector else {
         return Error(MalformedPolicy)
     }
     if list.len(actions) == 0 || !valid_actions(actions, tagged, has_filter) {
         return Error(MalformedPolicy)
     }
-    Ok((is_enabled, Rule(id: take id, prefix: take prefix, actions: take actions)))
+    Ok((is_enabled, Rule(id: take id, prefix: take prefix, tagged, sized, actions: take actions)))
 }
 
 pkg fn interpret(body: Bytes, protected: String) -> Result[List[Rule], Reason] {
