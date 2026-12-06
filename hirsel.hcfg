@@ -2,12 +2,12 @@ pkg_v1.Workspace(
     members: ["tests/real"],
     root_package: Some(Package(
         name: "hirsel.ai/s3",
-        version: "1.1.0",
+        version: "1.2.0",
         min_hirsel: "0.4.4",
         description: Some(
             "Amazon S3 client with AWS Signature Version 4, conditional writes, multipart uploads, ranged reads, an object route over HTTP, and a simulated S3 bucket for laws."),
         charge: ChargeV1,
-        sources: [("client.hirsel", "s3"), ("wire_request.hirsel", "wire_request"), ("xml_reply.hirsel",
+        sources: [("client.hirsel", "s3"), ("relay.hirsel", "s3"), ("wire_request.hirsel", "wire_request"), ("xml_reply.hirsel",
             "xml_reply"), ("range_reads.hirsel", "range_reads"), ("signing_keys.hirsel",
             "signing_keys"), ("serve.hirsel", "serve"), ("sim.hirsel", "sim"), ("sim_wire.hirsel",
             "sim_wire"), ("sim_node.hirsel", "sim_node"), ("sim_history.hirsel", "sim_history"), (
@@ -20,7 +20,7 @@ pkg_v1.Workspace(
             rev: "04f50255817b2a9df7e4625675b41d6fc055cf44", reference: None, dir: None),
             authority: [])), ("std", Toolchain(package: "std", major: 1, authority: []))],
         tests: Some(Tests(sources: [("tests/support.hirsel", "laws_support"), ("tests/batches.hirsel",
-            "s3"), ("tests/credentials.hirsel", "s3"), ("tests/lanes.hirsel", "s3"), (
+            "s3"), ("tests/credentials.hirsel", "s3"), ("tests/lanes.hirsel", "s3"), ("tests/relay.hirsel", "s3"), (
             "tests/sim.hirsel", "laws_sim"), ("tests/serve.hirsel", "laws_serve"), (
             "tests/lifecycle.hirsel", "laws_lifecycle")], root_limit: Some(536870912),
             grants: [Clock, Tasks, Cred(parameter: "credential", source: "imds", policy: "mac")],

@@ -1,0 +1,931 @@
+// The lane pool and its links (A1 S1). A pool grants the lanes of a started
+// client to links, one request at a time. A relayed client in another unit
+// sends each request over its link and keeps every body on its side: a lane
+// pulls a body in chunks and hands back what it reads in chunks. The link
+// server recomposes every key under the root it was given, so a relayed
+// client reaches nothing outside it.
+
+/// The most one link item carries: a body chunk, a listed key, or a pending
+/// upload's key and ID.
+pub const LINK_CHUNK_BYTES: u64 = 4096
+
+/// The room of a link's call connection: one request's path, query and ID,
+/// or one body chunk.
+pub const LINK_CALL_BYTES: u64 = 16384
+
+/// The most entries one relayed listing page returns.
+pub const LINK_LIST_PAGE: u32 = 32
+
+const LINK_ITEMS: u64 = 2
+
+/// The grant of a relayed client's lane task: one call's path, query and ID,
+/// one chunk, and a page of pending uploads.
+pub const RELAY_BYTES: u64 = 65536
+
+/// The grant of one link's server task in the pool's unit.
+pub const LINK_SERVER_BYTES: u64 = 65536
+
+const ADMISSION_BYTES: u64 = 8192
+
+const STATUS_BODY_BYTES: u64 = 1024
+
+/// One relayed request, as the relayed client composed it for a bucket with
+/// no prefix. `wait_ns` is the time left before its deadline when it was sent.
+pub type LinkRequest: codec + cross {
+    op: u8,
+    path: String,
+    query: String,
+    tag: ETag,
+    id: Bytes,
+    lo: u64,
+    hi: u64,
+    wait_ns: u64,
+    retry_uncertain: bool,
+    resolve_complete: bool,
+    list_limit: u32,
+    body: bool,
+    body_bytes: u64,
+    crc32c: u32,
+    room: u64
+}
+
+/// What a relayed client sends: a request, or the body chunk its link server pulled.
+pub type LinkCall: codec + cross = Call(LinkRequest) | Chunk(Bytes)
+
+/// An `Error` on the link. A relayed client sees a network, HTTP or
+/// credential refresh failure as `Net(Other(n))` with n 1, 2 and 3.
+// Hirsel gap: `NetError`, `http_client.Error` and `CredentialRefreshError`
+// are not codec, so `Error` cannot cross a connection and its causes are
+// flattened here.
+pub type LinkFailure: codec + cross {
+    class: u8,
+    reason: u8,
+    status: u16,
+    body: Bytes,
+    detail: u8
+}
+
+pub type LinkOutcome: codec + cross =
+    Stored(Meta)
+    | Kept
+    | Unchanged
+    | Paged(bool, Bytes)
+    | Begun(String)
+    | Uploads(bool, String, String)
+    | Failed(LinkFailure)
+
+/// What a link server sends: a pull of `length` body bytes at `offset`, read
+/// bytes, one listed entry, one pending upload, and last the outcome.
+pub type LinkReply: codec + cross =
+    Pull(u64, u64)
+    | Data(Bytes)
+    | Listed(Bytes, u64, ETag)
+    | Waiting(String, String)
+    | Done(LinkOutcome)
+
+fn link_op(op: Operation) -> u8 noalloc {
+    match op {
+        S3Fetch => 1,
+        S3FetchRange => 2,
+        S3FetchChanged => 3,
+        S3Put => 4,
+        S3PutConditional => 5,
+        S3PutIf => 6,
+        S3ListObjects => 7,
+        S3Erase => 8,
+        S3Upload => 9,
+        S3Part => 10,
+        S3Complete => 11,
+        S3CompleteConditional => 12,
+        S3Abort => 13,
+        S3Head => 14,
+        S3ListUploads => 15,
+        S3EraseVersion => 16,
+        _ => 0,
+    }
+}
+
+fn link_operation(code: u8) -> Option[Operation] noalloc {
+    let ops: Inline[Operation, 16] = [S3Fetch, S3FetchRange, S3FetchChanged, S3Put,
+        S3PutConditional, S3PutIf, S3ListObjects, S3Erase, S3Upload, S3Part, S3Complete,
+        S3CompleteConditional, S3Abort, S3Head, S3ListUploads, S3EraseVersion]
+    if code == 0 || code > 16 {
+        return None
+    }
+    Some(ops[int.widen(code) - 1])
+}
+
+// A write that no fence guards keeps its deadline from submission and is
+// refused unsent when no lane frees by then (A1 §2, the wait rule).
+fn unfenced(op: Operation) -> bool noalloc {
+    op == S3Put || op == S3Erase || op == S3EraseVersion || op == S3Complete || op == S3Abort
+}
+
+fn link_failure(e: Error) -> LinkFailure {
+    let (class, why) = match e {
+        Fatal(r) => (0u8, Some(r)),
+        Retriable(r) => (1u8, Some(r)),
+        Uncertain(r) => (2u8, Some(r)),
+        TooLarge => (3u8, None),
+        NotFound => (4u8, None),
+        Precondition => (5u8, None),
+    }
+    let mut status = 0u16
+    let mut body: Bytes = list.new()
+    let mut detail = 0u8
+    let reason = match why {
+        None => 0u8,
+        Some(Status(code, text)) => {
+            status = code
+            list.append(mut body, list.slice(text, 0, order.min(list.len(text), STATUS_BODY_BYTES)))
+            0u8
+        },
+        Some(Net(_)) => 1u8,
+        Some(Http(_)) => 2u8,
+        Some(CredentialRefresh(_)) => 3u8,
+        Some(Source(s)) => {
+            detail = match s {
+                ReadFailed => 0u8,
+                Short => 1u8,
+                Overlong => 2u8,
+                ChecksumMismatch => 3u8,
+            }
+            4u8
+        },
+        Some(Malformed) => 5u8,
+        Some(Deadline) => 6u8,
+        Some(Cancelled) => 7u8,
+        Some(Lanes) => 8u8,
+    }
+    LinkFailure(class, reason, status, body: take body, detail)
+}
+
+fn from_link(take f: LinkFailure) -> Error {
+    let LinkFailure(class, reason, status, body: take body, detail) = take f
+    let why: Reason = match reason {
+        0 => Status(status, take body),
+        1 => Net(Other(1)),
+        2 => Net(Other(2)),
+        3 => Net(Other(3)),
+        4 => Source(match detail {
+            1 => Short,
+            2 => Overlong,
+            3 => ChecksumMismatch,
+            _ => ReadFailed,
+        }),
+        6 => Deadline,
+        7 => Cancelled,
+        8 => Lanes,
+        _ => Malformed,
+    }
+    match class {
+        0 => Fatal(take why),
+        1 => Retriable(take why),
+        2 => Uncertain(take why),
+        3 => TooLarge,
+        4 => NotFound,
+        5 => Precondition,
+        _ => Fatal(Malformed),
+    }
+}
+
+fn key_bytes(key: Key) -> Bytes {
+    let mut out: Bytes = list.with_capacity(key.len)
+    let _ = bytebuf.append_inline(mut out, key.octets, 0, key.len)
+    take out
+}
+
+fn key_from(raw: Bytes) -> Option[Key] noalloc {
+    if list.len(raw) > 1024 {
+        return None
+    }
+    let mut key = empty_key()
+    for i in 0u64 .. list.len(raw) {
+        key.octets[i] = raw[i]
+    }
+    key.len = list.len(raw)
+    Some(key)
+}
+
+// ---- The pool's unit ----
+
+type Admit: send = Ask(u64, Sender[Option[u64]]) | Free(u64)
+
+type Admission: send {
+    clock: Clock,
+    input: Receiver[Admit],
+    lanes: u64,
+    links: u64
+}
+
+// Grants free lanes to asks in arrival order. An ask still waiting at its
+// deadline is answered None.
+fn admission_loop(take setup: Admission) waits {
+    let Admission(clock, input: take input, lanes, links) = take setup
+    let mut free: List[u64] = list.with_capacity(lanes)
+    for i in 0u64 .. lanes {
+        list.push(mut free, lanes - 1 - i)
+    }
+    let mut waiting: Deque[(u64, Sender[Option[u64]])] = deque.with_capacity(links)
+    loop {
+        let now = host.mono_ns(clock)
+        let mut i = 0u64
+        while i < deque.len(waiting) {
+            let due = match deque.get(waiting, i) {
+                Some(entry) => entry.0 <= now,
+                None => false,
+            }
+            if due {
+                let (_, take late) = deque.remove(mut waiting, i)
+                let _ = channel.try_send(late, None)
+            } else {
+                i += 1
+            }
+        }
+        while list.len(free) != 0 {
+            let Some((_, take asker)) = deque.pop_front(mut waiting) else {
+                break
+            }
+            let lane = option.unwrap(list.pop(mut free))
+            if let Error(_) = channel.try_send(asker, Some(lane)) {
+                list.push(mut free, lane)
+            }
+        }
+        let mut earliest = MAX_U64
+        for j in 0u64 .. deque.len(waiting) {
+            if let Some(entry) = deque.get(waiting, j) {
+                earliest = order.min(earliest, entry.0)
+            }
+        }
+        let next: Result[Admit, ReceiveError] = if earliest == MAX_U64 {
+            match channel.receive(input) {
+                Ok(take item) => Ok(take item),
+                Error(_) => Error(Closed),
+            }
+        } else {
+            channel.receive_until(input, At(clock, earliest))
+        }
+        match take next {
+            Ok(Ask(deadline, take asker)) => deque.push_back(mut waiting, (deadline, take asker)),
+            Ok(Free(lane)) => list.push(mut free, lane),
+            Error(Empty) => {},
+            Error(Closed) => break,
+        }
+    }
+}
+
+/// A started client's lanes, granted to links one request at a time.
+pub opaque type LanePool {
+    client: Client,
+    admission: Sender[Admit],
+    control: Task[()],
+    servers: List[Task[()]],
+    tasks: Tasks,
+    links: u64
+}
+
+fn admission_bytes(links: u64) -> u64 noalloc {
+    ADMISSION_BYTES + links * bytes[(u64, Sender[Option[u64]])]
+}
+
+/// Grants `client`'s lanes to at most `links` links at once. A request waits
+/// for a lane in arrival order.
+pub fn lane_pool(take client: Client, tasks: Tasks, links: u64) -> Result[LanePool, Error] {
+    if links == 0 || list.len(client.requests.lanes) == 0 {
+        return Error(Fatal(Malformed))
+    }
+    let (admission, input): (Sender[Admit], Receiver[Admit]) = channel.new(links * 2)
+    let setup = Admission(clock: client.requests.clock, input: take input,
+        lanes: list.len(client.requests.lanes), links)
+    let control = task.spawn(tasks, bytes admission_bytes(links), take setup, admission_loop)
+    Ok(LanePool(client: take client, admission: take admission, control: take control,
+        servers: list.with_capacity(links), tasks, links))
+}
+
+/// Ends every link and returns the pool's client.
+pub fn finish_pool(take pool: LanePool) -> Client waits {
+    let LanePool(client: take client, admission: take admission, control: take control,
+        servers: take servers, ..) = take pool
+    for take server in take servers {
+        let _ = task.cancel_join(take server)
+    }
+    let _ = take admission
+    let _ = task.join(take control)
+    take client
+}
+
+type LinkServer: send {
+    clock: Clock,
+    bucket: Bucket,
+    lanes: List[Sender[LaneMessage]],
+    admission: Sender[Admit],
+    calls: Inbox[LinkCall],
+    replies: core.Client[LinkReply]
+}
+
+/// Serves one link from the pool's unit: requests arrive on the returned
+/// client and are answered on `replies`. Every key is composed under `root`,
+/// which must end in a slash. Answers `TooLarge` while `links` links are open.
+pub fn serve_link(mut pool: LanePool, take root: String, take replies: core.Client[LinkReply]) ->
+    Result[core.Client[LinkCall], Error] {
+    if !string.ends_with(root, "/") {
+        return Error(Fatal(Malformed))
+    }
+    let mut live: List[Task[()]] = list.with_capacity(pool.links)
+    for take server in replace(mut pool.servers, list.new()) {
+        match task.try_join(take server) {
+            Ok(_) => {},
+            Error(take running) => list.push(mut live, take running),
+        }
+    }
+    pool.servers = take live
+    if list.len(pool.servers) == pool.links {
+        return Error(TooLarge)
+    }
+    let made: Result[(core.Client[LinkCall], Inbox[LinkCall]), Capacity] = conn.new(LINK_ITEMS,
+        bytes LINK_CALL_BYTES)
+    let Ok((take calls, take inbox)) = take made else {
+        return Error(TooLarge)
+    }
+    let source = view pool.client.requests.bucket
+    let bucket = Bucket(endpoint: clone(source.endpoint), aws_region: clone(source.aws_region),
+        bucket: clone(source.bucket), prefix: take root, style: source.style)
+    let mut lanes: List[Sender[LaneMessage]] = list.with_capacity(list.len(
+        pool.client.requests.lanes))
+    for lane in pool.client.requests.lanes {
+        list.push(mut lanes, channel.sender(lane))
+    }
+    let server = LinkServer(clock: pool.client.requests.clock, bucket: take bucket,
+        lanes: take lanes, admission: channel.sender(pool.admission), calls: take inbox,
+        replies: take replies)
+    list.push(mut pool.servers, task.spawn(pool.tasks, bytes LINK_SERVER_BYTES, take server,
+        link_loop))
+    Ok(take calls)
+}
+
+fn link_loop(take setup: LinkServer) waits {
+    let mut s = take setup
+    loop {
+        let Ok(Call(take request)) = conn.receive(s.calls) else {
+            break
+        }
+        if !serve_call(mut s, take request) {
+            break
+        }
+    }
+}
+
+fn reply_done(s: LinkServer, take outcome: LinkOutcome) -> bool waits {
+    match conn.send(s.replies, Done(take outcome)) {
+        Ok(()) => true,
+        Error(_) => false,
+    }
+}
+
+fn serve_call(mut s: LinkServer, take request: LinkRequest) -> bool waits {
+    let wait_ns = request.wait_ns
+    let issued = host.mono_ns(s.clock)
+    let mut job = match link_job(s.bucket, take request, issued) {
+        Ok(take made) => take made,
+        Error(take e) => return reply_done(s, Failed(link_failure(e))),
+    }
+    let by = if unfenced(job.op) {
+        job.deadline
+    } else {
+        MAX_U64
+    }
+    let (asker, granted): (Sender[Option[u64]], Receiver[Option[u64]]) = channel.new(1)
+    if let Error(_) = channel.send(s.admission, Ask(by, take asker)) {
+        return reply_done(s, Failed(link_failure(Retriable(Cancelled))))
+    }
+    let lane = match channel.receive(granted) {
+        Ok(Some(index)) => index,
+        Ok(None) => return reply_done(s, Failed(link_failure(Retriable(Lanes)))),
+        Error(_) => return reply_done(s, Failed(link_failure(Retriable(Cancelled)))),
+    }
+    // A fenced request's time runs from its grant.
+    if by == MAX_U64 {
+        job.deadline = int.saturating_add(host.mono_ns(s.clock), wait_ns)
+    }
+    let (events_tx, events): (Sender[LaneEvent], Receiver[LaneEvent]) = channel.new(2)
+    job.relay = Some(channel.sender(events_tx))
+    if let Error(_) = channel.send(s.lanes[lane], Work(take job, Some(take events_tx))) {
+        return reply_done(s, Failed(link_failure(Retriable(Cancelled))))
+    }
+    // The lane's attempt ends before its lane is free, even when the link is gone.
+    let mut linked = true
+    loop {
+        match channel.receive(events) {
+            Ok(Pull(take read)) => {
+                let PutRead(offset, length, reply: take back) = take read
+                let mut block: Option[Bytes] = None
+                if linked {
+                    if let Error(_) = conn.send(s.replies, Pull(offset, order.min(length,
+                        LINK_CHUNK_BYTES))) {
+                        linked = false
+                    } else {
+                        match conn.receive(s.calls) {
+                            Ok(Chunk(take data)) => {
+                                block = Some(take data)
+                            },
+                            _ => {
+                                linked = false
+                            },
+                        }
+                    }
+                }
+                let _ = channel.try_send(back, match take block {
+                    Some(take data) => Ok(take data),
+                    None => Error(()),
+                })
+            },
+            Ok(Chunk(take data)) => {
+                if linked {
+                    if let Error(_) = conn.send(s.replies, Data(take data)) {
+                        linked = false
+                    }
+                }
+            },
+            Ok(Finished(take reply)) => {
+                let _ = channel.send(s.admission, Free(lane))
+                return linked && finish_call(s, take reply)
+            },
+            _ => return linked && reply_done(s, Failed(link_failure(Uncertain(Cancelled)))),
+        }
+    }
+}
+
+fn finish_call(s: LinkServer, take reply: Reply) -> bool waits {
+    let Reply(result: take result, data: take data, entries: take entries, ..) = take reply
+    if list.len(data) != 0 {
+        if let Error(_) = conn.send(s.replies, Data(take data)) {
+            return false
+        }
+    }
+    for entry in entries {
+        if let Error(_) = conn.send(s.replies, Listed(key_bytes(entry.key), entry.size,
+            entry.etag)) {
+            return false
+        }
+    }
+    let outcome = match take result {
+        Ok(Object(meta)) => Stored(meta),
+        Ok(Existing) => Kept,
+        Ok(NotModified) => Unchanged,
+        Ok(Listed(page)) => Paged(page.truncated, key_bytes(page.after)),
+        Ok(Initiated(take id)) => Begun(take id),
+        Ok(Pending(take keys, take ids, more, take cursor)) => {
+            let mut i = 0u64
+            for take id in take ids {
+                if let Error(_) = conn.send(s.replies, Waiting(string.from(keys[i]), take id)) {
+                    return false
+                }
+                i += 1
+            }
+            match take cursor {
+                Some(UploadCursor(key: take full, id: take marker)) => {
+                    let root = string.byte_len(s.bucket.prefix)
+                    Uploads(more, string.from(string.slice(full, root, string.byte_len(full))),
+                        take marker)
+                },
+                None => Uploads(more, string.new(), string.new()),
+            }
+        },
+        Ok(_) => Failed(link_failure(Fatal(Malformed))),
+        Error(take e) => Failed(link_failure(e)),
+    }
+    reply_done(s, take outcome)
+}
+
+fn hex_value(b: u8) -> Option[u8] noalloc {
+    let d = std.hex.digit(b)
+    if d == 255 {
+        None
+    } else {
+        Some(d)
+    }
+}
+
+// Decodes text that `wire_request.percent_encode` wrote. Anything it would
+// not have written is refused.
+fn decode_canonical(text: String, keep_slash: bool) -> Option[String] {
+    let raw = string.as_bytes(text)
+    let mut out: Bytes = list.with_capacity(list.len(raw))
+    let mut i = 0u64
+    while i < list.len(raw) {
+        if raw[i] == b'%' {
+            if i + 2 >= list.len(raw) + 0 && i + 2 > list.len(raw) - 1 {
+                return None
+            }
+            let hi = hex_value(raw[i + 1])?
+            let lo = hex_value(raw[i + 2])?
+            list.push(mut out, hi * 16 + lo)
+            i += 3
+        } else {
+            list.push(mut out, raw[i])
+            i += 1
+        }
+    }
+    let Ok(decoded) = string.from_utf8(take out) else {
+        return None
+    }
+    let mut again = string.with_capacity(string.byte_len(text))
+    wire_request.percent_encode(mut again, string.as_bytes(decoded), keep_slash)
+    if again != text {
+        return None
+    }
+    Some(decoded)
+}
+
+// An object key under the link's root: nonempty, with no `.` or `..` segment
+// a server might resolve against the root.
+fn link_key(path: String) -> Option[String] {
+    if !string.starts_with(path, "/") || string.byte_len(path) == 1 {
+        return None
+    }
+    let key = decode_canonical(string.from(string.slice(path, 1, string.byte_len(path))), true)?
+    {
+        let octets = string.as_bytes(key)
+        let mut first = 0u64
+        for i in 0u64 .. list.len(octets) + 1 {
+            if i == list.len(octets) || octets[i] == b'/' {
+                let segment = list.slice(octets, first, i)
+                if segment == b"." || segment == b".." {
+                    return None
+                }
+                first = i + 1
+            }
+        }
+    }
+    Some(key)
+}
+
+fn push_param(mut out: String, name: String, value: String) {
+    if string.byte_len(out) != 0 {
+        string.push_char(mut out, '&')
+    }
+    string.push(mut out, name)
+    string.push_char(mut out, '=')
+    wire_request.percent_encode(mut out, string.as_bytes(value), false)
+}
+
+fn parse_count(text: String) -> Option[u64] noalloc {
+    if string.byte_len(text) == 0 || string.byte_len(text) > 10 {
+        return None
+    }
+    let mut n = 0u64
+    for b in string.as_bytes(text) {
+        if !int.is_ascii_digit(b) {
+            return None
+        }
+        n = n * 10 + int.widen(b - b'0')
+    }
+    Some(n)
+}
+
+// Rebuilds the query of `op` from the names that op's client function writes,
+// with the root before every key, prefix and marker.
+fn link_query(op: Operation, query: String, root: String, page: u32) -> Option[String] {
+    let allowed: Inline[String, 6] = match op {
+        S3EraseVersion => ["versionId", "", "", "", "", ""],
+        S3Upload => ["uploads", "", "", "", "", ""],
+        S3Part => ["partNumber", "uploadId", "", "", "", ""],
+        S3Complete | S3CompleteConditional | S3Abort => ["uploadId", "", "", "", "", ""],
+        S3ListObjects => ["list-type", "max-keys", "prefix", "start-after", "", ""],
+        S3ListUploads => ["key-marker", "max-uploads", "prefix", "upload-id-marker", "uploads",
+            ""],
+        _ => ["", "", "", "", "", ""],
+    }
+    let mut out = string.with_capacity(string.byte_len(query) + 3 * 2 * string.byte_len(root) + 16)
+    let text = string.as_bytes(query)
+    let mut first = 0u64
+    for i in 0u64 .. list.len(text) + 1 {
+        if i != list.len(text) && text[i] != b'&' {
+            continue
+        }
+        if i == first {
+            if list.len(text) == 0 {
+                break
+            }
+            return None
+        }
+        let pair = string.slice(query, first, i)
+        first = i + 1
+        let pair_octets = string.as_bytes(pair)
+        let Some(eq) = list.find_byte(pair_octets, 0, list.len(pair_octets), b'=') else {
+            return None
+        }
+        let name = string.slice(pair, 0, eq)
+        let value = decode_canonical(string.from(string.slice(pair, eq + 1, string.byte_len(
+            pair))), false)?
+        let mut known = false
+        for a in allowed {
+            if a != "" && a == name {
+                known = true
+            }
+        }
+        if !known {
+            return None
+        }
+        if name == "prefix" || name == "start-after" || name == "key-marker" {
+            let mut rooted = string.with_capacity(string.byte_len(root) + string.byte_len(value))
+            string.push(mut rooted, root)
+            string.push(mut rooted, value)
+            push_param(mut out, name, rooted)
+        } else if name == "max-keys" || name == "max-uploads" {
+            let asked = parse_count(value)?
+            let mut capped = string.with_capacity(10)
+            string.push_u64(mut capped, order.min(asked, int.widen(page)))
+            push_param(mut out, name, capped)
+        } else if name == "list-type" && value != "2" {
+            return None
+        } else {
+            push_param(mut out, name, value)
+        }
+    }
+    Some(take out)
+}
+
+fn link_job(bucket: Bucket, take request: LinkRequest, now: u64) -> Result[Job, Error] {
+    let LinkRequest(op: code, path: take asked, query: take query, tag,
+        id: take raw_id, lo, hi, wait_ns, retry_uncertain, resolve_complete, list_limit, body,
+        body_bytes, crc32c, room) = take request
+    let Some(op) = link_operation(code) else {
+        return Error(Fatal(Malformed))
+    }
+    let rooted_list = op == S3ListObjects || op == S3ListUploads
+    let path = if rooted_list {
+        if asked != "/" {
+            return Error(Fatal(Malformed))
+        }
+        request_path(bucket, "", true)
+    } else {
+        let Some(key) = link_key(asked) else {
+            return Error(Fatal(Malformed))
+        }
+        request_path(bucket, key, false)
+    }
+    let page = order.min(list_limit, LINK_LIST_PAGE)
+    let Some(rebuilt) = link_query(op, query, bucket.prefix, page) else {
+        return Error(Fatal(Malformed))
+    }
+    let id = match list.len(raw_id) {
+        0 => None,
+        16 => {
+            let mut octets: Inline[u8, 16] = [0; 16]
+            for i in 0u64 .. 16 {
+                octets[i] = raw_id[i]
+            }
+            Some(octets)
+        },
+        _ => return Error(Fatal(Malformed)),
+    }
+    if body != wire_request.uploads_body(op) {
+        return Error(Fatal(Malformed))
+    }
+    // The lane pulls a relayed body through `relay`; this source only names
+    // its length and CRC32C, and its reads end is closed.
+    let source = if body {
+        let (reads, _): (Sender[PutRead], Receiver[PutRead]) = channel.new(1)
+        Some(PutSource(length: body_bytes, crc32c, reads: take reads))
+    } else {
+        None
+    }
+    // The lane strips the root from every listed key and cursor.
+    let prefix = if rooted_list {
+        clone(bucket.prefix)
+    } else {
+        string.new()
+    }
+    let data: Bytes = if wire_request.payload_read(op) {
+        list.with_capacity(order.min(LINK_CHUNK_BYTES, room))
+    } else {
+        list.new()
+    }
+    Ok(Job(ticket: 0, op, path: take path, query: take rebuilt, data: take data,
+        source: take source, tag, id, lo, hi, want: Whole, deadline: int.saturating_add(now,
+        wait_ns), retry_uncertain, resolve_complete, list_limit: page, prefix: take prefix,
+        entries: list.new(), relay: None, room))
+}
+
+// ---- The relayed client's unit ----
+
+/// What `link_replies` and `relayed` admit together from their caller's limit.
+pub fn relayed_reservation() -> Option[u64] noalloc {
+    let replies = int.checked_add(int.checked_add(64, int.checked_mul(LINK_ITEMS,
+        bytes[LinkReply])?)?, LINK_CHUNK_BYTES)?
+    let pieces = [replies, charge.task(bytes[()], RELAY_BYTES)?,
+        charge.channel(bytes[LaneMessage], 2)?, charge.channel(bytes[LaneEvent], 2)?,
+        charge.block(bytes[u64] + bytes[Sender[LaneEvent]], 0)?,
+        charge.seq(bytes[Sender[LaneMessage]], 1)?, charge.seq(bytes[Task[()]], 1)?,
+        charge.seq(1, 16)?]
+    let mut total = 0u64
+    for piece in pieces {
+        total = int.checked_add(total, piece)?
+    }
+    Some(total)
+}
+
+/// The relayed client's end of a link, made in its own unit: the client its
+/// pool's link server answers on, and the inbox `relayed` reads.
+pub fn link_replies() -> Result[(core.Client[LinkReply], Inbox[LinkReply]), Error] {
+    let made: Result[(core.Client[LinkReply], Inbox[LinkReply]), Capacity] = conn.new(LINK_ITEMS,
+        bytes LINK_CHUNK_BYTES)
+    match take made {
+        Ok(take pair) => Ok(take pair),
+        Error(_) => Error(TooLarge),
+    }
+}
+
+type RelayLane: send {
+    calls: core.Client[LinkCall],
+    replies: Inbox[LinkReply],
+    clock: Clock,
+    input: Receiver[LaneMessage],
+    output: LaneOutput
+}
+
+/// A client whose one lane relays each request over a link to a pool's lanes.
+/// It holds no credential, network or resolver; its keys are relative to the
+/// link's root, and bucket-level requests and `open` are refused as
+/// `Fatal(Malformed)`.
+pub fn relayed(tasks: Tasks, clock: Clock, random: Random, take calls: core.Client[LinkCall],
+    take replies: Inbox[LinkReply]) -> Result[Client, Error] {
+    let (input, rx): (Sender[LaneMessage], Receiver[LaneMessage]) = channel.new(2)
+    let (tx, output): (Sender[LaneEvent], Receiver[LaneEvent]) = channel.new(2)
+    let events = match LaneOutput(lane: 0, tx: channel.sender(tx)) {
+        Ok(take made) => take made,
+        Error(_) => return Error(TooLarge),
+    }
+    let _ = take tx
+    let setup = RelayLane(calls: take calls, replies: take replies, clock, input: take rx,
+        output: take events)
+    let mut lanes: List[Sender[LaneMessage]] = list.with_capacity(1)
+    list.push(mut lanes, take input)
+    let mut workers: List[Task[()]] = list.with_capacity(1)
+    list.push(mut workers, task.spawn(tasks, bytes RELAY_BYTES, take setup, relay_loop))
+    let bucket = Bucket(endpoint: string.new(), aws_region: string.new(), bucket: string.new(),
+        prefix: string.new(), style: Virtual)
+    let requests = Requests(bucket: take bucket, simulated: false, proven: false,
+        lanes: take lanes, lane_bytes: RELAY_BYTES, output: take output, next: 0, serial: 0,
+        random, entropy: list.with_capacity(16), path: string.new(), clock,
+        monitor: RequestMonitor(lanes: list.new(), renewal: None))
+    Ok(Client(requests: take requests, workers: Some(Workers(lanes: take workers, resolver: None,
+        renewal: None, registration: None))))
+}
+
+fn relay_loop(take setup: RelayLane) waits {
+    let RelayLane(calls: take calls, replies: take replies, clock, input: take input,
+        output: take output) = take setup
+    while let Ok(take next) = channel.receive(input) {
+        let Work(take pending, take answer) = take next else {
+            continue
+        }
+        let mut job = take pending
+        let result = relay_job(calls, replies, clock, mut job)
+        let Job(ticket, path: take path, data: take data, entries: take entries, ..) = take job
+        let finished = Finished(Reply(lane: 0, ticket, path: take path, result: take result,
+            data: take data, entries: take entries))
+        if let Some(tx) = answer {
+            let _ = channel.try_send(tx, take finished)
+        } else if let Error(_) = channel.send(output.tx, take finished) {
+            break
+        }
+    }
+}
+
+// The bytes a request occupies in the link's call room.
+fn call_bytes(request: LinkRequest) -> Option[u64] noalloc {
+    let texts = int.checked_add(charge.round(string.byte_len(request.path))?, charge.round(
+        string.byte_len(request.query))?)?
+    int.checked_add(texts, charge.round(list.len(request.id))?)
+}
+
+fn relay_job(calls: core.Client[LinkCall], replies: Inbox[LinkReply], clock: Clock, mut job: Job) ->
+    Result[Value, Error] waits {
+    let code = link_op(job.op)
+    if code == 0 {
+        return Error(Fatal(Malformed))
+    }
+    let now = host.mono_ns(clock)
+    if now >= job.deadline {
+        return Error(Retriable(Deadline))
+    }
+    let body = wire_request.uploads_body(job.op)
+    let (body_bytes, crc) = match job.source {
+        Some(source) => (source.length, source.crc32c),
+        None if body => (list.len(job.data), crc32c.update(0, job.data)),
+        None => (0u64, 0u32),
+    }
+    let room = if wire_request.payload_read(job.op) {
+        list.capacity(job.data) - list.len(job.data)
+    } else {
+        0
+    }
+    let mut id: Bytes = list.new()
+    if let Some(raw) = job.id {
+        id = list.with_capacity(16)
+        let _ = bytebuf.append_inline(mut id, raw, 0, 16)
+    }
+    let request = LinkRequest(op: code, path: string.from(job.path), query: string.from(job.query),
+        tag: job.tag, id: take id, lo: job.lo, hi: job.hi,
+        wait_ns: job.deadline - now, retry_uncertain: job.retry_uncertain,
+        resolve_complete: job.resolve_complete, list_limit: job.list_limit, body, body_bytes,
+        crc32c: crc, room)
+    if option.unwrap_or(call_bytes(request), MAX_U64) > LINK_CALL_BYTES {
+        return Error(TooLarge)
+    }
+    let lost: Error = if body || job.op == S3Erase || job.op == S3EraseVersion || job.op == S3Abort {
+        Uncertain(Cancelled)
+    } else {
+        Retriable(Cancelled)
+    }
+    if let Error(_) = conn.send(calls, Call(take request)) {
+        return Error(Retriable(Cancelled))
+    }
+    let mut local: Option[Error] = None
+    let mut keys: List[String] = list.new()
+    let mut ids: List[String] = list.new()
+    loop {
+        let item = match conn.receive(replies) {
+            Ok(take arrived) => take arrived,
+            Error(Closed) => return Error(take lost),
+            Error(Capacity(_)) => fail("relayed lane cannot hold a link reply"),
+        }
+        match take item {
+            Pull(offset, length) => {
+                let n = order.min(length, LINK_CHUNK_BYTES)
+                let block: Bytes = match job.source {
+                    Some(source) => match pull_body(source, None, offset, n, At(clock,
+                        job.deadline)) {
+                        Ok(take data) => take data,
+                        Error(Invalid(take e)) => {
+                            local = Some(take e)
+                            list.new()
+                        },
+                        Error(_) => {
+                            local = Some(Fatal(Source(ReadFailed)))
+                            list.new()
+                        },
+                    },
+                    None => {
+                        let end = order.min(list.len(job.data), int.saturating_add(offset, n))
+                        let begin = order.min(offset, end)
+                        let mut part: Bytes = list.with_capacity(end - begin)
+                        list.append(mut part, list.slice(job.data, begin, end))
+                        take part
+                    },
+                }
+                if let Error(_) = conn.send(calls, Chunk(take block)) {
+                    return Error(take lost)
+                }
+            },
+            Data(take data) => {
+                if list.len(job.data) + list.len(data) > list.capacity(job.data) {
+                    local = Some(TooLarge)
+                } else {
+                    list.append(mut job.data, data)
+                }
+            },
+            Listed(raw, size, etag) => {
+                let Some(key) = key_from(raw) else {
+                    local = Some(Fatal(Malformed))
+                    continue
+                }
+                if list.len(job.entries) == list.capacity(job.entries) {
+                    local = Some(TooLarge)
+                } else {
+                    list.push(mut job.entries, Entry(key, size, etag))
+                }
+            },
+            Waiting(take key, take upload_id) => {
+                list.push(mut keys, take key)
+                list.push(mut ids, take upload_id)
+            },
+            Done(take outcome) => {
+                if let Some(take problem) = take local {
+                    return Error(take problem)
+                }
+                return match take outcome {
+                    Stored(meta) => Ok(Object(meta)),
+                    Kept => Ok(Existing),
+                    Unchanged => Ok(NotModified),
+                    Paged(truncated, after) => match key_from(after) {
+                        Some(key) => Ok(Listed(Page(truncated, after: key))),
+                        None => Error(Fatal(Malformed)),
+                    },
+                    Begun(take upload_id) => Ok(Initiated(take upload_id)),
+                    Uploads(more, take key, take marker) => {
+                        let cursor = if string.byte_len(marker) == 0 {
+                            None
+                        } else {
+                            Some(UploadCursor(key: take key, id: take marker))
+                        }
+                        Ok(Pending(take keys, take ids, more, take cursor))
+                    },
+                    Failed(take f) => Error(from_link(take f)),
+                }
+            },
+        }
+    }
+}

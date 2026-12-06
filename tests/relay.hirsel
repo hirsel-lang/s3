@@ -1,0 +1,371 @@
+// White-box laws of the lane pool and its links: they join module s3.
+
+const ROOT: String = "root/"
+
+type Fixture {
+    pool: LanePool,
+    clock: Clock,
+    server: Task[sim.Report],
+    driver: Task[()]
+}
+
+// AWS's example key, derived for 20130524/us-east-1/s3/aws4_request.
+fn example_key() -> Secret {
+    let digest: Inline[u8, 32] = [219, 184, 147, 172, 192, 16, 150, 73, 24, 241, 253, 67, 58, 221,
+        135, 199, 14, 139, 13, 182, 190, 48, 193, 251, 234, 254, 250, 94, 198, 186, 131, 120]
+    let mut key: Bytes = list.with_capacity(32)
+    let _ = bytebuf.append_inline(mut key, digest, 0, 32)
+    result.unwrap(secret.seal(take key, "verify"))
+}
+
+// A one-lane client on a clean simulated bucket, pooled for one link. When
+// `seed` is set, the client first stores it outside the link's root.
+fn pooled(tasks: Tasks, seed: Option[String]) -> Fixture waits {
+    let (world, clock) = std.sim.world.new(29, 0, 1369353600000)
+    let driver = task.spawn(tasks, bytes 65536, take world, run_lanes_clock)
+    let address = net.localhost(8080)
+    let mut model = std.sim.net.new(std.sim.net.defaults())
+    let mut ips: List[Ip] = list.with_capacity(1)
+    list.push(mut ips, address.ip)
+    std.sim.net.resolve_as(mut model, string.from("bucket.s3.test"), take ips)
+    let mut faults: List[sim.Fault] = list.with_capacity(16)
+    while list.len(faults) < 16 {
+        list.push(mut faults, Clean)
+    }
+    let mut words: List[u64] = list.with_capacity(2)
+    list.push(mut words, 29)
+    list.push(mut words, 29)
+    let mut scripts: List[List[u64]] = list.with_capacity(1)
+    list.push(mut scripts, take words)
+    let plan = std.sim.world.plan_from(std.sim.world.Script(tail: Some(29), streams: take scripts),
+        0)
+    let config = sim.Config(address, cut: None, network: take model, after_resolve: None,
+        credential: string.from("AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request"),
+        signing_key: example_key(), faults: take faults,
+        holds: list.new(), exists_status: 412, fragment_bytes: 64, max_body: 65536,
+        protection: Protected)
+    let (service, server) = sim.start_service(tasks, take config, take plan, clock, 131072,
+        8388608)
+    let bucket = Bucket(endpoint: string.from("http://s3.test:8080"),
+        aws_region: string.from("us-east-1"), bucket: string.from("bucket"),
+        prefix: string.from(""), style: Virtual)
+    let data = string.into_bytes(string.from("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"))
+    let root = result.unwrap(secret.seal(take data, "kdf"))
+    let mut client = result.unwrap(start_simulated(service, tasks, take bucket,
+        cred.from_secret("AKIAIOSFODNN7EXAMPLE", take root, ""), clock, provide.random(29),
+        LaneConfig(requested_lanes: 1, lane_bytes: 1048576), host.mono_ns(clock) + 1000000000))
+    if let Some(key) = seed {
+        let (stored, _) = store(mut client, key, string.into_bytes(string.from("secret")),
+            host.mono_ns(clock) + 1000000000)
+        let _ = result.unwrap(take stored)
+    }
+    let pool = result.unwrap(lane_pool(take client, tasks, 1))
+    Fixture(pool: take pool, clock, server: take server, driver: take driver)
+}
+
+fn ended(take f: Fixture) -> sim.Report waits {
+    let Fixture(pool: take pool, server: take server, driver: take driver, ..) = take f
+    let client = finish_pool(take pool)
+    let _ = take client
+    let report = result.unwrap(task.join(take server))
+    let _ = take driver
+    take report
+}
+
+fn link(mut f: Fixture) -> (core.Client[LinkCall], Inbox[LinkReply]) {
+    let (replies, inbox) = result.unwrap(link_replies())
+    let calls = result.unwrap(serve_link(mut f.pool, string.from(ROOT), take replies))
+    (take calls, take inbox)
+}
+
+// A2 §7: a request that finds every lane of the pool held until its deadline
+// is answered `Retriable(Lanes)` and sends nothing; once a lane frees, the
+// same relayed client is served. The oracle is the bucket's own record of the
+// requests it saw: no DELETE arrives while the lane is held. Red when a link
+// server hands its request to a lane without a grant.
+@test
+fn full_pool_answers_lanes(tasks: Tasks) -> Result[(), String] waits {
+    let mut f = pooled(tasks, None)
+    let (calls, inbox) = link(mut f)
+    let mut client = result.unwrap(relayed(tasks, f.clock, provide.random(31), take calls,
+        take inbox))
+    let (held_tx, held): (Sender[Option[u64]], Receiver[Option[u64]]) = channel.new(1)
+    result.unwrap(channel.send(f.pool.admission, Ask(MAX_U64, take held_tx)))
+    let Ok(Some(lane)) = channel.receive(held) else {
+        return Error(string.from("the idle pool granted no lane"))
+    }
+    let full = erase(mut client, "k", host.mono_ns(f.clock) + 50000000)
+    result.unwrap(channel.send(f.pool.admission, Free(lane)))
+    let (stored, _) = store(mut client, "k", string.into_bytes(string.from("v")), host.mono_ns(
+        f.clock) + 1000000000)
+    let erased = erase(mut client, "k", host.mono_ns(f.clock) + 1000000000)
+    let _ = take client
+    let report = ended(take f)
+    let mut deletes = 0u64
+    let mut puts = 0u64
+    for r in report.requests {
+        if r.method == "DELETE" {
+            deletes += 1
+        } else if r.method == "PUT" && r.key == "root/k" {
+            puts += 1
+        }
+    }
+    let lanes_answer = match full {
+        Error(Retriable(Lanes)) => true,
+        _ => false,
+    }
+    let served_after = match (stored, erased) {
+        (Ok(_), Ok(())) => true,
+        _ => false,
+    }
+    if !lanes_answer || deletes != 1 || puts != 1 || !served_after {
+        let mut out = string.from("held pool: refused with Lanes ")
+        string.push(mut out, if lanes_answer {
+            "yes"
+        } else {
+            "no"
+        })
+        string.push(mut out, ", deletes seen ")
+        string.push_u64(mut out, deletes)
+        string.push(mut out, ", puts seen ")
+        string.push_u64(mut out, puts)
+        return Error(take out)
+    }
+    Ok(())
+}
+
+fn call(op: Operation, path: String, query: String, body: bool) -> LinkRequest {
+    LinkRequest(op: link_op(op), path: string.from(path), query: string.from(query),
+        tag: wire_request.empty_tag(), id: list.new(), lo: 0, hi: MAX_U64, wait_ns: 1000000000,
+        retry_uncertain: false, resolve_complete: false, list_limit: LINK_LIST_PAGE, body,
+        body_bytes: if body {
+        1
+    } else {
+        0
+    }, crc32c: crc32c.update(0, b"x"), room: 4096)
+}
+
+type Heard: send {
+    outcome: Option[LinkOutcome],
+    keys: List[Bytes],
+    data: Bytes
+}
+
+// Sends one crafted call and answers its pulls with one byte, as a hostile
+// relayed unit would.
+fn hostile_call(calls: core.Client[LinkCall], inbox: Inbox[LinkReply], take request: LinkRequest) ->
+    Heard waits {
+    let mut heard = Heard(outcome: None, keys: list.new(), data: list.new())
+    if let Error(_) = conn.send(calls, Call(take request)) {
+        return take heard
+    }
+    loop {
+        match conn.receive(inbox) {
+            Ok(Pull(offset, _)) => {
+                let chunk = if offset == 0 {
+                    string.into_bytes(string.from("x"))
+                } else {
+                    list.new()
+                }
+                if let Error(_) = conn.send(calls, Chunk(take chunk)) {
+                    return take heard
+                }
+            },
+            Ok(Data(take data)) => list.append(mut heard.data, data),
+            Ok(Listed(take key, _, _)) => list.push(mut heard.keys, take key),
+            Ok(Waiting(_, _)) => {},
+            Ok(Done(take outcome)) => {
+                heard.outcome = Some(take outcome)
+                return take heard
+            },
+            Error(_) => return take heard,
+        }
+    }
+}
+
+fn was_refused(heard: Heard) -> bool noalloc {
+    match heard.outcome {
+        Some(Failed(f)) => f.class == 0 && f.reason == 5,
+        _ => false,
+    }
+}
+
+fn served(heard: Heard) -> bool noalloc {
+    match heard.outcome {
+        Some(Failed(_)) | None => false,
+        Some(_) => true,
+    }
+}
+
+// A1 §2: a link reaches only the keys under its root, whatever its relayed
+// unit sends. The calls are crafted on the link itself, not built by the
+// relayed client: dot segments, encoded slashes and dots, a path without its
+// leading slash, an unknown query parameter, and listings that name a prefix
+// outside the root. The oracle is the bucket's record: every request the
+// link causes names a key under the root, and the key stored outside it is
+// never listed or read. Red when the server forwards the relayed path or
+// query verbatim.
+@test
+fn relayed_link_reaches_only_its_root(tasks: Tasks) -> Result[(), String] waits {
+    let mut f = pooled(tasks, Some(string.from("other/secret")))
+    let (calls, inbox) = link(mut f)
+    let hostile: Inline[(Operation, String, String, bool), 12] = [
+        (S3Put, "/../escape", "", true),
+        (S3Put, "/a/../../escape", "", true),
+        (S3Put, "/%2E%2E/escape", "", true),
+        (S3Put, "/..%2Fescape", "", true),
+        (S3Put, "../escape", "", true),
+        (S3Put, "/", "", true),
+        (S3Fetch, "/../other/secret", "", false),
+        (S3Fetch, "/k", "x-id=GetObject", false),
+        (S3Erase, "/k", "versionId=1", false),
+        (S3ListObjects, "/other/", "list-type=2&max-keys=32&prefix=", false),
+        (S3ListObjects, "/", "list-type=2&max-keys=32&delimiter=%2F", false),
+        (S3ListObjects, "/", "list-type=1&max-keys=32&prefix=", false),
+    ]
+    let mut i = 0u64
+    for (op, path, query, body) in hostile {
+        let heard = hostile_call(calls, inbox, call(op, path, query, body))
+        if !was_refused(heard) {
+            let mut out = string.from("hostile call ")
+            string.push_u64(mut out, i)
+            string.push(mut out, " was not refused as malformed")
+            return Error(take out)
+        }
+        i += 1
+    }
+    // Calls a server accepts, each confined to the root: a key with an empty
+    // segment, and listings whose prefix and start-after point outside it.
+    let accepted: Inline[(Operation, String, String, bool), 4] = [
+        (S3Put, "/ok", "", true),
+        (S3Put, "//abs", "", true),
+        (S3ListObjects, "/", "list-type=2&max-keys=1000&prefix=..%2Fother%2F", false),
+        (S3ListObjects, "/", "list-type=2&max-keys=32&prefix=&start-after=..%2Fother%2F", false),
+    ]
+    let mut listed: List[Bytes] = list.new()
+    for (op, path, query, body) in accepted {
+        let heard = hostile_call(calls, inbox, call(op, path, query, body))
+        if !served(heard) {
+            let mut out = string.from("confined call ")
+            string.push_u64(mut out, i)
+            string.push(mut out, " was not served")
+            return Error(take out)
+        }
+        for key in heard.keys {
+            list.push(mut listed, clone(key))
+        }
+        i += 1
+    }
+    let _ = take calls
+    let _ = take inbox
+    let report = ended(take f)
+    let mut outside = 0u64
+    let mut seeded = 0u64
+    for r in report.requests {
+        if r.key == "other/secret" {
+            seeded += 1
+        } else if r.key != "" && !string.starts_with(r.key, ROOT) {
+            outside += 1
+        }
+    }
+    let ok_stored = match map.get(report.objects, "root/ok") {
+        Some(_) => true,
+        None => false,
+    }
+    let abs_stored = match map.get(report.objects, "root//abs") {
+        Some(_) => true,
+        None => false,
+    }
+    // A listing under the root sees the two keys stored there, stripped of it.
+    let mut listed_outside = false
+    for key in listed {
+        if key != b"ok" && key != b"/abs" {
+            listed_outside = true
+        }
+    }
+    if outside != 0 || seeded != 1 || !ok_stored || !abs_stored || listed_outside {
+        let mut out = string.from("requests outside the root: ")
+        string.push_u64(mut out, outside)
+        string.push(mut out, ", requests for the seeded key: ")
+        string.push_u64(mut out, seeded)
+        string.push(mut out, if ok_stored && abs_stored {
+            ", both confined keys stored"
+        } else {
+            ", a confined key is missing"
+        })
+        string.push(mut out, if listed_outside {
+            ", a listing returned a key it should not"
+        } else {
+            ""
+        })
+        return Error(take out)
+    }
+    Ok(())
+}
+
+type RelayProbe: send {
+    tasks: Tasks,
+    clock: Clock,
+    calls: core.Client[LinkCall],
+    random: Random
+}
+
+fn run_relayed(take p: RelayProbe) -> bool {
+    let RelayProbe(tasks, clock, calls: take calls, random) = take p
+    let Ok((replies, inbox)) = link_replies() else {
+        return false
+    }
+    let _ = take replies
+    match relayed(tasks, clock, random, take calls, take inbox) {
+        Ok(take c) => {
+            let _ = take c
+            true
+        },
+        Error(_) => false,
+    }
+}
+
+fn relayed_admits(tasks: Tasks, clock: Clock, calls: core.Client[LinkCall], limit: u64) -> bool
+    waits {
+    // The Random cell is made here, so the probe holds only what the client admits.
+    let probe = RelayProbe(tasks, clock, calls: conn.client(calls), random: provide.random(3))
+    match task.try_spawn(tasks, bytes limit, take probe, run_relayed) {
+        Ok(take t) => match task.join(take t) {
+            Ok(done) => done,
+            Error(_) => false,
+        },
+        Error(_) => false,
+    }
+}
+
+// What a relayed client's unit reserves: `link_replies` and `relayed` admit
+// exactly `relayed_reservation()`. The oracle is the engine's admission, as
+// for `start_admits_its_reservation`.
+@test
+fn relayed_admits_its_reservation(tasks: Tasks) -> Result[(), String] waits {
+    let (world, clock) = std.sim.world.new(23, 0, 1369353600000)
+    let driver = task.spawn(tasks, bytes 65536, take world, run_lanes_clock)
+    let (calls, inbox): (core.Client[LinkCall], Inbox[LinkCall]) = result.unwrap(conn.new(
+        LINK_ITEMS, bytes LINK_CALL_BYTES))
+    let reserved = option.unwrap(relayed_reservation())
+    let mut low = 0u64
+    let mut high = 16777216u64
+    while low < high limit int.saturating_sub(high, low) {
+        let mid = low + (high - low) / 2
+        if relayed_admits(tasks, clock, calls, mid) {
+            high = mid
+        } else {
+            low = mid + 1
+        }
+    }
+    let _ = take inbox
+    let _ = take driver
+    if low != reserved {
+        let mut out = string.from("a relayed client admits from ")
+        string.push_u64(mut out, low)
+        string.push(mut out, ", reserved ")
+        string.push_u64(mut out, reserved)
+        return Error(take out)
+    }
+    Ok(())
+}

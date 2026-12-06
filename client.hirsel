@@ -18,13 +18,13 @@ pub type Bucket: send {
     style: Style
 }
 
-pub type ETag: key {
+pub type ETag: key + codec {
     octets: Inline[u8, 64],
     len: u64
 }
 
 /// An object version's ID, from `x-amz-version-id`. A longer ID is refused as malformed.
-pub type VersionId: key {
+pub type VersionId: key + codec {
     octets: Inline[u8, 256],
     len: u64
 }
@@ -32,7 +32,7 @@ pub type VersionId: key {
 /// `version` is the `x-amz-version-id` the store answered: the version a put
 /// created or a read returned. It is None on a bucket that never had
 /// versioning, and None for the `null` version a suspended bucket writes.
-pub type Meta: send {
+pub type Meta: send + codec {
     size: u64,
     etag: ETag,
     crc64: Option[u64],
@@ -83,6 +83,8 @@ pub type Reason: shareable + cross =
     | Malformed
     | Deadline
     | Cancelled
+    // A relayed request found no lane of its pool free by its deadline and sent nothing.
+    | Lanes
 
 pub type Error: shareable + cross =
     Fatal(Reason)
@@ -343,7 +345,11 @@ type Job: send {
     list_limit: u32,
     // The bucket prefix a listing's keys are stripped of.
     prefix: String,
-    entries: List[Entry]
+    entries: List[Entry],
+    // A relayed job's link server: the lane pulls its body and hands over
+    // what it reads in chunks of `data`'s capacity, never more than `room`.
+    relay: Option[Sender[LaneEvent]],
+    room: u64
 }
 
 fn body_length(job: Job) -> u64 noalloc {
@@ -710,6 +716,37 @@ pkg fn collect(mut c: std.http_client.Connection, mut into: Bytes, mut overflow:
     }
 }
 
+// Reads a relayed body into chunks of `into`'s capacity and hands each full
+// one to the link server, keeping the total within `room`.
+fn relay_collect(mut c: std.http_client.Connection, mut into: Bytes, mut progress: ReadProgress,
+    events: Sender[LaneEvent], room: u64, mut overflow: Bytes) -> Result[(), Exchange] waits {
+    list.clear(mut overflow)
+    let chunk = list.capacity(into)
+    loop {
+        if list.len(into) == list.capacity(into) {
+            let left = room - progress.relayed - list.len(into)
+            if left == 0 {
+                return match std.http_client.read(mut c, mut overflow) {
+                    Ok(0) => Ok(()),
+                    Ok(_) => Error(Invalid(TooLarge)),
+                    Error(e) => Error(receive_failure(e)),
+                }
+            }
+            let n = list.len(into)
+            let full = replace(mut into, list.with_capacity(order.min(chunk, left)))
+            if let Error(_) = channel.send(events, Chunk(take full)) {
+                return Error(Invalid(Retriable(Cancelled)))
+            }
+            progress.relayed += n
+        }
+        match std.http_client.read(mut c, mut into) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {},
+            Error(e) => return Error(receive_failure(e)),
+        }
+    }
+}
+
 fn listing(mut c: std.http_client.Connection, prefix: String, limit: u32, mut entries: List[Entry],
     mut buffer: Bytes, mut probe: Bytes, mut scratch: ListScratch) -> Exchange waits {
     list.clear(mut buffer)
@@ -947,11 +984,14 @@ fn interpret_error(op: Operation, status: u16, body: Bytes) -> Exchange {
 type ReadProgress: send {
     initial: u64,
     size: Option[u64],
-    tag: ETag
+    tag: ETag,
+    // The bytes a relayed job has handed to its link server.
+    relayed: u64
 }
 
 fn receive_object(mut c: std.http_client.Connection, mut into: Bytes, mut progress: ReadProgress,
-    status: u16, lo: u64, hi: u64, mut probe: Bytes) -> Exchange waits {
+    status: u16, lo: u64, hi: u64, mut probe: Bytes, relay: Option[Sender[LaneEvent]],
+    room: u64) -> Exchange waits {
     let (found, expected) = {
         let head = std.http_client.head(c)
         if status == 206 {
@@ -999,16 +1039,28 @@ fn receive_object(mut c: std.http_client.Connection, mut into: Bytes, mut progre
         progress.size = Some(received.size)
     }
     let begin_at = list.len(into)
+    let handed = progress.relayed
+    let free = match relay {
+        Some(_) => room - handed - begin_at,
+        None => list.capacity(into) - begin_at,
+    }
     if let Some(n) = expected {
-        if n > list.capacity(into) - begin_at {
+        if n > free {
             return Invalid(TooLarge)
         }
     }
-    match collect(mut c, mut into, mut probe) {
-        Ok(()) => {},
-        Error(e) => return receive_failure(e),
+    if let Some(events) = relay {
+        if let Error(take issue) = relay_collect(mut c, mut into, mut progress, events, room,
+            mut probe) {
+            return take issue
+        }
+    } else {
+        match collect(mut c, mut into, mut probe) {
+            Ok(()) => {},
+            Error(e) => return receive_failure(e),
+        }
     }
-    let n = list.len(into) - begin_at
+    let n = progress.relayed - handed + list.len(into) - begin_at
     if let Some(want) = expected {
         if n != want {
             return Invalid(Fatal(Malformed))
@@ -1452,7 +1504,8 @@ type LaneMessage: send = Work(Job, Option[Sender[LaneEvent]]) | Reap
 // Ordinary calls share the channel `start` paid for. A call takes only the reply
 // with its ticket (unique per client) or its lane's failure; a cancelled call's
 // reply is discarded by later calls.
-type LaneEvent: send = Finished(Reply) | LaneFailed(u64)
+// A relayed job also asks its link server for body bytes and hands it read ones.
+type LaneEvent: send = Finished(Reply) | LaneFailed(u64) | Pull(PutRead) | Chunk(Bytes)
 
 resource type LaneOutput: send {
     lane: u64,
@@ -1814,7 +1867,7 @@ fn exchange_once(mut lane: Lane, mut job: Job, op: Operation, mut progress: Read
         },
     }
     let (from, to) = if wire_request.payload_read(op) {
-        (job.lo + (list.len(job.data) - progress.initial), job.hi)
+        (job.lo + (list.len(job.data) - progress.initial) + progress.relayed, job.hi)
     } else {
         (0u64, MAX_U64)
     }
@@ -1909,10 +1962,22 @@ fn proven_answer(head: std.http_client.ResponseHead, wire: std.http_client.Reque
     false
 }
 
-fn pull_body(source: PutSource, offset: u64, length: u64, deadline: Until) -> Result[Bytes,
-    Exchange] waits {
+// A relayed job's body is pulled through its link server, not `source.reads`.
+fn pull_body(source: PutSource, relay: Option[Sender[LaneEvent]], offset: u64, length: u64,
+    deadline: Until) -> Result[Bytes, Exchange] waits {
     let (to, from): (Sender[Result[Bytes, ()]], Receiver[Result[Bytes, ()]]) = channel.new(1)
-    if let Error(_) = channel.try_send(source.reads, PutRead(offset, length, reply: take to)) {
+    let read = PutRead(offset, length, reply: take to)
+    let asked = match relay {
+        Some(events) => match channel.send(events, Pull(take read)) {
+            Ok(()) => true,
+            Error(_) => false,
+        },
+        None => match channel.try_send(source.reads, take read) {
+            Ok(()) => true,
+            Error(_) => false,
+        },
+    }
+    if !asked {
         return Error(Invalid(Fatal(Source(ReadFailed))))
     }
     match channel.receive_until(from, deadline) {
@@ -1923,9 +1988,9 @@ fn pull_body(source: PutSource, offset: u64, length: u64, deadline: Until) -> Re
     }
 }
 
-fn verify_source_end(source: PutSource, actual_crc: u32, deadline: Until) -> Result[(),
-    Exchange] waits {
-    let end = pull_body(source, source.length, 1, deadline)?
+fn verify_source_end(source: PutSource, relay: Option[Sender[LaneEvent]], actual_crc: u32,
+    deadline: Until) -> Result[(), Exchange] waits {
+    let end = pull_body(source, relay, source.length, 1, deadline)?
     if list.len(end) != 0 {
         return Error(Invalid(Fatal(Source(Overlong))))
     }
@@ -1935,12 +2000,13 @@ fn verify_source_end(source: PutSource, actual_crc: u32, deadline: Until) -> Res
     Ok(())
 }
 
-fn write_source(mut c: std.http_client.Connection, source: PutSource, deadline: Until) -> Result[(),
-    Exchange] waits {
+fn write_source(mut c: std.http_client.Connection, source: PutSource,
+    relay: Option[Sender[LaneEvent]], deadline: Until) -> Result[(), Exchange] waits {
     let mut at: u64 = 0
     let mut crc: u32 = 0
     while at < source.length {
-        let block = pull_body(source, at, order.min(PUT_READ_BYTES, source.length - at), deadline)?
+        let block = pull_body(source, relay, at, order.min(PUT_READ_BYTES, source.length - at),
+            deadline)?
         if list.len(block) == 0 {
             return Error(Invalid(Fatal(Source(Short))))
         }
@@ -1948,7 +2014,7 @@ fn write_source(mut c: std.http_client.Connection, source: PutSource, deadline: 
         crc = crc32c.update(crc, block)
         if at == source.length {
             // An unverified final slab must never complete the PUT at the origin.
-            verify_source_end(source, crc, deadline)?
+            verify_source_end(source, relay, crc, deadline)?
         }
         std.http_client.write(mut c, block) ?=> |e| failure(RequestSent, e)
     }
@@ -1964,7 +2030,7 @@ fn transact(mut c: std.http_client.Connection, wire: std.http_client.Request, pr
     if uploading {
         if let Some(source) = view job.source {
             if source.length == 0 {
-                if let Error(take issue) = verify_source_end(source, 0, deadline) {
+                if let Error(take issue) = verify_source_end(source, job.relay, 0, deadline) {
                     return take issue
                 }
             }
@@ -1979,7 +2045,7 @@ fn transact(mut c: std.http_client.Connection, wire: std.http_client.Request, pr
     }
     if uploading {
         if let Some(source) = view job.source {
-            if let Error(take issue) = write_source(mut c, source, deadline) {
+            if let Error(take issue) = write_source(mut c, source, job.relay, deadline) {
                 return take issue
             }
         } else {
@@ -2005,7 +2071,8 @@ fn transact(mut c: std.http_client.Connection, wire: std.http_client.Request, pr
         return open_part(std.http_client.head(c), job.want, status)
     }
     if wire_request.payload_read(op) && status >= 200 && status < 300 {
-        return receive_object(mut c, mut job.data, mut progress, status, from, to, mut probe)
+        return receive_object(mut c, mut job.data, mut progress, status, from, to, mut probe,
+            job.relay, job.room)
     }
     receive_control(mut c, body_length(job), job.id, op, status, job.prefix, job.list_limit,
         mut job.entries, mut control, mut probe, mut scratch)
@@ -2078,12 +2145,17 @@ fn retry_job(mut lane: Lane, mut job: Job, mut uncertain: Option[Reason]) -> Res
     } else {
         job.tag
     }
-    let mut progress = ReadProgress(initial: list.len(job.data), size: None, tag: initial_tag)
-    let crc = match job.source {
-        Some(source) => Some(source.crc32c),
-        None if job.op == S3Put || job.op == S3PutConditional || job.op == S3PutIf || job.op ==
-            S3Part => Some(crc32c.update(0, job.data)),
-        None => None,
+    let mut progress = ReadProgress(initial: list.len(job.data), size: None, tag: initial_tag,
+        relayed: 0)
+    // A completion's parts list carries no checksum, even when a link relays it.
+    let crc = if job.op == S3Put || job.op == S3PutConditional || job.op == S3PutIf || job.op ==
+        S3Part {
+        match job.source {
+            Some(source) => Some(source.crc32c),
+            None => Some(crc32c.update(0, job.data)),
+        }
+    } else {
+        None
     }
     let mut pending = false
     let mut probed = false
@@ -2212,8 +2284,8 @@ fn retry_job(mut lane: Lane, mut job: Job, mut uncertain: Option[Reason]) -> Res
             }
         }
         list.truncate(mut job.entries, original_entries)
-        if wire_request.payload_read(op) && list.len(job.data) > progress.initial &&
-            progress.tag.len == 0 {
+        if wire_request.payload_read(op) && (list.len(job.data) > progress.initial ||
+            progress.relayed != 0) && progress.tag.len == 0 {
             return Error(Retriable(take last))
         }
         if attempt < MAX_ATTEMPTS && host.mono_ns(lane.clock) < job.deadline {
@@ -2355,7 +2427,8 @@ pub opaque type Requests: send {
 
 pub opaque type Workers {
     lanes: List[Task[()]],
-    resolver: Task[()],
+    // None for a relayed client, whose pool resolves.
+    resolver: Option[Task[()]],
     renewal: Option[Task[()]],
     // A simulated client's registration with its S3 simulator, held for the
     // client's life so the simulator knows it is open.
@@ -2694,8 +2767,8 @@ pub fn start(n: Net, tasks: Tasks, take bucket: Bucket, take credentials_set: cr
         lanes: take inputs, lane_bytes, output: take output, next: 0, serial: 0, random,
         entropy: list.with_capacity(16), path: string.with_capacity(4096), clock: c,
         monitor: take monitor)
-    let lifetime = Workers(lanes: take workers, resolver: take resolver, renewal: take renewal_task,
-        registration: None)
+    let lifetime = Workers(lanes: take workers, resolver: Some(take resolver),
+        renewal: take renewal_task, registration: None)
     Ok(Client(requests: take requests, workers: Some(take lifetime)))
 }
 
@@ -2741,7 +2814,7 @@ fn new_job(op: Operation, take path: String, take data: Bytes, deadline: u64) ->
     Job(ticket: 0, op, path: take path, query: string.from(""), data: take data, source: None,
         tag: wire_request.empty_tag(), id: None, lo: 0, hi: MAX_U64, want: Whole, deadline,
         retry_uncertain: false, resolve_complete: true, list_limit: 0, prefix: string.new(),
-        entries: list.new())
+        entries: list.new(), relay: None, room: 0)
 }
 
 fn submit(input: Sender[LaneMessage], index: u64, take request: Job) -> Option[
@@ -2788,6 +2861,7 @@ fn receive_ticket(c: Client, first: u64, count: u64, lane_lo: u64, lane_hi: u64)
                     fail("object lane failed while owning a request")
                 }
             },
+            Ok(_) => {},
             Error(_) => fail("object lane failed while owning a request"),
         }
     }

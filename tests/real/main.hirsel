@@ -46,6 +46,7 @@ fn reason(mut out: String, r: s3.Reason) {
         Malformed => string.push(mut out, "malformed"),
         Deadline => string.push(mut out, "deadline"),
         Cancelled => string.push(mut out, "cancelled"),
+        Lanes => string.push(mut out, "lanes"),
     }
 }
 
