@@ -185,13 +185,60 @@ fn size_or(n: Option[u64], fallback: u64) -> u64 noalloc {
     }
 }
 
-pkg type Endpoint: send {
+pkg type Endpoint: shareable + send {
     name: String,
     authority: String,
     port: u16,
     secure: bool,
     proven: bool,
     roots: Option[Bytes]
+}
+
+/// What a client's tasks share. `start` builds it once, its texts at fixed
+/// capacities, so the caller's charge does not depend on them.
+type Site: shareable + send {
+    server: Endpoint,
+    region_name: String,
+    bucket_path: String,
+    access_key_id: String,
+    session_token: String
+}
+
+// A virtual-hosted name: a 63-byte bucket, a dot and a 253-byte host.
+const NAME_BYTES: u64 = 320
+
+// The name, a colon and a five-digit port.
+const AUTHORITY_BYTES: u64 = 328
+
+const REGION_BYTES: u64 = 64
+
+// A slash, a 63-byte bucket percent-encoded at three bytes a byte, a slash.
+const BUCKET_PATH_BYTES: u64 = 192
+
+fn fixed_text(text: String, capacity: u64) -> Result[String, Error] {
+    if string.byte_len(text) > capacity {
+        return Error(Fatal(Malformed))
+    }
+    let mut out = string.with_capacity(capacity)
+    string.push(mut out, text)
+    Ok(take out)
+}
+
+fn shared_site(take server: Endpoint, bucket: Bucket, take access_key_id: String,
+    take session_token: String) -> Result[Arc[Site], Error] {
+    let Endpoint(name: take name, authority: take authority, port, secure, proven: loopback,
+        roots: take roots) = take server
+    let fixed = Endpoint(name: fixed_text(name, NAME_BYTES)?,
+        authority: fixed_text(authority, AUTHORITY_BYTES)?, port, secure, proven: loopback,
+        roots: take roots)
+    Ok(arc.new(Site(server: take fixed, region_name: fixed_text(bucket.aws_region, REGION_BYTES)?,
+        bucket_path: fixed_text(request_path(bucket, "", true), BUCKET_PATH_BYTES)?,
+        access_key_id: take access_key_id, session_token: take session_token)))
+}
+
+fn site_credentials(site: Arc[Site], take root: Secret, expires_ns: u64) -> cred.Credentials {
+    cred.Credentials(access_key_id: clone(site.access_key_id), secret: take root,
+        session_token: clone(site.session_token), expires_ns)
 }
 
 fn loopback_v4(host: String) -> bool noalloc {
@@ -1118,6 +1165,18 @@ const RESOLVE_NS: u64 = 300000000000
 
 const PEER_COOLDOWN_NS: u64 = 100000000
 
+/// The most addresses a client keeps from one resolve.
+pub const MAX_PEERS: u64 = 16
+
+/// The resolver's fixed grant: its DNS child and that child's own room.
+pub const RESOLVER_BYTES: u64 = 131072
+
+const DNS_BYTES: u64 = 65536
+
+/// The credential renewal task's fixed grant: one signed bucket HEAD over its
+/// own connection, as a lane makes, and the fetched credentials.
+pub const RENEWAL_BYTES: u64 = 1048576
+
 type Held: send {
     connection: std.http_client.Connection,
     address: Addr,
@@ -1150,7 +1209,7 @@ type Pool: send {
     network: Net,
     clock: Clock,
     tasks: Tasks,
-    server: Endpoint,
+    site: Arc[Site],
     input: Receiver[PoolMessage],
     timer_tx: Sender[PoolMessage],
     replies: List[Sender[PoolReply]],
@@ -1166,36 +1225,31 @@ fn peer_index(peers: List[Peer], ip: Ip) -> Option[u64] noalloc {
     None
 }
 
+// The first MAX_PEERS addresses in the resolver's order; later ones are not
+// delivered (NET's resolve), so the peer list never grows.
 fn resolve_ips(n: Net, c: Clock, name: String, deadline: u64) -> Result[List[Ip], NetError] waits {
-    let mut count = 16u64
-    loop {
-        let mut ips: List[Ip] = list.with_capacity(count)
-        let resolved = host.resolve(n, name, mut ips, At(c, deadline))?
-        if resolved == 0 {
-            return Error(Reset)
-        }
-        if resolved < count {
-            return Ok(take ips)
-        }
-        count *= 2
+    let mut ips: List[Ip] = list.with_capacity(MAX_PEERS)
+    if host.resolve(n, name, mut ips, At(c, deadline))? == 0 {
+        return Error(Reset)
     }
+    Ok(take ips)
 }
 
+// Drops unlisted idle peers before adding new ones, so the list holds at most
+// MAX_PEERS listed peers and one unlisted peer per open connection.
 fn update_peers(mut peers: List[Peer], ips: List[Ip]) {
     for i in 0u64 .. list.len(peers) {
-        peers[i].listed = false
-    }
-    for ip in ips {
-        if let Some(index) = peer_index(peers, ip) {
-            peers[index].listed = true
-        } else {
-            list.push(mut peers, Peer(ip, listed: true, open: 0, blocked: 0, health: Untried,
-                count: 0, next: 0, rates: [0; 9]))
-        }
+        peers[i].listed = list.contains(ips, peers[i].ip)
     }
     list.retain(mut peers, fn(p: Peer) -> bool {
         p.listed || p.open != 0
     })
+    for ip in ips {
+        if peer_index(peers, ip) == None {
+            list.push(mut peers, Peer(ip, listed: true, open: 0, blocked: 0, health: Untried,
+                count: 0, next: 0, rates: [0; 9]))
+        }
+    }
 }
 
 fn resolve_peers(n: Net, c: Clock, name: String, deadline: u64, mut peers: List[Peer]) -> Result[(),
@@ -1337,16 +1391,16 @@ fn acquire(mut pool: Pool, tried: List[Ip]) -> Option[Addr] noalloc {
     }
     if let Some(i) = chosen {
         pool.peers[i].open += 1
-        return Some(Addr(ip: pool.peers[i].ip, port: pool.server.port))
+        return Some(Addr(ip: pool.peers[i].ip, port: pool.site.server.port))
     }
     None
 }
 
 fn pool_loop(take setup: Pool) waits {
     let mut pool = take setup
-    let dns = Dns(network: pool.network, clock: pool.clock, name: clone(pool.server.name),
+    let dns = Dns(network: pool.network, clock: pool.clock, name: clone(pool.site.server.name),
         output: channel.sender(pool.timer_tx))
-    let resolver = task.spawn(pool.tasks, bytes 65536, take dns, dns_loop)
+    let resolver = task.spawn(pool.tasks, bytes DNS_BYTES, take dns, dns_loop)
     while let Ok(take message) = channel.receive(pool.input) {
         match take message {
             Acquire(lane, tried) => {
@@ -1443,11 +1497,10 @@ fn share_auth(state: AuthState) -> AuthState {
 type Restore: send {
     clock: Clock,
     network: Net,
-    server: Endpoint,
+    site: Arc[Site],
     pool: Sender[PoolMessage],
     lease: Receiver[PoolReply],
     index: u64,
-    config: Bucket,
     wire: WireBuffers,
     counts: RequestCounts,
     report: Latest[RequestCounts]
@@ -1495,17 +1548,16 @@ fn validate_credentials(mut wire: WireBuffers, mut counts: RequestCounts, n: Net
 // TLS-10's proof of use for bucket credentials: a signed bucket HEAD answered 2xx.
 fn validate(mut checker: Restore, proposed: AuthState, deadline: u64) -> Result[(),
     std.rotate.ProofError] waits {
-    let path = request_path(checker.config, "", true)
     let valid = validate_credentials(mut checker.wire, mut checker.counts, checker.network,
-        checker.server, checker.clock, checker.pool, checker.lease, checker.index, path, proposed,
-        deadline)
+        checker.site.server, checker.clock, checker.pool, checker.lease, checker.index,
+        checker.site.bucket_path, proposed, deadline)
     latest.publish(checker.report, arc.new(checker.counts))
     valid
 }
 
 fn adopt(mut checker: Restore, mut active: AuthState, take offered: cred.Credentials,
     deadline: u64) -> bool waits {
-    let Ok(candidate) = auth_state(checker.clock, checker.config.aws_region, take offered) else {
+    let Ok(candidate) = auth_state(checker.clock, checker.site.region_name, take offered) else {
         return false
     }
     let expires_ns = candidate.credentials.expires_ns
@@ -1526,6 +1578,38 @@ type Renewal: send {
     validator: Restore,
     current: AuthState,
     updates: List[Sender[cred.Credentials]]
+}
+
+/// What `start` hands the renewal task, which builds its validator and signer
+/// inside its own grant.
+type RenewalStart: send {
+    source: Cred,
+    policy: cred.RenewalPolicy,
+    clock: Clock,
+    network: Net,
+    site: Arc[Site],
+    secret: Secret,
+    expires_ns: u64,
+    pool: Sender[PoolMessage],
+    lease: Receiver[PoolReply],
+    index: u64,
+    report: Latest[RequestCounts],
+    updates: List[Sender[cred.Credentials]]
+}
+
+fn renewal_start(take setup: RenewalStart) waits {
+    let RenewalStart(source, policy, clock, network, site: take site, secret: take root,
+        expires_ns, pool: take pool, lease: take lease, index, report: take report,
+        updates: take updates) = take setup
+    let set = site_credentials(site, take root, expires_ns)
+    let Ok(take current) = auth_state(clock, site.region_name, take set) else {
+        return
+    }
+    let validator = Restore(clock, network, site: take site, pool: take pool, lease: take lease,
+        index, wire: wire_buffers(), counts: wire_request.EMPTY_REQUEST_COUNTS,
+        report: take report)
+    renewal_loop(Renewal(source, policy, validator: take validator, current: take current,
+        updates: take updates))
 }
 
 fn renewal_loop(take input: Renewal) waits {
@@ -1569,13 +1653,14 @@ fn renew_lane(mut lane: Lane, deadline: u64) -> Result[(), CredentialRefreshErro
         return Error(NoSource)
     }
     let set = cred.credentials(source, At(lane.clock, deadline)) ?=> |e| Fetch(e)
-    let candidate = auth_state(lane.clock, lane.region_name, take set) ?=> |e| InvalidSigner(e)
+    let candidate = auth_state(lane.clock, lane.site.region_name, take set) ?=> |e| InvalidSigner(e)
     let expires_ns = candidate.credentials.expires_ns
     let now_ns = int.saturating_mul(host.wall_ms(lane.clock), 1000000u64)
     let i = wire_request.request_index(ValidateCredentials)
     let proof = scoped fn(proposed: AuthState) -> Result[(), std.rotate.ProofError] waits {
-        validate_credentials(mut lane.wire, mut lane.counts.rows[i], lane.network, lane.server,
-            lane.clock, lane.pool, lane.lease, lane.index, lane.bucket_path, proposed, deadline)
+        validate_credentials(mut lane.wire, mut lane.counts.rows[i], lane.network,
+            lane.site.server, lane.clock, lane.pool, lane.lease, lane.index, lane.site.bucket_path,
+            proposed, deadline)
     }
     let admitted = std.rotate.admit(take candidate, proof, expires_ns,
         now_ns) ?=> |take e| match take e {
@@ -1594,7 +1679,7 @@ fn take_refresh(mut lane: Lane) {
     }
     if let Ok(take latest_set) = take received {
         if latest_set.expires_ns >= lane.auth.credentials.expires_ns {
-            if let Ok(take state) = auth_state(lane.clock, lane.region_name, take latest_set) {
+            if let Ok(take state) = auth_state(lane.clock, lane.site.region_name, take latest_set) {
                 lane.auth = take state
             }
         }
@@ -1607,13 +1692,11 @@ type Lane: send {
     tasks: Tasks,
     clock: Clock,
     random: Random,
-    server: Endpoint,
+    site: Arc[Site],
     auth: AuthState,
     proof: Option[Secret],
     source: Option[Cred],
     refresh: Option[Receiver[cred.Credentials]],
-    region_name: String,
-    bucket_path: String,
     pool: Sender[PoolMessage],
     lease: Receiver[PoolReply],
     input: Receiver[LaneMessage],
@@ -1722,7 +1805,7 @@ fn exchange_once(mut lane: Lane, mut job: Job, op: Operation, mut progress: Read
     let mut h = match take current {
         Some(take held) => take held,
         None => {
-            match connect_pool(lane.network, lane.server, lane.clock, lane.pool, lane.lease,
+            match connect_pool(lane.network, lane.site.server, lane.clock, lane.pool, lane.lease,
                 lane.index, job.deadline) {
                 Ok(take held) => take held,
                 Error(take reason) => return Refused(Failure(phase: BeforeRequest,
@@ -1738,13 +1821,13 @@ fn exchange_once(mut lane: Lane, mut job: Job, op: Operation, mut progress: Read
     let sent_size = body_length(job)
     let keys = aws_sigv4.share_keys(lane.auth.signer)
     let expected_tag = progress.tag
-    let req = signed_request(mut job, op, lane.server, keys, lane.auth.credentials.access_key_id,
+    let req = signed_request(mut job, op, lane.site.server, keys, lane.auth.credentials.access_key_id,
         lane.auth.credentials.session_token, lane.clock, lane.skew, crc, from, to, expected_tag,
         mut lane.wire)
     let result = match take req {
         Error(take e) => Invalid(take e),
         Ok(take wire) => {
-            let response = transact(mut h.connection, wire, lane.proof, lane.server.secure,
+            let response = transact(mut h.connection, wire, lane.proof, lane.site.server.secure,
                 lane.clock, mut job, op, mut progress, from, to, mut lane.control, mut lane.probe,
                 mut lane.list_parsing, mut seen)
             reclaim_request(mut lane.wire, take wire)
@@ -2177,8 +2260,45 @@ fn arm_idle(lane: Lane, arm: Sender[u64], mut armed: bool) waits noalloc {
     }
 }
 
-fn lane_loop(take setup: Lane) waits {
-    let mut lane = take setup
+/// What `start` hands a lane. The lane builds its signer and buffers inside its
+/// own grant.
+type LaneStart: send {
+    index: u64,
+    network: Net,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    site: Arc[Site],
+    secret: Secret,
+    expires_ns: u64,
+    proof: Option[Secret],
+    source: Option[Cred],
+    refresh: Option[Receiver[cred.Credentials]],
+    pool: Sender[PoolMessage],
+    lease: Receiver[PoolReply],
+    input: Receiver[LaneMessage],
+    wake: Sender[LaneMessage],
+    output: LaneOutput,
+    report: Latest[LaneCounts]
+}
+
+fn lane_loop(take setup: LaneStart) waits {
+    let LaneStart(index, network, tasks, clock, random, site: take site, secret: take root,
+        expires_ns, proof: take proof, source, refresh: take refresh, pool: take pool,
+        lease: take lease, input: take input, wake: take wake, output: take output,
+        report: take report) = take setup
+    let set = site_credentials(site, take root, expires_ns)
+    // `start` checked this signer; a lane that cannot open it fails as a lane.
+    let Ok(take auth) = auth_state(clock, site.region_name, take set) else {
+        return
+    }
+    let mut lane = Lane(index, network, tasks, clock, random, site: take site, auth: take auth,
+        proof: take proof, source, refresh: take refresh, pool: take pool, lease: take lease,
+        input: take input, wake: take wake, output: take output, held: None,
+        wire: wire_buffers(), control: list.with_capacity(32768), list_parsing: list_scratch(),
+        probe: list.with_capacity(1), jitter: list.with_capacity(8), skew: 0,
+        counts: wire_request.LaneCounts(rows: [wire_request.EMPTY_REQUEST_COUNTS; 22]),
+        report: take report)
     let (arm, inbound): (Sender[u64], Receiver[u64]) = channel.new(1)
     let timer = task.spawn(lane.tasks, bytes 4096,
         IdleTimer(clock: lane.clock, input: take inbound, output: channel.sender(lane.wake)),
@@ -2399,9 +2519,60 @@ fn lane_count(config: LaneConfig) -> u64 noalloc {
     }
 }
 
-/// The reservation of the lane owner tasks.
-pub fn lane_reservation(config: LaneConfig) -> Option[u64] noalloc {
-    int.checked_mul(lane_count(config), config.lane_bytes)
+// What `start` makes in its caller's limit besides the task grants: the
+// request endpoint, the shared site, the pool's peer list and channels, and
+// each lane's channels, report and failure notice (MEM-24, charge-v1).
+fn client_charge(lanes: u64, renewal: bool) -> Option[u64] noalloc {
+    let renewing = if renewal {
+        1u64
+    } else {
+        0u64
+    }
+    let tasks = int.checked_add(lanes, renewing)?
+    let lane_parts = [charge.channel(bytes[LaneMessage], 2)?, charge.channel(bytes[PoolReply], 1)?,
+        charge.latest()?, charge.counted(bytes[LaneCounts])?,
+        charge.block(bytes[u64] + bytes[Sender[LaneEvent]], 0)?]
+    let mut lane = 0u64
+    for part in lane_parts {
+        lane = int.checked_add(lane, part)?
+    }
+    let client_parts = [charge.counted(bytes[Site])?, charge.seq(1, NAME_BYTES)?,
+        charge.seq(1, AUTHORITY_BYTES)?, charge.seq(1, REGION_BYTES)?,
+        charge.seq(1, BUCKET_PATH_BYTES)?, charge.seq(1, 16)?, charge.seq(1, 4096)?,
+        charge.seq(bytes[Sender[LaneMessage]], lanes)?, charge.seq(bytes[Task[()]], lanes)?,
+        charge.seq(bytes[Latest[LaneCounts]], lanes)?,
+        charge.channel(bytes[LaneEvent], int.checked_mul(lanes, 2)?)?,
+        charge.seq(bytes[Peer], int.checked_add(MAX_PEERS, tasks)?)?,
+        charge.seq(bytes[Sender[PoolReply]], tasks)?,
+        charge.channel(bytes[PoolMessage], int.checked_add(int.checked_mul(lanes, 2)?, 4)?)?,
+        int.checked_mul(lanes, lane)?]
+    let mut total = 0u64
+    for part in client_parts {
+        total = int.checked_add(total, part)?
+    }
+    if renewal {
+        let renewal_parts = [charge.seq(bytes[Sender[cred.Credentials]], lanes)?,
+            int.checked_mul(lanes, charge.channel(bytes[cred.Credentials], 1)?)?,
+            charge.channel(bytes[PoolReply], 1)?, charge.latest()?,
+            charge.counted(bytes[RequestCounts])?]
+        for part in renewal_parts {
+            total = int.checked_add(total, part)?
+        }
+    }
+    Some(total)
+}
+
+/// What `start` admits for `config`, with `renewal` when it is given a refresh
+/// source: every lane's grant, the resolver's, the renewal task's, and the
+/// endpoint and channels it makes in the caller's limit.
+pub fn lane_reservation(config: LaneConfig, renewal: bool) -> Option[u64] noalloc {
+    let lanes = lane_count(config)
+    let mut total = int.checked_add(int.checked_mul(lanes, charge.task(bytes[()],
+        config.lane_bytes)?)?, charge.task(bytes[()], RESOLVER_BYTES)?)?
+    if renewal {
+        total = int.checked_add(total, charge.task(bytes[()], RENEWAL_BYTES)?)?
+    }
+    int.checked_add(total, client_charge(lanes, renewal)?)
 }
 
 /// Returns the active lanes and grants of the transferred request endpoint.
@@ -2415,8 +2586,10 @@ pub fn matches_lanes(c: Client, config: LaneConfig) -> bool noalloc {
     actual.requested_lanes == lane_count(config) && actual.lane_bytes == config.lane_bytes
 }
 
-/// Starts one owner task per lane. Supply a checked refresh source for
-/// expiring credentials. Static credentials use None.
+/// Starts one owner task per lane, the resolver and, given a checked refresh
+/// source for expiring credentials, the renewal task. It admits exactly
+/// `lane_reservation(config, refresh_source != None)` in the caller's limit.
+/// Static credentials use None.
 pub fn start(n: Net, tasks: Tasks, take bucket: Bucket, take credentials_set: cred.Credentials,
     refresh_source: Option[cred.RefreshSource], take trust: Trust, c: Clock, random: Random,
     config: LaneConfig, deadline: u64) -> Result[Client, Error] waits {
@@ -2432,37 +2605,48 @@ pub fn start(n: Net, tasks: Tasks, take bucket: Bucket, take credentials_set: cr
     if has_source(source) && !server.secure {
         return Error(Fatal(Malformed))
     }
+    let cred.Credentials(access_key_id: take key_id, secret: take root,
+        session_token: take token, expires_ns) = take credentials_set
+    // Checks the region and key before any task starts; each task opens its own signer.
+    let check = cred.Credentials(access_key_id: string.new(), secret: secret.share(root),
+        session_token: string.new(), expires_ns)
+    if let Error(_) = auth_state(c, bucket.aws_region, take check) {
+        return Error(Fatal(Malformed))
+    }
+    let verified_loopback = server.proven
+    let proof: Option[Secret] = if verified_loopback {
+        Some(sim.proof_key(root) ?=> |_| Fatal(Malformed))
+    } else {
+        None
+    }
     let lanes = lane_count(config)
     let lane_bytes = config.lane_bytes
-    let mut peers: List[Peer] = list.with_capacity(16)
-    if let Error(e) = resolve_peers(n, c, server.name, deadline, mut peers) {
+    let renewing = if has_source(source) {
+        1u64
+    } else {
+        0u64
+    }
+    let shared = shared_site(take server, bucket, take key_id, take token)?
+    let mut peers: List[Peer] = list.with_capacity(MAX_PEERS + lanes + renewing)
+    if let Error(e) = resolve_peers(n, c, shared.server.name, deadline, mut peers) {
         return Error(Retriable(Net(e)))
     }
     let mut inputs: List[Sender[LaneMessage]] = list.with_capacity(lanes)
     let mut workers: List[Task[()]] = list.with_capacity(lanes)
     let mut reports: List[Latest[LaneCounts]] = list.with_capacity(lanes)
     let initial = wire_request.LaneCounts(rows: [wire_request.EMPTY_REQUEST_COUNTS; 22])
-    let mut replies: List[Sender[PoolReply]] = list.with_capacity(lanes + 1)
+    let mut replies: List[Sender[PoolReply]] = list.with_capacity(lanes + renewing)
     let mut send_credentials: List[Sender[cred.Credentials]] = list.new()
     if has_source(source) {
         send_credentials = list.with_capacity(lanes)
     }
     let (pool_tx, pool_rx): (Sender[PoolMessage], Receiver[PoolMessage]) = channel.new(lanes * 2 +
         4)
-    let bucket_path = request_path(bucket, "", true)
-    let verified_loopback = server.proven
-    let proof: Option[Secret] = if verified_loopback {
-        Some(sim.proof_key(credentials_set.secret) ?=> |_| Fatal(Malformed))
-    } else {
-        None
-    }
-    let active = auth_state(c, bucket.aws_region, take credentials_set) ?=> |_| Fatal(Malformed)
     let (tx, output): (Sender[LaneEvent], Receiver[LaneEvent]) = channel.new(lanes * 2)
     for index in 0u64 .. lanes {
         let (input, rx): (Sender[LaneMessage], Receiver[LaneMessage]) = channel.new(2)
         let (lease_tx, lease): (Sender[PoolReply], Receiver[PoolReply]) = channel.new(1)
         list.push(mut replies, take lease_tx)
-        let auth = share_auth(active)
         let refresh: Option[Receiver[cred.Credentials]] = if !has_source(source) {
             None
         } else {
@@ -2477,15 +2661,12 @@ pub fn start(n: Net, tasks: Tasks, take bucket: Bucket, take credentials_set: cr
         }
         let report = latest.new(arc.new(initial))
         list.push(mut reports, latest.handle(report))
-        let setup = Lane(index, network: n, tasks, clock: c, random, server: clone(server),
-            auth: take auth, proof: match proof {
+        let setup = LaneStart(index, network: n, tasks, clock: c, random, site: arc.share(shared),
+            secret: secret.share(root), expires_ns, proof: match proof {
             Some(key) => Some(secret.share(key)),
             None => None,
-        }, source, refresh: take refresh, region_name: clone(bucket.aws_region),
-            bucket_path: clone(bucket_path), pool: channel.sender(pool_tx), lease: take lease,
-            input: take rx, wake: channel.sender(input), output: take events, held: None,
-            wire: wire_buffers(), control: list.with_capacity(32768), list_parsing: list_scratch(),
-            probe: list.with_capacity(1), jitter: list.with_capacity(8), skew: 0, counts: initial,
+        }, source, refresh: take refresh, pool: channel.sender(pool_tx), lease: take lease,
+            input: take rx, wake: channel.sender(input), output: take events,
             report: take report)
         let worker = task.spawn(tasks, bytes lane_bytes, take setup, lane_loop)
         list.push(mut workers, take worker)
@@ -2497,18 +2678,17 @@ pub fn start(n: Net, tasks: Tasks, take bucket: Bucket, take credentials_set: cr
         list.push(mut replies, take lease_tx)
         let report = latest.new(arc.new(wire_request.EMPTY_REQUEST_COUNTS))
         renewal_report = Some(latest.handle(report))
-        let validator = Restore(clock: c, network: n, server: clone(server),
-            pool: channel.sender(pool_tx), lease: take lease, index: lanes, config: clone(bucket),
-            wire: wire_buffers(), counts: wire_request.EMPTY_REQUEST_COUNTS, report: take report)
-        let input = Renewal(source: grant, policy, validator: take validator, current: take active,
+        let input = RenewalStart(source: grant, policy, clock: c, network: n,
+            site: arc.share(shared), secret: secret.share(root), expires_ns,
+            pool: channel.sender(pool_tx), lease: take lease, index: lanes, report: take report,
             updates: take send_credentials)
-        Some(task.spawn(tasks, bytes lane_bytes, take input, renewal_loop))
+        Some(task.spawn(tasks, bytes RENEWAL_BYTES, take input, renewal_start))
     } else {
         None
     }
-    let pool = Pool(network: n, clock: c, tasks, server: take server, input: take pool_rx,
+    let pool = Pool(network: n, clock: c, tasks, site: take shared, input: take pool_rx,
         timer_tx: take pool_tx, replies: take replies, peers: take peers)
-    let resolver = task.spawn(tasks, bytes lane_bytes, take pool, pool_loop)
+    let resolver = task.spawn(tasks, bytes RESOLVER_BYTES, take pool, pool_loop)
     let monitor = RequestMonitor(lanes: take reports, renewal: take renewal_report)
     let requests = Requests(bucket: take bucket, simulated: false, proven: verified_loopback,
         lanes: take inputs, lane_bytes, output: take output, next: 0, serial: 0, random,

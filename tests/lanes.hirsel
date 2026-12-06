@@ -1,0 +1,260 @@
+// White-box laws of the client's reservation: they join module s3.
+
+type Shape: send {
+    secure: bool,
+    long: bool
+}
+
+type Probe: send {
+    network: Net,
+    tasks: Tasks,
+    clock: Clock,
+    shape: Shape,
+    refresh: Option[cred.RefreshSource],
+    config: LaneConfig
+}
+
+const LONG_BUCKET: String = "b23456789-123456789-123456789-123456789-123456789-123456789-123"
+
+fn shaped_bucket(shape: Shape) -> Bucket {
+    let scheme = if shape.secure {
+        "https"
+    } else {
+        "http"
+    }
+    let mut url = string.from(scheme)
+    string.push(mut url, "://s3.test:8080")
+    if shape.long {
+        Bucket(
+            endpoint: take url,
+            aws_region: string.from(
+                "region-6789-123456789-123456789-123456789-123456789-123456789-12",
+            ),
+            bucket: string.from(LONG_BUCKET),
+            prefix: string.from(
+                "a/long/prefix/that/the/request/endpoint/keeps/and/no/task/copies/",
+            ),
+            style: Virtual,
+        )
+    } else {
+        Bucket(
+            endpoint: take url,
+            aws_region: string.from("us-east-1"),
+            bucket: string.from("bucket"),
+            prefix: string.from(""),
+            style: Virtual,
+        )
+    }
+}
+
+fn shaped_trust(shape: Shape) -> Trust {
+    if shape.long {
+        let mut roots: Bytes = list.with_capacity(4096)
+        list.fill(mut roots, 4096, 7u8)
+        Roots(take roots)
+    } else {
+        System
+    }
+}
+
+fn shaped_credentials(shape: Shape) -> cred.Credentials {
+    let data = string.into_bytes(string.from("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"))
+    let root = result.unwrap(secret.seal(take data, "kdf"))
+    if shape.long {
+        let mut token = string.with_capacity(2048)
+        for _ in 0u64 .. 2048 {
+            string.push_char(mut token, 't')
+        }
+        cred.from_secret("AKIAIOSFODNN7EXAMPLEAKIAIOSFODNN7EXAMPLE", take root, take token)
+    } else {
+        cred.from_secret("AKIAIOSFODNN7EXAMPLE", take root, "")
+    }
+}
+
+// The bucket, trust, credentials and Random cell are made by the law's task, so the probe's
+// limit holds only what `start` itself admits.
+type Started: send {
+    probe: Probe,
+    bucket: Bucket,
+    trust: Trust,
+    credentials: cred.Credentials,
+    random: Random
+}
+
+fn run_start(take s: Started) -> bool waits {
+    let Started(
+        probe: take p,
+        bucket: take bucket,
+        trust: take trust,
+        credentials: take credentials,
+        random,
+    ) = take s
+    let Probe(network, tasks, clock, refresh, config, ..) = take p
+    match start(
+        network,
+        tasks,
+        take bucket,
+        take credentials,
+        refresh,
+        take trust,
+        clock,
+        random,
+        config,
+        host.mono_ns(clock) + 1000000000,
+    ) {
+        Ok(take c) => {
+            let _ = take c
+            true
+        },
+        Error(_) => false,
+    }
+}
+
+fn admits(p: Probe, limit: u64) -> bool waits {
+    let started = Started(
+        probe: p,
+        bucket: shaped_bucket(p.shape),
+        trust: shaped_trust(p.shape),
+        credentials: shaped_credentials(p.shape),
+        random: provide.random(7),
+    )
+    match task.try_spawn(p.tasks, bytes limit, take started, run_start) {
+        Ok(take t) => match task.join(take t) {
+            Ok(done) => done,
+            Error(_) => false,
+        },
+        Error(_) => false,
+    }
+}
+
+fn least(p: Probe) -> u64 waits {
+    let mut low = 0u64
+    let mut high = 67108864u64
+    while low < high limit int.saturating_sub(high, low) {
+        let mid = low + (high - low) / 2
+        if admits(p, mid) {
+            high = mid
+        } else {
+            low = mid + 1
+        }
+    }
+    low
+}
+
+fn lanes_mac() -> Secret {
+    let mut owned: Bytes = list.with_capacity(32)
+    list.fill(mut owned, 32, 7u8)
+    result.unwrap(secret.seal(take owned, "mac"))
+}
+
+fn run_lanes_clock(take w: std.sim.world.World) waits {
+    let mut world = take w
+    std.sim.world.run(mut world)
+}
+
+// §6 of the A1 design: `start` admits exactly `lane_reservation(config,
+// renewal)`, so a caller that reserves it can start the client and one byte
+// less cannot. Before the fix the reservation was `lanes × lane_bytes`, and
+// `start` needed 2,239,804 B for one 1 MiB lane against 1,048,576 reserved.
+// The oracle is the engine's admission, not the formula: each shape is
+// admitted at the reservation and refused one byte below it, whatever the
+// lengths of the endpoint, region, prefix, credentials and roots.
+@test
+fn start_admits_its_reservation(tasks: Tasks, credential: Cred) -> Result[(), String] waits {
+    let (world, clock) = std.sim.world.new(23, 0, 1369353600000)
+    let driver = task.spawn(tasks, bytes 65536, take world, run_lanes_clock)
+    let address = net.localhost(8080)
+    let mut model = std.sim.net.new(std.sim.net.defaults())
+    let mut short_ips: List[Ip] = list.with_capacity(1)
+    list.push(mut short_ips, address.ip)
+    std.sim.net.resolve_as(mut model, string.from("bucket.s3.test"), take short_ips)
+    let mut long_ips: List[Ip] = list.with_capacity(1)
+    list.push(mut long_ips, address.ip)
+    let mut long_name = string.from(LONG_BUCKET)
+    string.push(mut long_name, ".s3.test")
+    std.sim.net.resolve_as(mut model, take long_name, take long_ips)
+    let mut faults: List[sim.Fault] = list.with_capacity(16)
+    while list.len(faults) < 16 {
+        list.push(mut faults, Clean)
+    }
+    let mut words: List[u64] = list.with_capacity(2)
+    list.push(mut words, 23)
+    list.push(mut words, 23)
+    let mut scripts: List[List[u64]] = list.with_capacity(1)
+    list.push(mut scripts, take words)
+    let plan = std.sim.world.plan_from(
+        std.sim.world.Script(tail: Some(23), streams: take scripts),
+        0,
+    )
+    let config = sim.Config(
+        address,
+        cut: None,
+        network: take model,
+        after_resolve: None,
+        credential: string.from("AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request"),
+        signing_key: result.unwrap(secret.narrow(lanes_mac(), "verify")),
+        faults: take faults,
+        holds: list.new(),
+        exists_status: 412,
+        fragment_bytes: 64,
+        max_body: 65536,
+        protection: Protected,
+    )
+    let (service, server) = sim.start_service(tasks, take config, take plan, clock, 131072, 8388608)
+    let network = sim.endpoint_network(service)
+    let refresh = result
+        .unwrap(cred.refresh_source(
+        credential,
+        cred.RefreshSettings(refresh_lead_s: None, retry_initial_ms: None),
+    ))
+    // (lanes, renewal, secure, long); a requested count of 0 is the default.
+    let cases: Inline[
+        (u64, bool, bool, bool),
+        6,
+    ] = [
+        (1, false, false, false),
+        (3, false, true, true),
+        (0, false, false, false),
+        (1, true, true, false),
+        (2, true, true, true),
+        (4, true, true, false),
+    ]
+    for (lanes, renewal, secure, long) in cases {
+        let lane_config = LaneConfig(requested_lanes: lanes, lane_bytes: 1048576)
+        let reserved = option.unwrap(lane_reservation(lane_config, renewal))
+        let p = Probe(
+            network,
+            tasks,
+            clock,
+            shape: Shape(secure, long),
+            refresh: if renewal {
+                Some(refresh)
+            } else {
+                None
+            },
+            config: lane_config,
+        )
+        if !admits(p, reserved) || admits(p, reserved - 1) {
+            let mut out = string.from("start does not admit exactly its reservation at lanes=")
+            string.push_u64(mut out, lanes)
+            string.push(
+                mut out,
+                if renewal {
+                    " with renewal"
+                } else {
+                    " without renewal"
+                },
+            )
+            string.push(mut out, ": admitted from ")
+            string.push_u64(mut out, least(p))
+            string.push(mut out, ", reserved ")
+            string.push_u64(mut out, reserved)
+            let _ = take server
+            let _ = take driver
+            return Error(take out)
+        }
+    }
+    let _ = take server
+    let _ = take driver
+    Ok(())
+}

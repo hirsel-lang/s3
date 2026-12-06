@@ -20,8 +20,10 @@ pkg_v1.Workspace(
             rev: "04f50255817b2a9df7e4625675b41d6fc055cf44", reference: None, dir: None),
             authority: [])), ("std", Toolchain(package: "std", major: 1, authority: []))],
         tests: Some(Tests(sources: [("tests/support.hirsel", "laws_support"), ("tests/batches.hirsel",
-            "s3"), ("tests/credentials.hirsel", "s3"), ("tests/sim.hirsel", "laws_sim"), (
-            "tests/serve.hirsel", "laws_serve"), ("tests/lifecycle.hirsel", "laws_lifecycle")],
-            root_limit: Some(536870912), grants: [Clock, Tasks], runs: [])),
+            "s3"), ("tests/credentials.hirsel", "s3"), ("tests/lanes.hirsel", "s3"), (
+            "tests/sim.hirsel", "laws_sim"), ("tests/serve.hirsel", "laws_serve"), (
+            "tests/lifecycle.hirsel", "laws_lifecycle")], root_limit: Some(536870912),
+            grants: [Clock, Tasks, Cred(parameter: "credential", source: "imds", policy: "mac")],
+            runs: [])),
     )),
 )
