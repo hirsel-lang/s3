@@ -14,7 +14,7 @@ fn batch_test_client(clock: Clock, width: u64) -> (Requests, List[Receiver[LaneM
     let monitor = RequestMonitor(lanes: list.new(), renewal: None)
     let requests = Requests(bucket: take bucket, simulated: true, proven: true, lanes: take lanes,
         lane_bytes: 0, output: take rx, next: 0, serial: 20, random: provide.random(1),
-        entropy: list.new(), path: string.new(), clock, monitor: take monitor)
+        entropy: list.new(), path: string.new(), clock, monitor: take monitor, linked: false)
     (take requests, take inputs, take tx)
 }
 

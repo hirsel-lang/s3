@@ -1499,13 +1499,19 @@ fn pool_loop(take setup: Pool) waits {
     let _ = task.cancel_join(take resolver)
 }
 
-type LaneMessage: send = Work(Job, Option[Sender[LaneEvent]]) | Reap
+// A relayed client's lane also pins its pool lane for at most `u64`
+// nanoseconds of wait (`Hold`) and releases it (`Unhold`); a direct lane
+// refuses the first and ignores the second.
+type LaneMessage: send = Work(Job, Option[Sender[LaneEvent]]) | Reap | Hold(u64, Sender[Result[(),
+    Error]]) | Unhold
 
 // Ordinary calls share the channel `start` paid for. A call takes only the reply
 // with its ticket (unique per client) or its lane's failure; a cancelled call's
 // reply is discarded by later calls.
-// A relayed job also asks its link server for body bytes and hands it read ones.
-type LaneEvent: send = Finished(Reply) | LaneFailed(u64) | Pull(PutRead) | Chunk(Bytes)
+// A relayed job also asks its link server for body bytes and hands it read
+// ones, and before each retry asks whether its link is still open (`Again`).
+type LaneEvent: send = Finished(Reply) | LaneFailed(u64) | Pull(PutRead) | Chunk(Bytes) | Again(
+    Sender[bool])
 
 resource type LaneOutput: send {
     lane: u64,
@@ -2125,6 +2131,21 @@ fn resolve_write(mut lane: Lane, mut job: Job, mut read: ReadProgress, retrying:
     }
 }
 
+fn relay_live(relay: Option[Sender[LaneEvent]]) -> bool waits {
+    let events = match relay {
+        Some(events) => events,
+        None => return true,
+    }
+    let (to, from): (Sender[bool], Receiver[bool]) = channel.new(1)
+    if let Error(_) = channel.send(events, Again(take to)) {
+        return false
+    }
+    match channel.receive(from) {
+        Ok(live) => live,
+        Error(_) => false,
+    }
+}
+
 fn retry(mut lane: Lane, mut job: Job) -> Result[Value, Error] waits {
     let i = wire_request.request_index(ObjectRequest(job.op))
     lane.counts.rows[i].jobs = int.saturating_add(lane.counts.rows[i].jobs, 1)
@@ -2166,6 +2187,10 @@ fn retry_job(mut lane: Lane, mut job: Job, mut uncertain: Option[Reason]) -> Res
     let op = job.op
     let mut attempt = 0u64
     while attempt < MAX_ATTEMPTS && host.mono_ns(lane.clock) < job.deadline {
+        // A lane never retries after its link ended (A1 §2, fencing).
+        if attempt != 0 && !relay_live(job.relay) {
+            return Error(Retriable(Cancelled))
+        }
         take_refresh(mut lane)
         if cred.expired(lane.clock, lane.auth.credentials.expires_ns) {
             let renewal = if refreshed {
@@ -2392,6 +2417,10 @@ fn lane_loop(take setup: LaneStart) waits {
                     break
                 }
             },
+            Hold(_, take reply) => {
+                let _ = channel.try_send(reply, Error(Fatal(Malformed)))
+            },
+            Unhold => {},
             Reap => {
                 armed = false
                 if let Some(end) = on_idle(lane) {
@@ -2422,7 +2451,9 @@ pub opaque type Requests: send {
     entropy: Bytes,
     path: String,
     clock: Clock,
-    monitor: RequestMonitor
+    monitor: RequestMonitor,
+    // A relayed client's: its one lane relays over a link.
+    linked: bool
 }
 
 pub opaque type Workers {
@@ -2656,7 +2687,8 @@ pub fn request_lanes(requests: Requests) -> LaneConfig noalloc {
 /// Tests whether the client's active lanes use this count and grant.
 pub fn matches_lanes(c: Client, config: LaneConfig) -> bool noalloc {
     let actual = request_lanes(c.requests)
-    actual.requested_lanes == lane_count(config) && actual.lane_bytes == config.lane_bytes
+    !c.requests.linked && actual.requested_lanes == lane_count(config) && actual.lane_bytes ==
+        config.lane_bytes
 }
 
 /// Starts one owner task per lane, the resolver and, given a checked refresh
@@ -2766,7 +2798,7 @@ pub fn start(n: Net, tasks: Tasks, take bucket: Bucket, take credentials_set: cr
     let requests = Requests(bucket: take bucket, simulated: false, proven: verified_loopback,
         lanes: take inputs, lane_bytes, output: take output, next: 0, serial: 0, random,
         entropy: list.with_capacity(16), path: string.with_capacity(4096), clock: c,
-        monitor: take monitor)
+        monitor: take monitor, linked: false)
     let lifetime = Workers(lanes: take workers, resolver: Some(take resolver),
         renewal: take renewal_task, registration: None)
     Ok(Client(requests: take requests, workers: Some(take lifetime)))
