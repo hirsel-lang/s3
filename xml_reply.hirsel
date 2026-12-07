@@ -143,16 +143,26 @@ pkg fn scan_tag(b: Bytes, lt: u64) -> TagScan {
             return NeedMore
         }
         if b[pos] == b'>' {
-            return Open(name_start: lt + 1, name_end, local_start, tag_end: pos + 1,
-                self_closing: false)
+            return Open(
+                name_start: lt + 1,
+                name_end,
+                local_start,
+                tag_end: pos + 1,
+                self_closing: false,
+            )
         }
         if b[pos] == b'/' {
             if pos + 1 >= n {
                 return NeedMore
             }
             if b[pos + 1] == b'>' {
-                return Open(name_start: lt + 1, name_end, local_start, tag_end: pos + 2,
-                    self_closing: true)
+                return Open(
+                    name_start: lt + 1,
+                    name_end,
+                    local_start,
+                    tag_end: pos + 2,
+                    self_closing: true,
+                )
             }
             return MalformedTag
         }
@@ -254,13 +264,24 @@ pkg fn find_element(b: Bytes, from: u64, local_name: Bytes) -> ElementScan {
             Open(name_start, name_end, local_start, tag_end, self_closing) => {
                 if list.slice(b, local_start, name_end) == local_name {
                     if self_closing {
-                        return FoundElement(body_start: tag_end, body_end: tag_end,
-                            close_end: tag_end, self_closing: true)
+                        return FoundElement(
+                            body_start: tag_end,
+                            body_end: tag_end,
+                            close_end: tag_end,
+                            self_closing: true,
+                        )
                     }
                     let qname = list.slice(b, name_start, name_end)
                     return match find_close_tag(b, tag_end, qname) {
-                        Closed(body_end, close_end) => FoundElement(body_start: tag_end, body_end,
-                            close_end, self_closing: false),
+                        Closed(
+                            body_end,
+                            close_end,
+                        ) => FoundElement(
+                            body_start: tag_end,
+                            body_end,
+                            close_end,
+                            self_closing: false,
+                        ),
                         _ => MalformedElement,
                     }
                 }
@@ -353,8 +374,11 @@ pub fn xml_field(data: String, tag: String) -> Option[View[String]] in data {
     }
 }
 
-pub fn xml_content(data: String, opening: String, closing: String) -> Option[View[
-    String]] in data noalloc {
+pub fn xml_content(
+    data: String,
+    opening: String,
+    closing: String,
+) -> Option[View[String]] in data noalloc {
     let Some(first) = string.find(data, 0, opening) else {
         return None
     }
@@ -423,8 +447,10 @@ fn decode_entities(mut out: String, data: String) -> Result[(), Error] {
             if begin_at >= list.len(octets) {
                 return Error(Fatal(Malformed))
             }
-            let scalar = match int.parse_uint(string.slice(name, begin_at, list.len(octets)),
-                radix) {
+            let scalar = match int.parse_uint(
+                string.slice(name, begin_at, list.len(octets)),
+                radix,
+            ) {
                 Ok(n) => n,
                 Error(_) => return Error(Fatal(Malformed)),
             }
@@ -460,8 +486,12 @@ pub fn fragment(b: Bytes, begin_at: u64, needle: Bytes) -> Option[u64] noalloc {
 /// attributes, and optional namespace prefixes while rejecting malformed XML.
 pkg fn location_setting(text: String) -> Result[String, s3.Error] {
     let octets = string.as_bytes(text)
-    let FoundElement(body_start, body_end, self_closing, ..) = find_element(octets, 0,
-        b"LocationConstraint") else {
+    let FoundElement(
+        body_start,
+        body_end,
+        self_closing,
+        ..,
+    ) = find_element(octets, 0, b"LocationConstraint") else {
         return Error(Fatal(Malformed))
     }
     if self_closing {

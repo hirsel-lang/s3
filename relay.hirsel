@@ -128,8 +128,9 @@ pub type LinkFacts: codec + cross {
 
 /// The relayed client's end of a link: a connection pair in one process, or
 /// the two halves of a socket whose other end a pool serves.
-pub type LinkEnd: send = Local(core.Client[LinkCall], Inbox[LinkReply]) | Remote(ReadHalf,
-    WriteHalf)
+pub type LinkEnd: send =
+    Local(core.Client[LinkCall], Inbox[LinkReply])
+    | Remote(ReadHalf, WriteHalf)
 
 /// A served link, named to its pool.
 pub opaque type LinkId: shareable + send {
@@ -165,9 +166,27 @@ fn link_op(op: Operation) -> u8 noalloc {
 }
 
 fn link_operation(code: u8) -> Option[Operation] noalloc {
-    let ops: Inline[Operation, 16] = [S3Fetch, S3FetchRange, S3FetchChanged, S3Put,
-        S3PutConditional, S3PutIf, S3ListObjects, S3Erase, S3Upload, S3Part, S3Complete,
-        S3CompleteConditional, S3Abort, S3Head, S3ListUploads, S3EraseVersion]
+    let ops: Inline[
+        Operation,
+        16,
+    ] = [
+        S3Fetch,
+        S3FetchRange,
+        S3FetchChanged,
+        S3Put,
+        S3PutConditional,
+        S3PutIf,
+        S3ListObjects,
+        S3Erase,
+        S3Upload,
+        S3Part,
+        S3Complete,
+        S3CompleteConditional,
+        S3Abort,
+        S3Head,
+        S3ListUploads,
+        S3EraseVersion,
+    ]
     if code == 0 || code > 16 {
         return None
     }
@@ -243,12 +262,14 @@ fn from_link(take f: LinkFailure) -> Error {
         1 => Net(Other(1)),
         2 => Net(Other(2)),
         3 => Net(Other(3)),
-        4 => Source(match detail {
-            1 => Short,
-            2 => Overlong,
-            3 => ChecksumMismatch,
-            _ => ReadFailed,
-        }),
+        4 => Source(
+            match detail {
+                1 => Short,
+                2 => Overlong,
+                3 => ChecksumMismatch,
+                _ => ReadFailed,
+            },
+        ),
         6 => Deadline,
         7 => Cancelled,
         8 => Lanes,
@@ -282,8 +303,11 @@ type Stream: send {
 }
 
 fn link_stream(take input: ReadHalf, take output: WriteHalf) -> Stream {
-    Stream(input: take input, output: take output, frame: list.with_capacity(FRAME_HEAD +
-        LINK_RECORD_BYTES))
+    Stream(
+        input: take input,
+        output: take output,
+        frame: list.with_capacity(FRAME_HEAD + LINK_RECORD_BYTES),
+    )
 }
 
 fn push_u32(mut out: Bytes, value: u64) {
@@ -323,8 +347,12 @@ fn write_all(mut output: WriteHalf, head: Bytes, tail: Bytes) -> bool waits {
         let n = if sent < list.len(head) {
             host.send_pair(mut output, list.slice(head, sent, list.len(head)), tail, Never)
         } else {
-            host.send_pair(mut output, list.slice(tail, sent - list.len(head), list.len(tail)),
-                b"", Never)
+            host.send_pair(
+                mut output,
+                list.slice(tail, sent - list.len(head), list.len(tail)),
+                b"",
+                Never,
+            )
         }
         match n {
             Ok(0) => return false,
@@ -446,8 +474,15 @@ fn slot_of(mut st: AdmissionState, link: LinkId) -> Option[u64] {
     }
     if link.generation > current {
         unpin(mut st, link.slot)
-        st.slots[link.slot] = SlotState(generation: link.generation, urgent: false, ended: false,
-            pinned: None, pin_until: 0)
+        st.slots[
+            link.slot
+        ] = SlotState(
+            generation: link.generation,
+            urgent: false,
+            ended: false,
+            pinned: None,
+            pin_until: 0,
+        )
     }
     Some(link.slot)
 }
@@ -483,8 +518,13 @@ fn free_lane(st: AdmissionState) -> Option[u64] noalloc {
 }
 
 // The answer an ask can have now, if any. Grants mark the lane.
-fn try_grant(mut st: AdmissionState, link: LinkId, pin: bool, pin_ns: u64, now: u64) -> Option[
-    Grant] {
+fn try_grant(
+    mut st: AdmissionState,
+    link: LinkId,
+    pin: bool,
+    pin_ns: u64,
+    now: u64,
+) -> Option[Grant] {
     let Some(slot) = slot_of(mut st, link) else {
         return Some(Ended)
     }
@@ -534,16 +574,29 @@ fn end_slot(mut st: AdmissionState, link: LinkId) -> bool {
 // yet. An ask still waiting at its deadline is refused, and a pin ends
 // `pin_ns` after its grant.
 fn admission_loop(take setup: Admission) waits {
-    let Admission(clock, input: take input, notices: take notices, lanes, reserve, links) =
-        take setup
-    let mut st = AdmissionState(lanes: list.with_capacity(lanes), slots: list.with_capacity(links),
-        ordinary: lanes - reserve, reserve, waiting: deque.with_capacity(links))
+    let Admission(
+        clock,
+        input: take input,
+        notices: take notices,
+        lanes,
+        reserve,
+        links,
+    ) = take setup
+    let mut st = AdmissionState(
+        lanes: list.with_capacity(lanes),
+        slots: list.with_capacity(links),
+        ordinary: lanes - reserve,
+        reserve,
+        waiting: deque.with_capacity(links),
+    )
     while list.len(st.lanes) < lanes {
         list.push(mut st.lanes, LaneState(busy: false, urgent: false, pin: None))
     }
     while list.len(st.slots) < links {
-        list.push(mut st.slots, SlotState(generation: 0, urgent: false, ended: false,
-            pinned: None, pin_until: 0))
+        list.push(
+            mut st.slots,
+            SlotState(generation: 0, urgent: false, ended: false, pinned: None, pin_until: 0),
+        )
     }
     loop {
         let now = host.mono_ns(clock)
@@ -595,8 +648,12 @@ fn admission_loop(take setup: Admission) waits {
             channel.receive_until(input, At(clock, earliest))
         }
         match take next {
-            Ok(Ask(link, deadline, pin, pin_ns, take asker)) => deque.push_back(mut st.waiting,
-                Waiter(link, deadline, pin, pin_ns, asker: take asker)),
+            Ok(
+                Ask(link, deadline, pin, pin_ns, take asker),
+            ) => deque.push_back(
+                mut st.waiting,
+                Waiter(link, deadline, pin, pin_ns, asker: take asker),
+            ),
             Ok(Free(lane)) => give_back(mut st, lane),
             Ok(Mark(link, urgent)) => {
                 if let Some(slot) = slot_of(mut st, link) {
@@ -649,8 +706,11 @@ pub opaque type LanePool {
 }
 
 fn admission_bytes(links: u64) -> Option[u64] noalloc {
-    let pieces = [charge.seq(bytes[LaneState], POOL_LANES_MAX)?, charge.seq(bytes[SlotState],
-        links)?, charge.seq(bytes[Waiter], links)?]
+    let pieces = [
+        charge.seq(bytes[LaneState], POOL_LANES_MAX)?,
+        charge.seq(bytes[SlotState], links)?,
+        charge.seq(bytes[Waiter], links)?,
+    ]
     let mut total = ADMISSION_BYTES
     for part in pieces {
         total = int.checked_add(total, part)?
@@ -665,9 +725,12 @@ fn admission_slots(links: u64) -> u64 noalloc {
 /// What `lane_pool` admits from its caller's limit for `links` links, beside
 /// the client it consumes.
 pub fn pool_reservation(links: u64) -> Option[u64] noalloc {
-    let pieces = [charge.task(bytes[()], admission_bytes(links)?)?, charge.channel(bytes[Admit],
-        admission_slots(links))?, charge.channel(bytes[LinkId], int.checked_add(links, 1)?)?,
-        charge.seq(bytes[Serving], links)?]
+    let pieces = [
+        charge.task(bytes[()], admission_bytes(links)?)?,
+        charge.channel(bytes[Admit], admission_slots(links))?,
+        charge.channel(bytes[LinkId], int.checked_add(links, 1)?)?,
+        charge.seq(bytes[Serving], links)?,
+    ]
     let mut total = 0u64
     for part in pieces {
         total = int.checked_add(total, part)?
@@ -679,8 +742,12 @@ pub fn pool_reservation(links: u64) -> Option[u64] noalloc {
 /// for one of the lanes outside the `reserve` in arrival order; the reserve
 /// serves only urgent links. `reserve` must be below the lane count, which
 /// must be at most `POOL_LANES_MAX`.
-pub fn lane_pool(take client: Client, tasks: Tasks, links: u64, reserve: u64) -> Result[LanePool,
-    Error] {
+pub fn lane_pool(
+    take client: Client,
+    tasks: Tasks,
+    links: u64,
+    reserve: u64,
+) -> Result[LanePool, Error] {
     let lanes = list.len(client.requests.lanes)
     if links == 0 || lanes == 0 || reserve >= lanes || client.requests.linked {
         return Error(Fatal(Malformed))
@@ -693,11 +760,25 @@ pub fn lane_pool(take client: Client, tasks: Tasks, links: u64, reserve: u64) ->
     }
     let (admission, input): (Sender[Admit], Receiver[Admit]) = channel.new(admission_slots(links))
     let (notices_tx, notices): (Sender[LinkId], Receiver[LinkId]) = channel.new(links + 1)
-    let setup = Admission(clock: client.requests.clock, input: take input,
-        notices: take notices_tx, lanes, reserve, links)
+    let setup = Admission(
+        clock: client.requests.clock,
+        input: take input,
+        notices: take notices_tx,
+        lanes,
+        reserve,
+        links,
+    )
     let control = task.spawn(tasks, bytes grant_bytes, take setup, admission_loop)
-    Ok(LanePool(client: take client, admission: take admission, notices: take notices,
-        control: take control, servers: list.with_capacity(links), tasks, links, generation: 0))
+    Ok(LanePool(
+        client: take client,
+        admission: take admission,
+        notices: take notices,
+        control: take control,
+        servers: list.with_capacity(links),
+        tasks,
+        links,
+        generation: 0,
+    ))
 }
 
 /// The pool's admission inbox, for `link_urgent` and `end_link`.
@@ -765,8 +846,13 @@ pub fn link_open(mut pool: LanePool, link: LinkId) -> bool {
 
 /// Ends every link and returns the pool's client.
 pub fn finish_pool(take pool: LanePool) -> Client waits {
-    let LanePool(client: take client, admission: take admission, control: take control,
-        servers: take servers, ..) = take pool
+    let LanePool(
+        client: take client,
+        admission: take admission,
+        control: take control,
+        servers: take servers,
+        ..,
+    ) = take pool
     for take served in take servers {
         let Serving(server: take server, ..) = take served
         let _ = task.cancel_join(take server)
@@ -804,8 +890,10 @@ pub fn link_reservation(remote: bool) -> Option[u64] noalloc {
     if remote {
         return Some(server)
     }
-    let calls = int.checked_add(int.checked_add(64, int.checked_mul(LINK_ITEMS,
-        bytes[LinkCall])?)?, LINK_CALL_BYTES)?
+    let calls = int.checked_add(
+        int.checked_add(64, int.checked_mul(LINK_ITEMS, bytes[LinkCall])?)?,
+        LINK_CALL_BYTES,
+    )?
     int.checked_add(server, calls)
 }
 
@@ -846,32 +934,60 @@ fn next_link(mut pool: LanePool) -> Result[LinkId, Error] {
 
 fn start_server(mut pool: LanePool, link: LinkId, take terms: LinkTerms, take wire: ServerWire) {
     let source = view pool.client.requests.bucket
-    let bucket = Bucket(endpoint: clone(source.endpoint), aws_region: clone(source.aws_region),
-        bucket: clone(source.bucket), prefix: string.new(), style: source.style)
-    let mut lanes: List[Sender[LaneMessage]] = list.with_capacity(list.len(
-        pool.client.requests.lanes))
+    let bucket = Bucket(
+        endpoint: clone(source.endpoint),
+        aws_region: clone(source.aws_region),
+        bucket: clone(source.bucket),
+        prefix: string.new(),
+        style: source.style,
+    )
+    let mut lanes: List[
+        Sender[LaneMessage],
+    ] = list.with_capacity(list.len(pool.client.requests.lanes))
     for lane in pool.client.requests.lanes {
         list.push(mut lanes, channel.sender(lane))
     }
     let LinkTerms(grants: take grants, pin_ns) = take terms
-    let server = LinkServer(link, clock: pool.client.requests.clock, bucket: take bucket,
-        grants: take grants, pin_ns, lanes: take lanes, admission: channel.sender(pool.admission))
-    list.push(mut pool.servers, Serving(link, server: task.spawn(pool.tasks,
-        bytes LINK_SERVER_BYTES, (take server, take wire), link_loop)))
+    let server = LinkServer(
+        link,
+        clock: pool.client.requests.clock,
+        bucket: take bucket,
+        grants: take grants,
+        pin_ns,
+        lanes: take lanes,
+        admission: channel.sender(pool.admission),
+    )
+    list.push(
+        mut pool.servers,
+        Serving(
+            link,
+            server: task.spawn(
+                pool.tasks,
+                bytes LINK_SERVER_BYTES,
+                (take server, take wire),
+                link_loop,
+            ),
+        ),
+    )
 }
 
 /// Serves one link from the pool's unit: requests arrive on the returned
 /// client and are answered on `replies`. Answers `Fatal(Malformed)` for terms
 /// with no grant, a root not ending in `/`, or one root under another, and
 /// `TooLarge` while `links` links are open.
-pub fn serve_link(mut pool: LanePool, take terms: LinkTerms, take replies: core.Client[
-    LinkReply]) -> Result[(LinkId, core.Client[LinkCall]), Error] {
+pub fn serve_link(
+    mut pool: LanePool,
+    take terms: LinkTerms,
+    take replies: core.Client[LinkReply],
+) -> Result[(LinkId, core.Client[LinkCall]), Error] {
     if !grants_valid(terms.grants) {
         return Error(Fatal(Malformed))
     }
     let link = next_link(mut pool)?
-    let made: Result[(core.Client[LinkCall], Inbox[LinkCall]), Capacity] = conn.new(LINK_ITEMS,
-        bytes LINK_CALL_BYTES)
+    let made: Result[
+        (core.Client[LinkCall], Inbox[LinkCall]),
+        Capacity,
+    ] = conn.new(LINK_ITEMS, bytes LINK_CALL_BYTES)
     let Ok((take calls, take inbox)) = take made else {
         return Error(TooLarge)
     }
@@ -881,8 +997,12 @@ pub fn serve_link(mut pool: LanePool, take terms: LinkTerms, take replies: core.
 
 /// Serves one link whose relayed client is at the other end of a socket, as
 /// `serve_link` does.
-pub fn serve_link_stream(mut pool: LanePool, take terms: LinkTerms, take input: ReadHalf,
-    take output: WriteHalf) -> Result[LinkId, Error] {
+pub fn serve_link_stream(
+    mut pool: LanePool,
+    take terms: LinkTerms,
+    take input: ReadHalf,
+    take output: WriteHalf,
+) -> Result[LinkId, Error] {
     if !grants_valid(terms.grants) {
         return Error(Fatal(Malformed))
     }
@@ -1058,8 +1178,7 @@ fn serve_call(mut s: LinkServer, mut w: ServerWire, take request: LinkRequest) -
     }
     let (events_tx, events): (Sender[LaneEvent], Receiver[LaneEvent]) = channel.new(2)
     job.relay = Some(channel.sender(events_tx))
-    let made = Flight(lane, admission: channel.sender(s.admission),
-        events: Some(take events))
+    let made = Flight(lane, admission: channel.sender(s.admission), events: Some(take events))
     let Ok(take flight) = take made else {
         return false
     }
@@ -1094,10 +1213,13 @@ fn serve_call(mut s: LinkServer, mut w: ServerWire, take request: LinkRequest) -
                         }
                     }
                 }
-                let _ = channel.try_send(back, match take block {
-                    Some(take data) => Ok(take data),
-                    None => Error(()),
-                })
+                let _ = channel.try_send(
+                    back,
+                    match take block {
+                        Some(take data) => Ok(take data),
+                        None => Error(()),
+                    },
+                )
             },
             Ok(Chunk(take data)) => {
                 if reachable && !server_send(mut w, Data(take data)) {
@@ -1285,8 +1407,10 @@ fn link_query(op: Operation, query: String, page: u32, mut names: List[String]) 
             return None
         }
         let name = string.slice(pair, 0, eq)
-        let value = decode_canonical(string.from(string.slice(pair, eq + 1, string.byte_len(
-            pair))), false)?
+        let value = decode_canonical(
+            string.from(string.slice(pair, eq + 1, string.byte_len(pair))),
+            false,
+        )?
         let mut known = false
         for a in allowed {
             if a != "" && a == name {
@@ -1318,9 +1442,23 @@ fn link_query(op: Operation, query: String, page: u32, mut names: List[String]) 
 }
 
 fn link_job(s: LinkServer, take request: LinkRequest, now: u64) -> Result[Job, Error] {
-    let LinkRequest(op: code, path: take asked, query: take query, tag,
-        id: take raw_id, lo, hi, wait_ns, retry_uncertain, resolve_complete, list_limit, body,
-        body_bytes, crc32c, room) = take request
+    let LinkRequest(
+        op: code,
+        path: take asked,
+        query: take query,
+        tag,
+        id: take raw_id,
+        lo,
+        hi,
+        wait_ns,
+        retry_uncertain,
+        resolve_complete,
+        list_limit,
+        body,
+        body_bytes,
+        crc32c,
+        room,
+    ) = take request
     let Some(op) = link_operation(code) else {
         return Error(Fatal(Malformed))
     }
@@ -1378,19 +1516,41 @@ fn link_job(s: LinkServer, take request: LinkRequest, now: u64) -> Result[Job, E
         list.new()
     }
     // Listed keys stay bucket-level; the relayed client strips its own prefix.
-    Ok(Job(ticket: 0, op, path: take path, query: take rebuilt, data: take data,
-        source: take source, tag, id, lo, hi, want: Whole, deadline: int.saturating_add(now,
-        wait_ns), retry_uncertain, resolve_complete, list_limit: page, prefix: string.new(),
-        entries: list.new(), relay: None, room))
+    Ok(Job(
+        ticket: 0,
+        op,
+        path: take path,
+        query: take rebuilt,
+        data: take data,
+        source: take source,
+        tag,
+        id,
+        lo,
+        hi,
+        want: Whole,
+        deadline: int.saturating_add(now, wait_ns),
+        retry_uncertain,
+        resolve_complete,
+        list_limit: page,
+        prefix: string.new(),
+        entries: list.new(),
+        relay: None,
+        room,
+    ))
 }
 
 // ---- The relayed client's unit ----
 
 fn relay_parts() -> Option[u64] noalloc {
-    let pieces = [charge.task(bytes[()], RELAY_STREAM_BYTES)?, charge.channel(bytes[LaneMessage],
-        2)?, charge.channel(bytes[LaneEvent], 2)?, charge.block(bytes[u64] +
-        bytes[Sender[LaneEvent]], 0)?, charge.seq(bytes[Sender[LaneMessage]], 1)?,
-        charge.seq(bytes[Task[()]], 1)?, charge.seq(1, 16)?]
+    let pieces = [
+        charge.task(bytes[()], RELAY_STREAM_BYTES)?,
+        charge.channel(bytes[LaneMessage], 2)?,
+        charge.channel(bytes[LaneEvent], 2)?,
+        charge.block(bytes[u64] + bytes[Sender[LaneEvent]], 0)?,
+        charge.seq(bytes[Sender[LaneMessage]], 1)?,
+        charge.seq(bytes[Task[()]], 1)?,
+        charge.seq(1, 16)?,
+    ]
     let mut total = 0u64
     for piece in pieces {
         total = int.checked_add(total, piece)?
@@ -1405,16 +1565,20 @@ pub fn relayed_reservation(remote: bool) -> Option[u64] noalloc {
     if remote {
         return Some(fixed)
     }
-    let replies = int.checked_add(int.checked_add(64, int.checked_mul(LINK_ITEMS,
-        bytes[LinkReply])?)?, LINK_CHUNK_BYTES)?
+    let replies = int.checked_add(
+        int.checked_add(64, int.checked_mul(LINK_ITEMS, bytes[LinkReply])?)?,
+        LINK_CHUNK_BYTES,
+    )?
     int.checked_add(fixed, replies)
 }
 
 /// The relayed client's end of a local link, made in its own unit: the client
 /// its pool's link server answers on, and the inbox `relayed` reads.
 pub fn link_replies() -> Result[(core.Client[LinkReply], Inbox[LinkReply]), Error] {
-    let made: Result[(core.Client[LinkReply], Inbox[LinkReply]), Capacity] = conn.new(LINK_ITEMS,
-        bytes LINK_CHUNK_BYTES)
+    let made: Result[
+        (core.Client[LinkReply], Inbox[LinkReply]),
+        Capacity,
+    ] = conn.new(LINK_ITEMS, bytes LINK_CHUNK_BYTES)
     match take made {
         Ok(take pair) => Ok(take pair),
         Error(_) => Error(TooLarge),
@@ -1434,8 +1598,13 @@ type RelayWire: send = OnClient(core.Client[LinkCall], Inbox[LinkReply]) | OnStr
 /// It holds no credential, network or resolver. It names keys as a direct
 /// client does, under the prefix `facts` starts it with; `open`, bucket-level
 /// requests and pending-upload listings are refused as `Fatal(Malformed)`.
-pub fn relayed(tasks: Tasks, clock: Clock, random: Random, take end: LinkEnd,
-    take facts: LinkFacts) -> Result[Client, Error] {
+pub fn relayed(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    take end: LinkEnd,
+    take facts: LinkFacts,
+) -> Result[Client, Error] {
     let (input, rx): (Sender[LaneMessage], Receiver[LaneMessage]) = channel.new(2)
     let (tx, output): (Sender[LaneEvent], Receiver[LaneEvent]) = channel.new(2)
     let events = match LaneOutput(lane: 0, tx: channel.sender(tx)) {
@@ -1448,16 +1617,45 @@ pub fn relayed(tasks: Tasks, clock: Clock, random: Random, take end: LinkEnd,
     list.push(mut lanes, take input)
     let mut workers: List[Task[()]] = list.with_capacity(1)
     list.push(mut workers, task.spawn(tasks, bytes RELAY_STREAM_BYTES, take setup, relay_loop))
-    let LinkFacts(endpoint: take endpoint_url, aws_region: take aws_region, bucket: take name,
-        prefix: take prefix, simulated: on_sim) = take facts
-    let bucket = Bucket(endpoint: take endpoint_url, aws_region: take aws_region, bucket: take name,
-        prefix: take prefix, style: Virtual)
-    let requests = Requests(bucket: take bucket, simulated: on_sim, proven: false, lanes: take lanes,
-        lane_bytes: RELAY_STREAM_BYTES, output: take output, next: 0, serial: 0, random,
-        entropy: list.with_capacity(16), path: string.new(), clock,
-        monitor: RequestMonitor(lanes: list.new(), renewal: None), linked: true)
-    Ok(Client(requests: take requests, workers: Some(Workers(lanes: take workers, resolver: None,
-        renewal: None, registration: None))))
+    let LinkFacts(
+        endpoint: take endpoint_url,
+        aws_region: take aws_region,
+        bucket: take name,
+        prefix: take prefix,
+        simulated: on_sim,
+    ) = take facts
+    let bucket = Bucket(
+        endpoint: take endpoint_url,
+        aws_region: take aws_region,
+        bucket: take name,
+        prefix: take prefix,
+        style: Virtual,
+    )
+    let requests = Requests(
+        bucket: take bucket,
+        simulated: on_sim,
+        proven: false,
+        lanes: take lanes,
+        lane_bytes: RELAY_STREAM_BYTES,
+        output: take output,
+        next: 0,
+        serial: 0,
+        random,
+        entropy: list.with_capacity(16),
+        path: string.new(),
+        clock,
+        monitor: RequestMonitor(lanes: list.new(), renewal: None),
+        linked: true,
+    )
+    Ok(Client(
+        requests: take requests,
+        workers: Some(Workers(
+            lanes: take workers,
+            resolver: None,
+            renewal: None,
+            registration: None,
+        )),
+    ))
 }
 
 fn relay_loop(take setup: RelayLane) waits {
@@ -1471,10 +1669,21 @@ fn relay_loop(take setup: RelayLane) waits {
             Work(take pending, take answer) => {
                 let mut job = take pending
                 let result = relay_job(mut wire, clock, mut job)
-                let Job(ticket, path: take path, data: take data, entries: take entries, ..) =
-                    take job
-                let finished = Finished(Reply(lane: 0, ticket, path: take path,
-                    result: take result, data: take data, entries: take entries))
+                let Job(
+                    ticket,
+                    path: take path,
+                    data: take data,
+                    entries: take entries,
+                    ..,
+                ) = take job
+                let finished = Finished(Reply(
+                    lane: 0,
+                    ticket,
+                    path: take path,
+                    result: take result,
+                    data: take data,
+                    entries: take entries,
+                ))
                 if let Some(tx) = answer {
                     let _ = channel.try_send(tx, take finished)
                 } else if let Error(_) = channel.send(output.tx, take finished) {
@@ -1527,8 +1736,11 @@ fn relay_send(mut wire: RelayWire, take call: LinkCall, raw: Bytes) -> bool wait
 
 // The next reply. Read data goes straight to `data`'s spare capacity; data
 // past it is dropped and noted as `TooLarge`.
-fn relay_receive(mut wire: RelayWire, mut data: Bytes, mut local: Option[Error]) -> Option[
-    LinkReply] waits {
+fn relay_receive(
+    mut wire: RelayWire,
+    mut data: Bytes,
+    mut local: Option[Error],
+) -> Option[LinkReply] waits {
     match wire {
         OnClient(_, replies) => match conn.receive(replies) {
             Ok(Data(take arrived)) => {
@@ -1608,18 +1820,33 @@ fn relay_job(mut wire: RelayWire, clock: Clock, mut job: Job) -> Result[Value, E
         id = list.with_capacity(16)
         let _ = bytebuf.append_inline(mut id, raw, 0, 16)
     }
-    let request = LinkRequest(op: code, path: string.from(job.path), query: string.from(job.query),
-        tag: job.tag, id: take id, lo: job.lo, hi: job.hi,
-        wait_ns: job.deadline - now, retry_uncertain: job.retry_uncertain,
-        resolve_complete: job.resolve_complete, list_limit: job.list_limit, body, body_bytes,
-        crc32c: crc, room)
+    let request = LinkRequest(
+        op: code,
+        path: string.from(job.path),
+        query: string.from(job.query),
+        tag: job.tag,
+        id: take id,
+        lo: job.lo,
+        hi: job.hi,
+        wait_ns: job.deadline - now,
+        retry_uncertain: job.retry_uncertain,
+        resolve_complete: job.resolve_complete,
+        list_limit: job.list_limit,
+        body,
+        body_bytes,
+        crc32c: crc,
+        room,
+    )
     let call = Call(take request)
     let codec: std.codec.Codec[LinkCall] = std.codec.of()
     match std.codec.encoded_len(codec, call) {
         Ok(n) if n <= LINK_RECORD_BYTES => {},
         _ => return Error(TooLarge),
     }
-    let lost: Error = if body || job.op == S3Erase || job.op == S3EraseVersion || job.op == S3Abort {
+    let lost: Error = if body
+        || job.op == S3Erase
+        || job.op == S3EraseVersion
+        || job.op == S3Abort {
         Uncertain(Cancelled)
     } else {
         Retriable(Cancelled)
@@ -1638,8 +1865,13 @@ fn relay_job(mut wire: RelayWire, clock: Clock, mut job: Job) -> Result[Value, E
                 let n = order.min(length, LINK_CHUNK_BYTES)
                 let sent = match job.source {
                     Some(source) => {
-                        let block: Bytes = match pull_body(source, None, offset, n, At(clock,
-                            job.deadline)) {
+                        let block: Bytes = match pull_body(
+                            source,
+                            None,
+                            offset,
+                            n,
+                            At(clock, job.deadline),
+                        ) {
                             Ok(take data) => take data,
                             Error(Invalid(take e)) => {
                                 local = Some(take e)

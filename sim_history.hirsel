@@ -14,12 +14,25 @@ fn copy_header(fields: Map[String, String], name: String) -> Option[String] {
     Some(string.from(value))
 }
 
-pub fn record(mut writes: List[HeadWrite], request: u64, key: String, fields: Map[String, String],
-    tag: String, data: Bytes) {
+pub fn record(
+    mut writes: List[HeadWrite],
+    request: u64,
+    key: String,
+    fields: Map[String, String],
+    tag: String,
+    data: Bytes,
+) {
     if key == "head" || string.ends_with(key, "/head") {
-        list.push(mut writes, HeadWrite(request, key: string.from(key),
-            if_match: copy_header(fields, "if-match"),
-            if_none_match: copy_header(fields, "if-none-match"), etag: clone(tag),
-            data: clone(data)))
+        list.push(
+            mut writes,
+            HeadWrite(
+                request,
+                key: string.from(key),
+                if_match: copy_header(fields, "if-match"),
+                if_none_match: copy_header(fields, "if-none-match"),
+                etag: clone(tag),
+                data: clone(data),
+            ),
+        )
     }
 }

@@ -19,26 +19,39 @@ fn serve_clock(take world: std.sim.world.World) waits {
 
 fn serve_network(take job: NetworkJob) waits {
     let NetworkJob(port: take port, network, clock, tasks, hostname: take hostname) = take job
-    let mut n = std.sim.net.new(
-        std.sim.net.Config(queue_bytes: 8192, fragment_bytes: 8192, latency_ns: 0))
+    let mut n = std
+        .sim
+        .net
+        .new(std.sim.net.Config(queue_bytes: 8192, fragment_bytes: 8192, latency_ns: 0))
     let mut ips: List[Ip] = list.with_capacity(1)
     list.push(mut ips, net.LOCALHOST_V4)
     std.sim.net.resolve_as(mut n, clone(hostname), take ips)
-    std.sim.net.handshake_as(mut n, take hostname, Ok(Handshake(protocol: None, peer: (0, 0, 0,
-        0))))
+    std.sim.net.handshake_as(
+        mut n,
+        take hostname,
+        Ok(Handshake(protocol: None, peer: (0, 0, 0, 0))),
+    )
     let mut plan = std.sim.world.plan(11)
     let _ = std.sim.net.serve(tasks, network, n, mut plan, clock, take port)
 }
 
 fn credentials() -> cred.Credentials {
     let key = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
-    cred.from_secret("AKIAIOSFODNN7EXAMPLE",
-        result.unwrap(secret.seal(string.into_bytes(string.from(key)), "kdf")), "inspection-token")
+    cred.from_secret(
+        "AKIAIOSFODNN7EXAMPLE",
+        result.unwrap(secret.seal(string.into_bytes(string.from(key)), "kdf")),
+        "inspection-token",
+    )
 }
 
 fn bucket_at(endpoint: String, aws_region: String, style: s3.Style) -> s3.Bucket {
-    s3.Bucket(endpoint: string.from(endpoint), aws_region: string.from(aws_region),
-        bucket: "enrolled-bucket", prefix: "writer-only/", style)
+    s3.Bucket(
+        endpoint: string.from(endpoint),
+        aws_region: string.from(aws_region),
+        bucket: "enrolled-bucket",
+        prefix: "writer-only/",
+        style,
+    )
 }
 
 fn bucket(style: s3.Style) -> s3.Bucket {
@@ -60,24 +73,104 @@ type Site: send {
 }
 
 fn aws(style: s3.Style) -> Site {
-    let key: Inline[u8, 32] = [219, 184, 147, 172, 192, 16, 150, 73, 24, 241, 253, 67, 58, 221, 135,
-        199, 14, 139, 13, 182, 190, 48, 193, 251, 234, 254, 250, 94, 198, 186, 131, 120]
+    let key: Inline[
+        u8,
+        32,
+    ] = [
+        219,
+        184,
+        147,
+        172,
+        192,
+        16,
+        150,
+        73,
+        24,
+        241,
+        253,
+        67,
+        58,
+        221,
+        135,
+        199,
+        14,
+        139,
+        13,
+        182,
+        190,
+        48,
+        193,
+        251,
+        234,
+        254,
+        250,
+        94,
+        198,
+        186,
+        131,
+        120,
+    ]
     let (hostname, target) = if style == Path {
         ("s3.us-east-1.amazonaws.com", "/enrolled-bucket/?lifecycle=")
     } else {
         ("enrolled-bucket.s3.us-east-1.amazonaws.com", "/?lifecycle=")
     }
-    Site(bucket: bucket(style), hostname: string.from(hostname), target: string.from(target),
-        scope: "AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request", key,
-        owner: Some(string.from(OWNER)))
+    Site(
+        bucket: bucket(style),
+        hostname: string.from(hostname),
+        target: string.from(target),
+        scope: "AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request",
+        key,
+        owner: Some(string.from(OWNER)),
+    )
 }
 
 fn scaleway() -> Site {
-    let key: Inline[u8, 32] = [228, 172, 139, 92, 19, 57, 51, 47, 6, 120, 95, 232, 212, 129, 219,
-        138, 47, 76, 47, 37, 48, 218, 39, 226, 214, 249, 86, 5, 15, 111, 74, 232]
-    Site(bucket: bucket_at("https://s3.fr-par.scw.cloud", "fr-par", Virtual),
-        hostname: "enrolled-bucket.s3.fr-par.scw.cloud", target: "/?lifecycle=",
-        scope: "AKIAIOSFODNN7EXAMPLE/20130524/fr-par/s3/aws4_request", key, owner: None)
+    let key: Inline[
+        u8,
+        32,
+    ] = [
+        228,
+        172,
+        139,
+        92,
+        19,
+        57,
+        51,
+        47,
+        6,
+        120,
+        95,
+        232,
+        212,
+        129,
+        219,
+        138,
+        47,
+        76,
+        47,
+        37,
+        48,
+        218,
+        39,
+        226,
+        214,
+        249,
+        86,
+        5,
+        15,
+        111,
+        74,
+        232,
+    ]
+    Site(
+        bucket: bucket_at("https://s3.fr-par.scw.cloud", "fr-par", Virtual),
+        hostname: "enrolled-bucket.s3.fr-par.scw.cloud",
+        target: "/?lifecycle=",
+        scope: "AKIAIOSFODNN7EXAMPLE/20130524/fr-par/s3/aws4_request",
+        key,
+        owner: None,
+    )
 }
 
 type PeerJob: send {
@@ -87,8 +180,12 @@ type PeerJob: send {
     site: Site
 }
 
-fn authenticated_owner(mut input: ReadHalf, until: Until, site: Site, verifier: Secret) -> Option[
-    String] waits {
+fn authenticated_owner(
+    mut input: ReadHalf,
+    until: Until,
+    site: Site,
+    verifier: Secret,
+) -> Option[String] waits {
     let mut wire: Bytes = list.with_capacity(4096)
     let mut head = std.http1.head()
     loop {
@@ -107,10 +204,10 @@ fn authenticated_owner(mut input: ReadHalf, until: Until, site: Site, verifier: 
         }
     }
     assert(list.len(wire) == head.end)
-    let method = option.unwrap(
-        string.view_utf8(list.slice(wire, head.method.start, head.method.end)))
-    let target = option.unwrap(
-        string.view_utf8(list.slice(wire, head.target.start, head.target.end)))
+    let method = option
+        .unwrap(string.view_utf8(list.slice(wire, head.method.start, head.method.end)))
+    let target = option
+        .unwrap(string.view_utf8(list.slice(wire, head.target.start, head.target.end)))
     assert(method == "GET")
     assert(target == site.target)
     let fields = option.unwrap(sim_wire.parse_headers(wire, head))
@@ -120,15 +217,18 @@ fn authenticated_owner(mut input: ReadHalf, until: Until, site: Site, verifier: 
     let owner = map.get(fields, "x-amz-expected-bucket-owner")
     let authorization = option.unwrap(map.get(fields, "authorization"))
     let signed = string.contains(authorization, ";x-amz-expected-bucket-owner;")
-    if site.owner == None && (owner != None || string.contains(authorization,
-        "x-amz-expected-bucket-owner")) {
+    if site.owner == None
+        && (owner != None || string.contains(authorization, "x-amz-expected-bucket-owner")) {
         fail("an expected bucket owner reached a non-AWS endpoint")
     }
     if site.owner != None && (owner == None || !signed) {
         fail("expected bucket owner was not signed")
     }
-    let request = sim_wire.WireRequest(method: string.from(method),
-        target: option.unwrap(sim_wire.parse_target(target)), fields: clone(fields))
+    let request = sim_wire.WireRequest(
+        method: string.from(method),
+        target: option.unwrap(sim_wire.parse_target(target)),
+        fields: clone(fields),
+    )
     assert(sim_wire.authenticated(site.scope, verifier, request, target, b""))
     match owner {
         Some(value) => Some(clone(value)),
@@ -185,21 +285,38 @@ fn peer(take job: PeerJob) waits {
     }
 }
 
-fn inspect(tasks: Tasks, take site: Site, take expected_owner: Option[String], take replies: List[
-    String]) -> List[s3.LifecycleOutcome] waits {
+fn inspect(
+    tasks: Tasks,
+    take site: Site,
+    take expected_owner: Option[String],
+    take replies: List[String],
+) -> List[s3.LifecycleOutcome] waits {
     let (take world, clock) = std.sim.world.new(11, 0, 1369353600000)
     let time = task.spawn(tasks, bytes 65536, take world, serve_clock)
     let (network, take port) = provide.net(bytes 65536)
-    let serving = task.spawn(tasks, bytes 4194304,
+    let serving = task.spawn(
+        tasks,
+        bytes 4194304,
         NetworkJob(port: take port, network, clock, tasks, hostname: clone(site.hostname)),
-        serve_network)
+        serve_network,
+    )
     let (take listener, _) = result.unwrap(host.listen(network, net.localhost(443), 4))
     let count = list.len(replies)
     let configured: s3.Bucket = clone(site.bucket)
-    let fixture = task.spawn(tasks, bytes 1048576,
-        PeerJob(listener: take listener, clock, replies: take replies, site: take site), peer)
-    let mut reader = result.unwrap(s3.open_lifecycle_reader(network, clock, take configured,
-        credentials(), take expected_owner))
+    let fixture = task.spawn(
+        tasks,
+        bytes 1048576,
+        PeerJob(listener: take listener, clock, replies: take replies, site: take site),
+        peer,
+    )
+    let mut reader = result
+        .unwrap(s3.open_lifecycle_reader(
+        network,
+        clock,
+        take configured,
+        credentials(),
+        take expected_owner,
+    ))
     let mut outcomes: List[s3.LifecycleOutcome] = list.with_capacity(count)
     for _ in 0u64 .. count {
         let answer = s3.inspect_lifecycle(mut reader, TERM, host.mono_ns(clock) + 1000000000)
@@ -228,7 +345,8 @@ fn rule(id: String, status: String, selector: String, actions: String) -> String
 
 fn policy(rules: List[String]) -> String {
     let mut xml = string.from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><LifecycleConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">")
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><LifecycleConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
+    )
     for item in rules {
         string.push(mut xml, item)
     }
@@ -242,21 +360,36 @@ fn ok(rules: List[String]) -> String {
 
 @test
 fn lifecycle_distinguishes_bound_absence_and_refusal(tasks: Tasks) -> Result[(), ()] waits {
-    let missing = reply("404 Not Found",
+    let missing = reply(
+        "404 Not Found",
         "<Error><Code>NoSuchLifecycleConfiguration</Code><BucketName>enrolled-bucket</BucketName></Error>",
-        "", 0)
-    let outcomes = inspect(tasks, aws(Path), Some(string.from(OWNER)), [
-        clone(missing),
-        reply("404 Not Found", "", "", 0),
-        reply("404 Not Found", "<Error><Code>NoSuchBucket</Code></Error>", "", 0),
-        reply("404 Not Found",
-            "<Error><Detail><Code>NoSuchLifecycleConfiguration</Code></Detail></Error>", "", 0),
-        reply("404 Not Found",
-            "<Error><Code>NoSuchLifecycleConfiguration</Code><BucketName>other</BucketName></Error>",
-            "", 0),
-        reply("501 Not Implemented", "", "", 0),
-        reply("403 Forbidden", "<Error><Code>AccessDenied</Code></Error>", "", 0),
-    ])
+        "",
+        0,
+    )
+    let outcomes = inspect(
+        tasks,
+        aws(Path),
+        Some(string.from(OWNER)),
+        [
+            clone(missing),
+            reply("404 Not Found", "", "", 0),
+            reply("404 Not Found", "<Error><Code>NoSuchBucket</Code></Error>", "", 0),
+            reply(
+                "404 Not Found",
+                "<Error><Detail><Code>NoSuchLifecycleConfiguration</Code></Detail></Error>",
+                "",
+                0,
+            ),
+            reply(
+                "404 Not Found",
+                "<Error><Code>NoSuchLifecycleConfiguration</Code><BucketName>other</BucketName></Error>",
+                "",
+                0,
+            ),
+            reply("501 Not Implemented", "", "", 0),
+            reply("403 Forbidden", "<Error><Code>AccessDenied</Code></Error>", "", 0),
+        ],
+    )
     let VerifiedNoMatch(evidence) = outcomes[0] else {
         fail("missing configuration was not verified")
     }
@@ -289,31 +422,65 @@ fn lifecycle_distinguishes_bound_absence_and_refusal(tasks: Tasks) -> Result[(),
 }
 
 @test
-fn lifecycle_checks_every_rule_and_preserves_matching_actions(tasks: Tasks) -> Result[(),
-    ()] waits {
+fn lifecycle_checks_every_rule_and_preserves_matching_actions(
+    tasks: Tasks,
+) -> Result[(), ()] waits {
     let sibling = rule("sibling", "Enabled", "<Prefix>archive/a&amp;bx/</Prefix>", EXPIRE)
     let disabled = rule("disabled", "Disabled", "<Filter/>", EXPIRE)
     let percent = rule("percent", "Enabled", "<Prefix>archive/a%26b/</Prefix>", EXPIRE)
     let ancestor = rule("ancestor", "Enabled", "<Prefix>archive/</Prefix>", EXPIRE)
-    let equal = rule("equal", "Enabled", "<Filter><Prefix>archive/a&#38;b/</Prefix></Filter>",
-        "<Expiration><ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker></Expiration>")
-    let tagged = rule("tagged", "Enabled",
-        "<Filter><Tag><Key>restore</Key><Value>yes</Value></Tag></Filter>", EXPIRE)
-    let sized = rule("sized", "Enabled",
-        "<Filter><ObjectSizeLessThan>64</ObjectSizeLessThan></Filter>", EXPIRE)
+    let equal = rule(
+        "equal",
+        "Enabled",
+        "<Filter><Prefix>archive/a&#38;b/</Prefix></Filter>",
+        "<Expiration><ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker></Expiration>",
+    )
+    let tagged = rule(
+        "tagged",
+        "Enabled",
+        "<Filter><Tag><Key>restore</Key><Value>yes</Value></Tag></Filter>",
+        EXPIRE,
+    )
+    let sized = rule(
+        "sized",
+        "Enabled",
+        "<Filter><ObjectSizeLessThan>64</ObjectSizeLessThan></Filter>",
+        EXPIRE,
+    )
     let whole = rule("whole", "Enabled", "<Filter> \n </Filter>", EXPIRE)
     let actions =
         "<Expiration><Days>30</Days></Expiration><NoncurrentVersionExpiration><NoncurrentDays>55</NoncurrentDays><NewerNoncurrentVersions>2</NewerNoncurrentVersions></NoncurrentVersionExpiration><Transition><Date>2030-01-01T00:00:00.000Z</Date><StorageClass>GLACIER_IR</StorageClass></Transition><NoncurrentVersionTransition><NoncurrentDays>71</NoncurrentDays><StorageClass>DEEP_ARCHIVE</StorageClass></NoncurrentVersionTransition><AbortIncompleteMultipartUpload><DaysAfterInitiation>7</DaysAfterInitiation></AbortIncompleteMultipartUpload>"
-    let descendant = rule("descendant", "Enabled",
+    let descendant = rule(
+        "descendant",
+        "Enabled",
         "<Filter><And><Prefix>archive/a&amp;b/base/</Prefix><ObjectSizeGreaterThan>100000</ObjectSizeGreaterThan></And></Filter>",
-        actions)
-    let matched = policy([clone(sibling), clone(disabled), clone(percent), take ancestor,
-        take equal, take tagged, take sized, take whole, take descendant])
-    let results = inspect(tasks, aws(Virtual), Some(string.from(OWNER)), [
-        ok([take sibling, take disabled, take percent]),
-        reply("200 OK", matched,
-            "x-amz-transition-default-minimum-object-size: varies_by_storage_class\r\n", 0),
+        actions,
+    )
+    let matched = policy([
+        clone(sibling),
+        clone(disabled),
+        clone(percent),
+        take ancestor,
+        take equal,
+        take tagged,
+        take sized,
+        take whole,
+        take descendant,
     ])
+    let results = inspect(
+        tasks,
+        aws(Virtual),
+        Some(string.from(OWNER)),
+        [
+            ok([take sibling, take disabled, take percent]),
+            reply(
+                "200 OK",
+                matched,
+                "x-amz-transition-default-minimum-object-size: varies_by_storage_class\r\n",
+                0,
+            ),
+        ],
+    )
     let VerifiedNoMatch(a) = results[0] else {
         fail("the sibling, escaped or disabled rules matched")
     }
@@ -323,12 +490,49 @@ fn lifecycle_checks_every_rule_and_preserves_matching_actions(tasks: Tasks) -> R
     let Matching(b, rules) = results[1] else {
         fail("the complete overlapping policy was not reported")
     }
-    let Configured(xml_sha256: second, transition_minimum: Some(VariesByStorageClass)) =
-        b.policy else {
+    let Configured(
+        xml_sha256: second,
+        transition_minimum: Some(VariesByStorageClass),
+    ) = b.policy else {
         fail("missing transition minimum")
     }
-    let disjoint_sha256: Inline[u8, 32] = [64, 176, 57, 237, 159, 74, 41, 194, 106, 117, 28, 246,
-        50, 169, 43, 35, 231, 227, 57, 199, 181, 229, 164, 73, 229, 98, 79, 43, 232, 5, 183, 178]
+    let disjoint_sha256: Inline[
+        u8,
+        32,
+    ] = [
+        64,
+        176,
+        57,
+        237,
+        159,
+        74,
+        41,
+        194,
+        106,
+        117,
+        28,
+        246,
+        50,
+        169,
+        43,
+        35,
+        231,
+        227,
+        57,
+        199,
+        181,
+        229,
+        164,
+        73,
+        229,
+        98,
+        79,
+        43,
+        232,
+        5,
+        183,
+        178,
+    ]
     assert(first == disjoint_sha256 && first != second)
     assert(list.len(rules) == 6)
     assert(rules[0].prefix == "archive/")
@@ -362,27 +566,50 @@ fn lifecycle_checks_every_rule_and_preserves_matching_actions(tasks: Tasks) -> R
 }
 
 @test
-fn lifecycle_partial_or_uninterpretable_policy_cannot_prove_absence(tasks: Tasks) -> Result[(),
-    ()] waits {
+fn lifecycle_partial_or_uninterpretable_policy_cannot_prove_absence(
+    tasks: Tasks,
+) -> Result[(), ()] waits {
     let disjoint = rule("disjoint", "Enabled", "<Prefix>other/</Prefix>", EXPIRE)
-    let complete = policy([clone(disjoint), rule("final", "Enabled", "<Prefix>archive/</Prefix>",
-        "<AbortIncompleteMultipartUpload><DaysAfterInitiation>7</DaysAfterInitiation></AbortIncompleteMultipartUpload>")])
+    let complete = policy([
+        clone(disjoint),
+        rule(
+            "final",
+            "Enabled",
+            "<Prefix>archive/</Prefix>",
+            "<AbortIncompleteMultipartUpload><DaysAfterInitiation>7</DaysAfterInitiation></AbortIncompleteMultipartUpload>",
+        ),
+    ])
     let cut = option.unwrap(string.find(complete, 0, "<AbortIncompleteMultipartUpload>"))
     let partial = string.slice(complete, 0, cut)
-    let results = inspect(tasks, aws(Path), Some(string.from(OWNER)), [
-        reply("200 OK", partial, "", string.byte_len(complete) - cut),
-        reply("200 OK", partial, "", 0),
-        ok([clone(disjoint), rule("unknown", "Disabled", "<Filter/>", "<FutureAction/>")]),
-        ok([clone(disjoint), rule("conflict", "Enabled", "<Filter/><Prefix>other/</Prefix>",
-            EXPIRE)]),
-        ok([clone(disjoint), rule("bad-end", "Enabled", "<Filter><Prefix>other/</Other></Filter>",
-            EXPIRE)]),
-        reply("200 OK", policy([clone(disjoint)]),
-            "x-amz-transition-default-minimum-object-size: newer-mode\r\n", 0),
-        reply("200 OK", "", "", 1048577),
-        ok([take disjoint, rule("last", "Enabled", "<Prefix>archive/a&amp;b/base/</Prefix>",
-            EXPIRE)]),
-    ])
+    let results = inspect(
+        tasks,
+        aws(Path),
+        Some(string.from(OWNER)),
+        [
+            reply("200 OK", partial, "", string.byte_len(complete) - cut),
+            reply("200 OK", partial, "", 0),
+            ok([clone(disjoint), rule("unknown", "Disabled", "<Filter/>", "<FutureAction/>")]),
+            ok([
+                clone(disjoint),
+                rule("conflict", "Enabled", "<Filter/><Prefix>other/</Prefix>", EXPIRE),
+            ]),
+            ok([
+                clone(disjoint),
+                rule("bad-end", "Enabled", "<Filter><Prefix>other/</Other></Filter>", EXPIRE),
+            ]),
+            reply(
+                "200 OK",
+                policy([clone(disjoint)]),
+                "x-amz-transition-default-minimum-object-size: newer-mode\r\n",
+                0,
+            ),
+            reply("200 OK", "", "", 1048577),
+            ok([
+                take disjoint,
+                rule("last", "Enabled", "<Prefix>archive/a&amp;b/base/</Prefix>", EXPIRE),
+            ]),
+        ],
+    )
     let Unknown(HttpFailure(_)) = results[0] else {
         fail("transport truncation proved absence")
     }
@@ -414,24 +641,40 @@ fn lifecycle_partial_or_uninterpretable_policy_cannot_prove_absence(tasks: Tasks
 @test
 fn lifecycle_requires_the_owner_on_aws_and_refuses_it_elsewhere(clock: Clock) -> Result[(), ()] {
     let (n, _port) = provide.net(bytes 65536)
-    let Error(MissingOwner) = s3.open_lifecycle_reader(n, clock, bucket(Path), credentials(),
-        None) else {
+    let Error(
+        MissingOwner,
+    ) = s3.open_lifecycle_reader(n, clock, bucket(Path), credentials(), None) else {
         fail("an AWS endpoint bound without an expected owner")
     }
-    let Error(InvalidOwner) = s3.open_lifecycle_reader(n, clock, bucket(Path), credentials(),
-        Some("")) else {
+    let Error(
+        InvalidOwner,
+    ) = s3.open_lifecycle_reader(n, clock, bucket(Path), credentials(), Some("")) else {
         fail("an empty expected owner bound")
     }
     let Site(bucket: take off_aws, ..) = scaleway()
-    let Error(UnexpectedOwner) = s3.open_lifecycle_reader(n, clock, take off_aws, credentials(),
-        Some(string.from(OWNER))) else {
+    let Error(
+        UnexpectedOwner,
+    ) = s3.open_lifecycle_reader(
+        n,
+        clock,
+        take off_aws,
+        credentials(),
+        Some(string.from(OWNER)),
+    ) else {
         fail("a non-AWS endpoint bound with an expected owner")
     }
-    let mut reader = result.unwrap(
-        s3.open_lifecycle_reader(n, clock, bucket(Path), credentials(), Some(string.from(OWNER))))
+    let mut reader = result
+        .unwrap(s3.open_lifecycle_reader(
+        n,
+        clock,
+        bucket(Path),
+        credentials(),
+        Some(string.from(OWNER)),
+    ))
     let now = host.mono_ns(clock)
-    let Unknown(InvalidPrefix) = s3.inspect_lifecycle(mut reader, "archive", now +
-        1000000000) else {
+    let Unknown(
+        InvalidPrefix,
+    ) = s3.inspect_lifecycle(mut reader, "archive", now + 1000000000) else {
         fail("the reader accepted a prefix without its trailing slash")
     }
     let Unknown(DeadlinePassed) = s3.inspect_lifecycle(mut reader, TERM, now) else {
@@ -442,16 +685,24 @@ fn lifecycle_requires_the_owner_on_aws_and_refuses_it_elsewhere(clock: Clock) ->
 
 @test
 fn lifecycle_reads_a_non_aws_endpoint_without_an_owner(tasks: Tasks) -> Result[(), ()] waits {
-    let results = inspect(tasks, scaleway(), None, [
-        reply("404 Not Found",
-            "<Error><Code>NoSuchLifecycleConfiguration</Code><BucketName>enrolled-bucket</BucketName></Error>",
-            "", 0),
-        reply("200 OK", "<LifecycleConfiguration/>", "", 0),
-        ok([]),
-        ok([rule("scw", "Enabled", "<Filter><Prefix>archive/</Prefix></Filter>", EXPIRE)]),
-        reply("403 Forbidden", "<Error><Code>AccessDenied</Code></Error>", "", 0),
-        reply("500 Internal Server Error", "<Error><Code>InternalError</Code></Error>", "", 0),
-    ])
+    let results = inspect(
+        tasks,
+        scaleway(),
+        None,
+        [
+            reply(
+                "404 Not Found",
+                "<Error><Code>NoSuchLifecycleConfiguration</Code><BucketName>enrolled-bucket</BucketName></Error>",
+                "",
+                0,
+            ),
+            reply("200 OK", "<LifecycleConfiguration/>", "", 0),
+            ok([]),
+            ok([rule("scw", "Enabled", "<Filter><Prefix>archive/</Prefix></Filter>", EXPIRE)]),
+            reply("403 Forbidden", "<Error><Code>AccessDenied</Code></Error>", "", 0),
+            reply("500 Internal Server Error", "<Error><Code>InternalError</Code></Error>", "", 0),
+        ],
+    )
     let VerifiedNoMatch(missing) = results[0] else {
         fail("NoSuchLifecycleConfiguration did not read as no rules")
     }
@@ -479,13 +730,24 @@ fn lifecycle_reads_a_non_aws_endpoint_without_an_owner(tasks: Tasks) -> Result[(
 
 // What binding says about a bucket on an endpoint: "aws" requires the
 // owner, "other" refuses it, and "refused" binds with neither.
-fn endpoint_class(n: Net, clock: Clock, endpoint: String, name: String, aws_region: String,
-    style: s3.Style) -> String {
+fn endpoint_class(
+    n: Net,
+    clock: Clock,
+    endpoint: String,
+    name: String,
+    aws_region: String,
+    style: s3.Style,
+) -> String {
     let mut target = bucket_at(endpoint, aws_region, style)
     target.bucket = string.from(name)
     let without = s3.open_lifecycle_reader(n, clock, clone(target), credentials(), None)
-    let with = s3.open_lifecycle_reader(n, clock, take target, credentials(),
-        Some(string.from(OWNER)))
+    let with = s3.open_lifecycle_reader(
+        n,
+        clock,
+        take target,
+        credentials(),
+        Some(string.from(OWNER)),
+    )
     match (without, with) {
         (Error(MissingOwner), Ok(_)) => "aws",
         (Ok(_), Error(UnexpectedOwner)) => "other",
@@ -498,7 +760,9 @@ fn endpoint_class(n: Net, clock: Clock, endpoint: String, name: String, aws_regi
 @test
 fn lifecycle_classifies_endpoints_by_the_aws_grammar(clock: Clock) -> Result[(), ()] {
     let (n, _port) = provide.net(bytes 65536)
-    let cases: List[(String, String, s3.Style, String)] = [
+    let cases: List[
+        (String, String, s3.Style, String),
+    ] = [
         ("https://s3.us-east-1.amazonaws.com", "us-east-1", Path, "aws"),
         ("https://s3.us-east-1.amazonaws.com", "us-east-1", Virtual, "aws"),
         ("https://s3.eu-west-1.amazonaws.com/", "eu-west-1", Virtual, "aws"),
@@ -519,7 +783,12 @@ fn lifecycle_classifies_endpoints_by_the_aws_grammar(clock: Clock) -> Result[(),
         ("https://s3.us-iso-east-1.c2s.ic.gov", "us-iso-east-1", Virtual, "aws"),
         ("https://s3-fips.us-iso-west-1.c2s.ic.gov", "us-iso-west-1", Path, "aws"),
         ("https://s3.us-isob-east-1.sc2s.sgov.gov", "us-isob-east-1", Path, "aws"),
-        ("https://s3-fips.dualstack.us-isob-east-1.sc2s.sgov.gov", "us-isob-east-1", Virtual, "aws"),
+        (
+            "https://s3-fips.dualstack.us-isob-east-1.sc2s.sgov.gov",
+            "us-isob-east-1",
+            Virtual,
+            "aws",
+        ),
         ("https://s3.eu-isoe-west-1.cloud.adc-e.uk", "eu-isoe-west-1", Path, "aws"),
         ("https://s3.us-isof-south-1.csp.hci.ic.gov", "us-isof-south-1", Virtual, "aws"),
         ("https://s3.amazonaws.com", "eu-west-1", Path, "refused"),
@@ -574,7 +843,9 @@ fn lifecycle_classifies_endpoints_by_the_aws_grammar(clock: Clock) -> Result[(),
 @test
 fn lifecycle_classifies_the_host_it_connects_to(clock: Clock) -> Result[(), ()] {
     let (n, _port) = provide.net(bytes 65536)
-    let cases: List[(String, String, String, s3.Style, String)] = [
+    let cases: List[
+        (String, String, String, s3.Style, String),
+    ] = [
         ("https://com", "s3.us-east-1.amazonaws", "us-east-1", Virtual, "refused"),
         ("https://com", "enrolled-bucket.s3.us-east-1.amazonaws", "us-east-1", Virtual, "refused"),
         ("https://cn", "s3.cn-north-1.amazonaws.com", "cn-north-1", Virtual, "refused"),

@@ -20,8 +20,8 @@ pub type Limits: send {
 // helper treats as a false condition, serving the whole object. A strong tag
 // is compared once the object's tag is known.
 fn wanted(req: std.http.Request) -> std.http_range.Want noalloc {
-    if std.http.method(req) != string.as_bytes("GET") || std.http.field_at(req,
-        string.as_bytes("range"), 1) != None {
+    if std.http.method(req) != string.as_bytes("GET")
+        || std.http.field_at(req, string.as_bytes("range"), 1) != None {
         return Whole
     }
     let Some(value) = std.http.field(req, string.as_bytes("range")) else {
@@ -70,8 +70,11 @@ fn copy_field(mut fields: List[(Bytes, Bytes)], upstream: std.http_client.Connec
     }
 }
 
-fn relay(part: s3.Part, take upstream: Box[std.http_client.Connection], limits: Limits) -> Result[
-    std.http.Outcome, std.http.HandlerError] {
+fn relay(
+    part: s3.Part,
+    take upstream: Box[std.http_client.Connection],
+    limits: Limits,
+) -> Result[std.http.Outcome, std.http.HandlerError] {
     let mut fields: List[(Bytes, Bytes)] = list.with_capacity(5)
     copy_field(mut fields, upstream, b"content-type")
     copy_field(mut fields, upstream, b"last-modified")
@@ -82,11 +85,19 @@ fn relay(part: s3.Part, take upstream: Box[std.http_client.Connection], limits: 
     }
     list.push(mut fields, (std.http.copy_bytes(b"accept-ranges"), std.http.copy_bytes(b"bytes")))
     if part.status == 206 {
-        list.push(mut fields, (b"content-range", std.http_range.content_range(part.size, Some((
-            part.first, part.end)))))
+        list.push(
+            mut fields,
+            (
+                b"content-range",
+                std.http_range.content_range(part.size, Some((part.first, part.end))),
+            ),
+        )
     }
-    let mut reply = std.http.response_relayed(part.status, box.unbox(take upstream),
-        limits.idle_ms)?
+    let mut reply = std.http.response_relayed(
+        part.status,
+        box.unbox(take upstream),
+        limits.idle_ms,
+    )?
     for (name, value) in fields {
         std.http.header(mut reply, std.http.copy_bytes(name), std.http.copy_bytes(value))?
     }
@@ -100,13 +111,19 @@ fn relay(part: s3.Part, take upstream: Box[std.http_client.Connection], limits: 
 /// object. A missing object is 404; a store that fails before its head is 504
 /// past `open_ms`, else 502. The reply owns the store's connection and takes
 /// its Content-Length (`http.response_relayed`).
-pub fn serve(req: std.http.Request, objects: s3.Opener, take access: Access, limits: Limits) ->
-    Result[std.http.Outcome, std.http.HandlerError] waits {
+pub fn serve(
+    req: std.http.Request,
+    objects: s3.Opener,
+    take access: Access,
+    limits: Limits,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     let Granted(take key) = take access else {
         return std.http.empty_reply(403, false)
     }
-    let deadline = order.min(std.http.handler_deadline(req),
-        s3.opener_deadline_ms(objects, limits.open_ms))
+    let deadline = order.min(
+        std.http.handler_deadline(req),
+        s3.opener_deadline_ms(objects, limits.open_ms),
+    )
     let mut want = wanted(req)
     loop {
         match s3.open(objects, key, want, deadline) {
@@ -125,8 +142,11 @@ pub fn serve(req: std.http.Request, objects: s3.Opener, take access: Access, lim
                 }
                 if current(req, meta.etag) {
                     let mut reply = std.http.response(416, list.new(), false)?
-                    std.http.header(mut reply, b"content-range",
-                        std.http_range.content_range(meta.size, None))?
+                    std.http.header(
+                        mut reply,
+                        b"content-range",
+                        std.http_range.content_range(meta.size, None),
+                    )?
                     return Ok(Reply(take reply))
                 }
             },

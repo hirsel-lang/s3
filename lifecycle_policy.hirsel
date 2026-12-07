@@ -69,8 +69,12 @@ fn schedule(values: Map[String, String], lower_days: u64) -> Result[Timing, Reas
             let Some((ymd, utc)) = string.split_once(date, "T") else {
                 return Error(MalformedPolicy)
             }
-            if (utc != "00:00:00Z" && utc != "00:00:00.000Z" && utc != "00:00:00+00:00" && utc !=
-                "00:00:00.000+00:00") {
+            if (
+                utc != "00:00:00Z"
+                    && utc != "00:00:00.000Z"
+                    && utc != "00:00:00+00:00"
+                    && utc != "00:00:00.000+00:00"
+            ) {
                 return Error(MalformedPolicy)
             }
             let Ok(_) = std.time.parse_date(ymd) else {
@@ -127,18 +131,24 @@ fn action(node: Element) -> Result[Action, Reason] {
         "AbortIncompleteMultipartUpload" => {
             let values = lifecycle_xml.fields(node, ["DaysAfterInitiation"])?
             Ok(AbortIncompleteMultipart(
-                days_after_initiation: days(required(values, "DaysAfterInitiation")?, 1)?))
+                days_after_initiation: days(required(values, "DaysAfterInitiation")?, 1)?,
+            ))
         },
         "Transition" => {
             let values = lifecycle_xml.fields(node, ["Days", "Date", "StorageClass"])?
             Ok(TransitionCurrent(schedule(values, 0)?, storage_class(values)?))
         },
         "NoncurrentVersionTransition" => {
-            let values = lifecycle_xml.fields(node, ["NoncurrentDays", "NewerNoncurrentVersions",
-                "StorageClass"])?
+            let values = lifecycle_xml.fields(
+                node,
+                ["NoncurrentDays", "NewerNoncurrentVersions", "StorageClass"],
+            )?
             let (age, newer) = noncurrent(values)?
-            Ok(TransitionNoncurrent(days: age, newer_versions: newer,
-                storage: storage_class(values)?))
+            Ok(TransitionNoncurrent(
+                days: age,
+                newer_versions: newer,
+                storage: storage_class(values)?,
+            ))
         },
         _ => Error(UnknownPolicyField),
     }
@@ -191,8 +201,9 @@ fn conjunction(node: Element) -> Result[Selector, Reason] {
             "ObjectSizeLessThan" if less == None => {
                 less = Some(size(part)?)
             },
-            "Prefix" | "ObjectSizeGreaterThan" | "ObjectSizeLessThan" => return Error(
-                MalformedPolicy),
+            "Prefix"
+                | "ObjectSizeGreaterThan"
+                | "ObjectSizeLessThan" => return Error(MalformedPolicy),
             _ => return Error(UnknownPolicyField),
         }
     }
@@ -201,10 +212,14 @@ fn conjunction(node: Element) -> Result[Selector, Reason] {
             return Error(MalformedPolicy)
         }
     }
-    Ok(Selector(prefix: match take prefix {
-        Some(take p) => take p,
-        None => "",
-    }, tagged: map.len(tags) != 0, sized: greater != None || less != None))
+    Ok(Selector(
+        prefix: match take prefix {
+            Some(take p) => take p,
+            None => "",
+        },
+        tagged: map.len(tags) != 0,
+        sized: greater != None || less != None,
+    ))
 }
 
 fn filter(node: Element) -> Result[Selector, Reason] {
@@ -239,7 +254,7 @@ fn valid_actions(actions: List[Action], tagged: bool, has_filter: bool) -> bool 
     for step in actions {
         match step {
             RemoveDeleteMarker(..) | AbortIncompleteMultipart(..) if tagged => return false,
-                ExpireNoncurrent(newer_versions: Some(_), ..)
+            ExpireNoncurrent(newer_versions: Some(_), ..)
                 | TransitionNoncurrent(newer_versions: Some(_), ..) if !has_filter => return false,
             _ => (),
         }
@@ -275,7 +290,11 @@ fn rule(node: Element) -> Result[(bool, Rule), Reason] {
                 }
             },
             "Prefix" if selector == None => {
-                selector = Some(Selector(prefix: literal_prefix(part)?, tagged: false, sized: false))
+                selector = Some(Selector(
+                    prefix: literal_prefix(part)?,
+                    tagged: false,
+                    sized: false,
+                ))
             },
             "Filter" if selector == None => {
                 selector = Some(filter(part)?)
@@ -327,8 +346,11 @@ pkg fn interpret(body: Bytes, protected: String) -> Result[List[Rule], Reason] {
             }
             map.insert(mut ids, clone(id), true)
         }
-        if enabled && (string.starts_with(protected, parsed.prefix) || string.starts_with(
-            parsed.prefix, protected)) {
+        if enabled
+            && (
+                string.starts_with(protected, parsed.prefix)
+                    || string.starts_with(parsed.prefix, protected)
+            ) {
             list.push(mut matches, take parsed)
         }
     }
@@ -343,8 +365,10 @@ pkg fn absence(body: Bytes, bucket: String, aws_region: String) -> Result[(), Re
     if root.name != "Error" {
         return Error(MalformedPolicy)
     }
-    let fields = lifecycle_xml.fields(root, ["Code", "Message", "RequestId", "HostId", "Resource",
-        "BucketName", "Region"])?
+    let fields = lifecycle_xml.fields(
+        root,
+        ["Code", "Message", "RequestId", "HostId", "Resource", "BucketName", "Region"],
+    )?
     if let Some(value) = map.get(fields, "BucketName") {
         if value != bucket {
             return Error(InvalidResponse)

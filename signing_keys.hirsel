@@ -1,5 +1,9 @@
-pkg fn derive_key(key: Secret, prefix: Bytes, data: Bytes, uses: String) -> Result[Secret,
-    SecretError] {
+pkg fn derive_key(
+    key: Secret,
+    prefix: Bytes,
+    data: Bytes,
+    uses: String,
+) -> Result[Secret, SecretError] {
     secret.derive_hmac_sha256(key, prefix, data, uses)
 }
 

@@ -67,8 +67,13 @@ fn parse(text: String) -> Option[(u64, Addr)] {
 /// None for a control call on another path. Otherwise applies a valid node
 /// change, appends the connections it severs to `out` and returns Some(true),
 /// or returns Some(false) with `out` unchanged for an invalid one.
-pub fn command(mut n: Nodes, mut out: List[u64], c: Call[NetOp], root: u64, path: u64) -> Option[
-    bool] {
+pub fn command(
+    mut n: Nodes,
+    mut out: List[u64],
+    c: Call[NetOp],
+    root: u64,
+    path: u64,
+) -> Option[bool] {
     if read_text(c, 1, path) != Some(string.from(NODE_PATH)) {
         return None
     }

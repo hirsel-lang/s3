@@ -1,7 +1,9 @@
 // White-box laws of the s3 client: they join module s3 to script the shared
 // reply queue, meter the caller, and fill a real lane inbox while a request is active.
-fn batch_test_client(clock: Clock, width: u64) -> (Requests, List[Receiver[LaneMessage]], Sender[
-    LaneEvent]) {
+fn batch_test_client(
+    clock: Clock,
+    width: u64,
+) -> (Requests, List[Receiver[LaneMessage]], Sender[LaneEvent]) {
     let mut lanes: List[Sender[LaneMessage]] = list.with_capacity(width)
     let mut inputs: List[Receiver[LaneMessage]] = list.with_capacity(width)
     let (tx, rx): (Sender[LaneEvent], Receiver[LaneEvent]) = channel.new(width + 1)
@@ -12,9 +14,22 @@ fn batch_test_client(clock: Clock, width: u64) -> (Requests, List[Receiver[LaneM
     }
     let bucket = Bucket(endpoint: "", aws_region: "", bucket: "batch", prefix: "", style: Path)
     let monitor = RequestMonitor(lanes: list.new(), renewal: None)
-    let requests = Requests(bucket: take bucket, simulated: true, proven: true, lanes: take lanes,
-        lane_bytes: 0, output: take rx, next: 0, serial: 20, random: provide.random(1),
-        entropy: list.new(), path: string.new(), clock, monitor: take monitor, linked: false)
+    let requests = Requests(
+        bucket: take bucket,
+        simulated: true,
+        proven: true,
+        lanes: take lanes,
+        lane_bytes: 0,
+        output: take rx,
+        next: 0,
+        serial: 20,
+        random: provide.random(1),
+        entropy: list.new(),
+        path: string.new(),
+        clock,
+        monitor: take monitor,
+        linked: false,
+    )
     (take requests, take inputs, take tx)
 }
 
@@ -66,17 +81,36 @@ fn batch_test_answer(job: Job, count: u64, faults: bool, download: bool) -> Resu
     Ok(Object(take meta))
 }
 
-fn batch_test_reply(output: Sender[LaneEvent], lane: u64, take request: Job, count: u64,
-    faults: bool, download: bool) -> bool waits {
+fn batch_test_reply(
+    output: Sender[LaneEvent],
+    lane: u64,
+    take request: Job,
+    count: u64,
+    faults: bool,
+    download: bool,
+) -> bool waits {
     let status = batch_test_answer(request, count, faults, download)
-    let Job(ticket, path: take path, data: take body, entries: take entries, op, lo, ..) =
-        take request
+    let Job(
+        ticket,
+        path: take path,
+        data: take body,
+        entries: take entries,
+        op,
+        lo,
+        ..,
+    ) = take request
     let mut data = take body
     if op == S3FetchRange {
         list.push(mut data, int.truncate(lo))
     }
-    let reply = Reply(lane, ticket, path: take path, result: take status, data: take data,
-        entries: take entries)
+    let reply = Reply(
+        lane,
+        ticket,
+        path: take path,
+        result: take status,
+        data: take data,
+        entries: take entries,
+    )
     match channel.send(output, Finished(take reply)) {
         Ok(()) => true,
         Error(_) => false,
@@ -85,8 +119,9 @@ fn batch_test_reply(output: Sender[LaneEvent], lane: u64, take request: Job, cou
 
 // Reply in reverse lane order in each wave. Inject the old ticket only once
 // the new request is pending, after the caller's initial queue drain.
-fn batch_test_peer(take setup: (List[Receiver[LaneMessage]], Sender[LaneEvent], u64, bool,
-    bool)) waits {
+fn batch_test_peer(
+    take setup: (List[Receiver[LaneMessage]], Sender[LaneEvent], u64, bool, bool),
+) waits {
     let (take inputs, take output, count, faults, download) = take setup
     let width = list.len(inputs)
     if download {
@@ -103,8 +138,14 @@ fn batch_test_peer(take setup: (List[Receiver[LaneMessage]], Sender[LaneEvent], 
             return
         }
         if i == 0 && faults {
-            let stale = Reply(lane, ticket: 19, path: string.new(), result: Error(TooLarge),
-                data: b"stale", entries: list.new())
+            let stale = Reply(
+                lane,
+                ticket: 19,
+                path: string.new(),
+                result: Error(TooLarge),
+                data: b"stale",
+                entries: list.new(),
+            )
             if let Error(_) = channel.send(output, Finished(take stale)) {
                 return
             }
@@ -121,28 +162,40 @@ fn batch_test_peer(take setup: (List[Receiver[LaneMessage]], Sender[LaneEvent], 
 }
 
 fn batch_test_ranges(count: u64, invalid: bool) -> List[GetRange] {
-    let mut ranges: List[GetRange] = list.with_capacity(count + int.widen(if invalid {
-        1u8
-    } else {
-        0u8
-    }))
+    let mut ranges: List[GetRange] = list.with_capacity(
+        count
+            + int.widen(
+                if invalid {
+                    1u8
+                } else {
+                    0u8
+                },
+            ),
+    )
     for i in 0u64 .. count {
         let mut b: Bytes = list.with_capacity(16)
         list.push(mut b, int.truncate(i))
-        list.push(mut ranges,
-            GetRange(key: "object", lo: i, hi: i + 1, buffer: take b, deadline: 100))
+        list.push(
+            mut ranges,
+            GetRange(key: "object", lo: i, hi: i + 1, buffer: take b, deadline: 100),
+        )
         if invalid && i == 0 {
             let mut rejected: Bytes = list.with_capacity(16)
             list.push(mut rejected, 255u8)
-            list.push(mut ranges,
-                GetRange(key: "object", lo: 9, hi: 8, buffer: take rejected, deadline: 100))
+            list.push(
+                mut ranges,
+                GetRange(key: "object", lo: 9, hi: 8, buffer: take rejected, deadline: 100),
+            )
         }
     }
     take ranges
 }
 
-fn batch_test_ranges_ok(rows: List[(Result[Meta, Error], Bytes)], count: u64, invalid: bool) ->
-    bool {
+fn batch_test_ranges_ok(
+    rows: List[(Result[Meta, Error], Bytes)],
+    count: u64,
+    invalid: bool,
+) -> bool {
     let mut index = 0u64
     let mut good = 0u64
     for row in rows {
@@ -158,19 +211,27 @@ fn batch_test_ranges_ok(rows: List[(Result[Meta, Error], Bytes)], count: u64, in
             let Ok(meta) = status else {
                 return false
             }
-            if meta.size != count || list.len(data) != 2 || list.capacity(data) != 16 || data[0] !=
-                int.truncate(good) || data[1] != int.truncate(good) {
+            if meta.size != count
+                || list.len(data) != 2
+                || list.capacity(data) != 16
+                || data[0] != int.truncate(good)
+                || data[1] != int.truncate(good) {
                 return false
             }
             good += 1
         }
         index += 1
     }
-    good == count && index == count + int.widen(if invalid {
-        1u8
-    } else {
-        0u8
-    })
+    good == count
+        && index
+            == count
+                + int.widen(
+                    if invalid {
+                        1u8
+                    } else {
+                        0u8
+                    },
+                )
 }
 
 fn batch_test_bodies(count: u64) -> List[Bytes] {
@@ -199,8 +260,14 @@ fn batch_test_bodies_ok(bodies: List[Bytes], count: u64) -> bool {
 fn batch_test_upload(count: u64) -> Upload {
     let mut receipts: List[PartReceipt] = list.with_capacity(count + 1)
     list.push(mut receipts, PartReceipt(size: 11, tag: batch_test_tag(65)))
-    Upload(path: "/batch/object", upload_id: "one/two+three", put_id: [0u8; 16], mode: Overwrite,
-        committed: 1, parts: take receipts)
+    Upload(
+        path: "/batch/object",
+        upload_id: "one/two+three",
+        put_id: [0u8; 16],
+        mode: Overwrite,
+        committed: 1,
+        parts: take receipts,
+    )
 }
 
 @test
@@ -211,8 +278,12 @@ fn ranges_reorder_skip_invalid_and_ignore_cancelled_tickets(tasks: Tasks) -> Res
 fn ranges_reorder_skip_invalid_and_ignore_cancelled_tickets_holds(tasks: Tasks) -> bool waits {
     let (clock, hand) = provide.clock(0, 0)
     let (take requests, take inputs, take output) = batch_test_client(clock, 8)
-    let peer = task.spawn(tasks, bytes 65536, (take inputs, take output, 16u64, true, false),
-        batch_test_peer)
+    let peer = task.spawn(
+        tasks,
+        bytes 65536,
+        (take inputs, take output, 16u64, true, false),
+        batch_test_peer,
+    )
     let mut c = attach(take requests, None)
     let zero = fetch_ranges(mut c, batch_test_ranges(1, false), 0)
     let rows = fetch_ranges(mut c, batch_test_ranges(16, true), 8)
@@ -222,8 +293,11 @@ fn ranges_reorder_skip_invalid_and_ignore_cancelled_tickets_holds(tasks: Tasks) 
     let Error(Precondition) = status else {
         return false
     }
-    list.len(zero) == 1 && list.len(data) == 1 && data[0] == 0u8 && list.capacity(data) == 16 &&
-        batch_test_ranges_ok(rows, 16, true)
+    list.len(zero) == 1
+        && list.len(data) == 1
+        && data[0] == 0u8
+        && list.capacity(data) == 16
+        && batch_test_ranges_ok(rows, 16, true)
 }
 
 @test
@@ -234,13 +308,18 @@ fn multipart_uses_first_input_error_and_reports_failed_abort(tasks: Tasks) -> Re
 fn multipart_uses_first_input_error_and_reports_failed_abort_holds(tasks: Tasks) -> bool waits {
     let (clock, hand) = provide.clock(0, 0)
     let (take requests, take inputs, take output) = batch_test_client(clock, 8)
-    let peer = task.spawn(tasks, bytes 65536, (take inputs, take output, 16u64, true, false),
-        batch_test_peer)
+    let peer = task.spawn(
+        tasks,
+        bytes 65536,
+        (take inputs, take output, 16u64, true, false),
+        batch_test_peer,
+    )
     let mut c = attach(take requests, None)
     let mut u = batch_test_upload(16)
     let (status, take bodies) = parts(mut c, mut u, batch_test_bodies(16), 100)
-    let rolled_back = list.len(u.parts) == 1 && u.parts[0].size == 11 && u.parts[0].tag ==
-        batch_test_tag(65)
+    let rolled_back = list.len(u.parts) == 1
+        && u.parts[0].size == 11
+        && u.parts[0].tag == batch_test_tag(65)
     let cleanup = abort(mut c, take u, 100)
     let _ = take c
     result.unwrap(task.join(take peer))
@@ -258,8 +337,12 @@ fn multipart_download_keeps_sparse_buffers_and_first_error(tasks: Tasks) -> Resu
 fn multipart_download_keeps_sparse_buffers_and_first_error_holds(tasks: Tasks) -> bool waits {
     let (clock, hand) = provide.clock(0, 0)
     let (take requests, take inputs, take output) = batch_test_client(clock, 8)
-    let peer = task.spawn(tasks, bytes 65536, (take inputs, take output, 8u64, false, true),
-        batch_test_peer)
+    let peer = task.spawn(
+        tasks,
+        bytes 65536,
+        (take inputs, take output, 8u64, false, true),
+        batch_test_peer,
+    )
     let mut supplied: List[Bytes] = list.with_capacity(10)
     list.push(mut supplied, list.with_capacity(1))
     list.push(mut supplied, b"full")
@@ -274,8 +357,10 @@ fn multipart_download_keeps_sparse_buffers_and_first_error_holds(tasks: Tasks) -
     let Error(NotFound) = status else {
         return false
     }
-    if list.len(back) != 10 || back[1] != b"full" || list.len(back[9]) != 0 || list.capacity(
-        back[9]) != 32 {
+    if list.len(back) != 10
+        || back[1] != b"full"
+        || list.len(back[9]) != 0
+        || list.capacity(back[9]) != 32 {
         return false
     }
     for i in 0u64 .. 8 {
@@ -295,10 +380,12 @@ fn batch_test_ranges_bound(take input: (Requests, List[GetRange], u64, u64)) -> 
     let (take requests, take ranges, room, width) = take input
     let mut c = attach(take requests, None)
     let count = list.len(ranges)
-    result.unwrap(bound bytes room {
-        let rows = fetch_ranges(mut c, take ranges, width)
-        batch_test_ranges_ok(rows, count, false)
-    })
+    result.unwrap(
+        bound bytes room {
+            let rows = fetch_ranges(mut c, take ranges, width)
+            batch_test_ranges_ok(rows, count, false)
+        },
+    )
 }
 
 fn batch_test_parts_bound(take input: (Requests, Upload, List[Bytes], u64)) -> bool waits {
@@ -306,32 +393,52 @@ fn batch_test_parts_bound(take input: (Requests, Upload, List[Bytes], u64)) -> b
     let mut c = attach(take requests, None)
     let mut u = take handle
     let count = list.len(bodies)
-    result.unwrap(bound bytes room {
-        let (status, take back) = parts(mut c, mut u, take bodies, 100)
-        let mut receipts_ok = list.len(u.parts) == count + 1
-        for i in 0u64 .. count {
-            receipts_ok = receipts_ok && u.parts[i + 1].size == 1 && u.parts[i + 1].tag ==
-                batch_test_tag(int.truncate(i + 1))
-        }
-        let Ok(()) = status else {
-            return false
-        }
-        receipts_ok && batch_test_bodies_ok(back, count)
-    })
+    result.unwrap(
+        bound bytes room {
+            let (status, take back) = parts(mut c, mut u, take bodies, 100)
+            let mut receipts_ok = list.len(u.parts) == count + 1
+            for i in 0u64 .. count {
+                receipts_ok = receipts_ok
+                    && u.parts[i + 1].size == 1
+                    && u.parts[i + 1].tag == batch_test_tag(int.truncate(i + 1))
+            }
+            let Ok(()) = status else {
+                return false
+            }
+            receipts_ok && batch_test_bodies_ok(back, count)
+        },
+    )
 }
 
-fn batch_test_trial(tasks: Tasks, width: u64, count: u64, multipart: bool, room: u64) ->
-    bool waits {
+fn batch_test_trial(
+    tasks: Tasks,
+    width: u64,
+    count: u64,
+    multipart: bool,
+    room: u64,
+) -> bool waits {
     let (clock, hand) = provide.clock(0, 0)
     let (take requests, take inputs, take output) = batch_test_client(clock, width)
-    let peer = task.spawn(tasks, bytes 65536, (take inputs, take output, count, false, false),
-        batch_test_peer)
+    let peer = task.spawn(
+        tasks,
+        bytes 65536,
+        (take inputs, take output, count, false, false),
+        batch_test_peer,
+    )
     let caller = if multipart {
-        task.spawn(tasks, bytes 1048576, (take requests, batch_test_upload(count),
-            batch_test_bodies(count), room), batch_test_parts_bound)
+        task.spawn(
+            tasks,
+            bytes 1048576,
+            (take requests, batch_test_upload(count), batch_test_bodies(count), room),
+            batch_test_parts_bound,
+        )
     } else {
-        task.spawn(tasks, bytes 1048576, (take requests, batch_test_ranges(count, false), room,
-            width), batch_test_ranges_bound)
+        task.spawn(
+            tasks,
+            bytes 1048576,
+            (take requests, batch_test_ranges(count, false), room, width),
+            batch_test_ranges_bound,
+        )
     }
     let verdict = task.join(take caller)
     result.unwrap(task.join(take peer))
@@ -358,8 +465,8 @@ fn batch_test_output_rows(count: u64) -> u64 {
 fn batch_test_scratch_bound(tasks: Tasks, width: u64) -> bool waits {
     let room = 128 * width
     for count in [8u64, 32u64, 128u64] {
-        if !batch_test_trial(tasks, width, count, false, batch_test_output_rows(count) + room) ||
-            !batch_test_trial(tasks, width, count, true, room) {
+        if !batch_test_trial(tasks, width, count, false, batch_test_output_rows(count) + room)
+            || !batch_test_trial(tasks, width, count, true, room) {
             return false
         }
     }
@@ -412,8 +519,9 @@ fn opener_dispatch_scratch_is_lane_bounded_holds(tasks: Tasks) -> bool waits {
             let o = opener(c)
             let peer = task.spawn(tasks, bytes 65536, (take inputs, count), opener_batch_peer)
             let scratch = option.unwrap(charge.seq(bytes[(RangeReply, u64)], width))
-            let room = batch_test_output_rows(count) + scratch + width * (ISOLATED_REPLY_BYTES +
-                128)
+            let room = batch_test_output_rows(count)
+                + scratch
+                + width * (ISOLATED_REPLY_BYTES + 128)
             let ranges = batch_test_ranges(count, false)
             let checked = bound bytes room {
                 let rows = read_ranges(o, take ranges, width)
@@ -457,18 +565,36 @@ fn opener_ask_deadline(tasks: Tasks) -> Result[(), ()] waits {
 
 fn opener_ask_deadline_holds(n: Net, c: Clock, tasks: Tasks) -> bool waits {
     let access = "AKIAIOSFODNN7EXAMPLE"
-    let root = result.unwrap(secret.seal(
-        string.into_bytes(string.from("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")), "kdf"))
+    let root = result
+        .unwrap(secret.seal(
+        string.into_bytes(string.from("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")),
+        "kdf",
+    ))
     let (take input, addr) = result.unwrap(host.listen(n, net.localhost(0), 8))
     let mut listener = take input
     let mut url = string.from("http://127.0.0.1:")
     string.push_u64(mut url, int.widen(addr.port))
-    let bucket = Bucket(endpoint: take url, aws_region: "us-east-1", bucket: "bucket", prefix: "",
-        style: Path)
+    let bucket = Bucket(
+        endpoint: take url,
+        aws_region: "us-east-1",
+        bucket: "bucket",
+        prefix: "",
+        style: Path,
+    )
     let credentials = cred.from_secret(clone(access), secret.share(root), "")
-    let c1 = result.unwrap(start(n, tasks, take bucket, take credentials, None, System, c,
-        provide.random(7), LaneConfig(requested_lanes: 1, lane_bytes: 1048576), host.mono_ns(c) +
-        1000000000))
+    let c1 = result
+        .unwrap(start(
+        n,
+        tasks,
+        take bucket,
+        take credentials,
+        None,
+        System,
+        c,
+        provide.random(7),
+        LaneConfig(requested_lanes: 1, lane_bytes: 1048576),
+        host.mono_ns(c) + 1000000000,
+    ))
     let o = opener(c1)
     let lane = view o.lanes[0]
     let slow_deadline = opener_deadline_ms(o, 1000)
@@ -477,8 +603,12 @@ fn opener_ask_deadline_holds(n: Net, c: Clock, tasks: Tasks) -> bool waits {
     let (take socket, _) = result.unwrap(host.accept(mut listener, At(c, slow_deadline)))
     // The slow request owns the lane. Put a HEAD in the first slot and let
     // open take the second, where it should expire waiting for its reply.
-    let queued = new_job(S3Head, request_path(o.bucket, "key", false), list.new(),
-        opener_deadline_ms(o, 25))
+    let queued = new_job(
+        S3Head,
+        request_path(o.bucket, "key", false),
+        list.new(),
+        opener_deadline_ms(o, 25),
+    )
     let queued_reply = result.unwrap(issue_with_reply(lane, take queued))
     assert(deadline_test_open(o, c))
     if let Error(Full(_)) = channel.try_send(lane, Reap) {} else {
@@ -494,10 +624,20 @@ fn opener_ask_deadline_holds(n: Net, c: Clock, tasks: Tasks) -> bool waits {
     let _ = result.unwrap(channel.receive(slow_reply))
     let _ = take socket
     let _ = result.unwrap(channel.receive(queued_reply))
-    let service = sim.Loopback(bucket: "bucket", access_key: take access, aws_region: "us-east-1",
-        root: take root, exists_status: 412, max_body: 65536)
-    let peer = task.spawn(tasks, bytes 4194304, (take listener, take service, c),
-        deadline_test_peer)
+    let service = sim.Loopback(
+        bucket: "bucket",
+        access_key: take access,
+        aws_region: "us-east-1",
+        root: take root,
+        exists_status: 412,
+        max_body: 65536,
+    )
+    let peer = task.spawn(
+        tasks,
+        bytes 4194304,
+        (take listener, take service, c),
+        deadline_test_peer,
+    )
     let live = stat(o, "key", opener_deadline_ms(o, 1000))
     let monitor = request_monitor(c1)
     let heads = request_counts(monitor, ObjectRequest(S3Head))
@@ -537,63 +677,101 @@ fn location_setting_aws_forms_and_malformed() -> Result[(), ()] {
 }
 
 fn location_setting_aws_forms_and_malformed_holds() -> bool {
-    let Ok(r1) = xml_reply.location_setting(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<LocationConstraint xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"/>") else {
+    let Ok(
+        r1,
+    ) = xml_reply.location_setting(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<LocationConstraint xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"/>",
+    ) else {
         return false
     }
-    let Ok(r2) = xml_reply.location_setting(
-        "<LocationConstraint xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"/>") else {
+    let Ok(
+        r2,
+    ) = xml_reply.location_setting(
+        "<LocationConstraint xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"/>",
+    ) else {
         return false
     }
-    let Ok(r3) = xml_reply.location_setting(
-        "<LocationConstraint xmlns='http://s3.amazonaws.com/doc/2006-03-01/' />") else {
+    let Ok(
+        r3,
+    ) = xml_reply.location_setting(
+        "<LocationConstraint xmlns='http://s3.amazonaws.com/doc/2006-03-01/' />",
+    ) else {
         return false
     }
     let Ok(r4) = xml_reply.location_setting("<LocationConstraint/>") else {
         return false
     }
-    let Ok(r5) = xml_reply.location_setting(
-        "<LocationConstraint xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"></LocationConstraint>") else {
+    let Ok(
+        r5,
+    ) = xml_reply.location_setting(
+        "<LocationConstraint xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"></LocationConstraint>",
+    ) else {
         return false
     }
     let Ok(r6) = xml_reply.location_setting("<LocationConstraint></LocationConstraint>") else {
         return false
     }
-    let Ok(r7) = xml_reply.location_setting(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<LocationConstraint xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">eu-west-1</LocationConstraint>") else {
+    let Ok(
+        r7,
+    ) = xml_reply.location_setting(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<LocationConstraint xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">eu-west-1</LocationConstraint>",
+    ) else {
         return false
     }
-    let Ok(r8) = xml_reply.location_setting(
-        "<s3:LocationConstraint xmlns:s3=\"http://s3.amazonaws.com/doc/2006-03-01/\"/>") else {
+    let Ok(
+        r8,
+    ) = xml_reply.location_setting(
+        "<s3:LocationConstraint xmlns:s3=\"http://s3.amazonaws.com/doc/2006-03-01/\"/>",
+    ) else {
         return false
     }
-    let Ok(r9) = xml_reply.location_setting(
-        "<s3:LocationConstraint xmlns:s3=\"http://s3.amazonaws.com/doc/2006-03-01/\">ap-southeast-2</s3:LocationConstraint>") else {
+    let Ok(
+        r9,
+    ) = xml_reply.location_setting(
+        "<s3:LocationConstraint xmlns:s3=\"http://s3.amazonaws.com/doc/2006-03-01/\">ap-southeast-2</s3:LocationConstraint>",
+    ) else {
         return false
     }
-    let Ok(r10) = xml_reply.location_setting(
-        "<LocationConstraint note=\"a>b\">us-west-2</LocationConstraint>") else {
+    let Ok(
+        r10,
+    ) = xml_reply.location_setting(
+        "<LocationConstraint note=\"a>b\">us-west-2</LocationConstraint>",
+    ) else {
         return false
     }
-    if r1 != "" || r2 != "" || r3 != "" || r4 != "" || r5 != "" || r6 != "" || r7 != "eu-west-1" ||
-        r8 != "" || r9 != "ap-southeast-2" || r10 != "us-west-2" {
+    if r1 != ""
+        || r2 != ""
+        || r3 != ""
+        || r4 != ""
+        || r5 != ""
+        || r6 != ""
+        || r7 != "eu-west-1"
+        || r8 != ""
+        || r9 != "ap-southeast-2"
+        || r10 != "us-west-2" {
         return false
     }
     let mut bad: List[String] = list.new()
     list.push(mut bad, string.from(""))
     list.push(mut bad, string.from("<Other>us-west-2</Other>"))
     list.push(mut bad, string.from("<LocationConstraintExtra>us-west-2</LocationConstraintExtra>"))
-    list.push(mut bad,
-        string.from("<LocationConstraint xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\""))
+    list.push(
+        mut bad,
+        string.from("<LocationConstraint xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\""),
+    )
     list.push(mut bad, string.from("<LocationConstraint /"))
     list.push(mut bad, string.from("<LocationConstraint / >"))
     list.push(mut bad, string.from("<LocationConstraint>us-west-2"))
     list.push(mut bad, string.from("<LocationConstraint>us-west-2</LocationConstraint"))
     list.push(mut bad, string.from("<s3:LocationConstraint>us-west-2</LocationConstraint>"))
-    list.push(mut bad,
-        string.from("<LocationConstraintxmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"/>"))
-    list.push(mut bad,
-        string.from("<LocationConstraint xmlns=\"unclosed>us-west-2</LocationConstraint>"))
+    list.push(
+        mut bad,
+        string.from("<LocationConstraintxmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"/>"),
+    )
+    list.push(
+        mut bad,
+        string.from("<LocationConstraint xmlns=\"unclosed>us-west-2</LocationConstraint>"),
+    )
     list.push(mut bad, string.from("<LocationConstraint>us-&bogus;</LocationConstraint>"))
     list.push(mut bad, string.from("<LocationConstraint>us-<east</LocationConstraint>"))
     for sample in bad {
@@ -613,8 +791,8 @@ fn xml_field_and_parsers_handle_attributes_self_closing_and_namespaces() -> Resu
 }
 
 fn xml_field_and_parsers_holds() -> bool {
-    if xml_reply.xml_field("<Key encoding=\"url\" note=\"a>b\">alpha/beta</Key>", "Key") != Some(
-        "alpha/beta") {
+    if xml_reply.xml_field("<Key encoding=\"url\" note=\"a>b\">alpha/beta</Key>", "Key")
+        != Some("alpha/beta") {
         return false
     }
     if xml_reply.xml_field("<NextKeyMarker/>", "NextKeyMarker") != Some("") {
@@ -622,12 +800,16 @@ fn xml_field_and_parsers_holds() -> bool {
     }
     if xml_reply.xml_field(
         "<s3:NextKeyMarker xmlns:s3=\"http://s3.amazonaws.com/doc/2006-03-01/\" />",
-        "NextKeyMarker") != Some("") {
+        "NextKeyMarker",
+    )
+        != Some("") {
         return false
     }
     if xml_reply.xml_field(
         "<s3:UploadId xmlns:s3=\"http://s3.amazonaws.com/doc/2006-03-01/\">up-42</s3:UploadId >",
-        "UploadId") != Some("up-42") {
+        "UploadId",
+    )
+        != Some("up-42") {
         return false
     }
     if xml_reply.xml_field("<KeyExtra>no</KeyExtra>", "Key") != None {
@@ -643,9 +825,13 @@ fn xml_field_and_parsers_holds() -> bool {
         return false
     }
     let mut scratch = string.new()
-    let Ok(entry) = parse_listing_fields(
+    let Ok(
+        entry,
+    ) = parse_listing_fields(
         "<s3:Key attr=\"1\">p/obj&amp;1</s3:Key><s3:Size unit=\"b\">42</s3:Size><s3:ETag type=\"md5\">&quot;abcd&quot;</s3:ETag>",
-        "p/", mut scratch) else {
+        "p/",
+        mut scratch,
+    ) else {
         return false
     }
     let mut got_key = string.new()
@@ -653,14 +839,20 @@ fn xml_field_and_parsers_holds() -> bool {
     if got_key != "obj&1" || entry.size != 42 {
         return false
     }
-    let Error(Fatal(Malformed)) = parse_listing_fields(
-        "<s3:Key>p/a</Key><Size>1</Size><ETag>&quot;a&quot;</ETag>", "p/", mut scratch) else {
+    let Error(
+        Fatal(Malformed),
+    ) = parse_listing_fields(
+        "<s3:Key>p/a</Key><Size>1</Size><ETag>&quot;a&quot;</ETag>",
+        "p/",
+        mut scratch,
+    ) else {
         return false
     }
     let pending_xml =
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><s3:ListMultipartUploadsResult xmlns:s3=\"http://s3.amazonaws.com/doc/2006-03-01/\"><s3:IsTruncated attr=\"1\">false</s3:IsTruncated><s3:NextKeyMarker/><s3:NextUploadIdMarker/><s3:Upload id=\"1\"><s3:Key>p/up1</s3:Key><s3:UploadId>id-1</s3:UploadId></s3:Upload></s3:ListMultipartUploadsResult>"
-    let Received(Pending(keys, ids, more, cursor)) = parse_pending(string.as_bytes(pending_xml),
-        "p/") else {
+    let Received(
+        Pending(keys, ids, more, cursor),
+    ) = parse_pending(string.as_bytes(pending_xml), "p/") else {
         return false
     }
     let None = cursor else {
@@ -669,9 +861,14 @@ fn xml_field_and_parsers_holds() -> bool {
     if more || list.len(keys) != 1 || keys[0] != "up1" || list.len(ids) != 1 || ids[0] != "id-1" {
         return false
     }
-    let Invalid(Fatal(Malformed)) = parse_pending(string.as_bytes(
-        "<ListMultipartUploadsResult><IsTruncated>false</IsTruncated><Upload/></ListMultipartUploadsResult>"),
-        "") else {
+    let Invalid(
+        Fatal(Malformed),
+    ) = parse_pending(
+        string.as_bytes(
+            "<ListMultipartUploadsResult><IsTruncated>false</IsTruncated><Upload/></ListMultipartUploadsResult>",
+        ),
+        "",
+    ) else {
         return false
     }
     true

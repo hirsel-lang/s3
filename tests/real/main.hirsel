@@ -92,8 +92,11 @@ fn created_line(mut r: Run, step: String, result: Result[s3.Created, s3.Error]) 
     line(mut r, step, outcome)
 }
 
-fn conditional_line(mut r: Run, step: String, result: Result[s3.Conditional, s3.Error]) -> Option[
-    s3.ETag] {
+fn conditional_line(
+    mut r: Run,
+    step: String,
+    result: Result[s3.Conditional, s3.Error],
+) -> Option[s3.ETag] {
     let mut outcome = string.new()
     let mut tag: Option[s3.ETag] = None
     match result {
@@ -315,11 +318,25 @@ fn number(a: Args, i: u64) -> u64 {
 /// Arguments: case, endpoint, region, bucket, access key id, lanes, then the
 /// case's own. The secret key is the `root` grant and the CA bundle is
 /// `ca.pem` in the input directory.
-pub fn main(n: Net, c: Clock, tasks: Tasks, random: Random, root: Secret, a: Args, inputs: Dir,
-    outputs: Dir, out: Stdout) -> Result[(), Exit] waits {
+pub fn main(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    random: Random,
+    root: Secret,
+    a: Args,
+    inputs: Dir,
+    outputs: Dir,
+    out: Stdout,
+) -> Result[(), Exit] waits {
     let case_name = arg(a, 0)
-    let config = s3.Bucket(endpoint: arg(a, 1), aws_region: arg(a, 2), bucket: arg(a, 3),
-        prefix: string.new(), style: Path)
+    let config = s3.Bucket(
+        endpoint: arg(a, 1),
+        aws_region: arg(a, 2),
+        bucket: arg(a, 3),
+        prefix: string.new(),
+        style: Path,
+    )
     let mut roots: Bytes = list.new()
     if let Error(_) = std.file.read_bounded(inputs, mut roots, "ca.pem", 65536) {
         return Error(Exit(status: 2))
@@ -327,8 +344,18 @@ pub fn main(n: Net, c: Clock, tasks: Tasks, random: Random, root: Secret, a: Arg
     let credentials = cred.from_secret(arg(a, 4), secret.share(root), string.new())
     let lanes = s3.LaneConfig(requested_lanes: number(a, 5), lane_bytes: 4194304)
     let deadline = clock.deadline_after_ms(host.mono_ns(c), 60000)
-    let client = match s3.start(n, tasks, take config, take credentials, None, Roots(take roots), c,
-        random, lanes, deadline) {
+    let client = match s3.start(
+        n,
+        tasks,
+        take config,
+        take credentials,
+        None,
+        Roots(take roots),
+        c,
+        random,
+        lanes,
+        deadline,
+    ) {
         Ok(take opened) => take opened,
         Error(e) => {
             let mut text = string.from("start ")

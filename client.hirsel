@@ -226,21 +226,45 @@ fn fixed_text(text: String, capacity: u64) -> Result[String, Error] {
     Ok(take out)
 }
 
-fn shared_site(take server: Endpoint, bucket: Bucket, take access_key_id: String,
-    take session_token: String) -> Result[Arc[Site], Error] {
-    let Endpoint(name: take name, authority: take authority, port, secure, proven: loopback,
-        roots: take roots) = take server
-    let fixed = Endpoint(name: fixed_text(name, NAME_BYTES)?,
-        authority: fixed_text(authority, AUTHORITY_BYTES)?, port, secure, proven: loopback,
-        roots: take roots)
-    Ok(arc.new(Site(server: take fixed, region_name: fixed_text(bucket.aws_region, REGION_BYTES)?,
+fn shared_site(
+    take server: Endpoint,
+    bucket: Bucket,
+    take access_key_id: String,
+    take session_token: String,
+) -> Result[Arc[Site], Error] {
+    let Endpoint(
+        name: take name,
+        authority: take authority,
+        port,
+        secure,
+        proven: loopback,
+        roots: take roots,
+    ) = take server
+    let fixed = Endpoint(
+        name: fixed_text(name, NAME_BYTES)?,
+        authority: fixed_text(authority, AUTHORITY_BYTES)?,
+        port,
+        secure,
+        proven: loopback,
+        roots: take roots,
+    )
+    Ok(arc
+        .new(Site(
+        server: take fixed,
+        region_name: fixed_text(bucket.aws_region, REGION_BYTES)?,
         bucket_path: fixed_text(request_path(bucket, "", true), BUCKET_PATH_BYTES)?,
-        access_key_id: take access_key_id, session_token: take session_token)))
+        access_key_id: take access_key_id,
+        session_token: take session_token,
+    )))
 }
 
 fn site_credentials(site: Arc[Site], take root: Secret, expires_ns: u64) -> cred.Credentials {
-    cred.Credentials(access_key_id: clone(site.access_key_id), secret: take root,
-        session_token: clone(site.session_token), expires_ns)
+    cred.Credentials(
+        access_key_id: clone(site.access_key_id),
+        secret: take root,
+        session_token: clone(site.session_token),
+        expires_ns,
+    )
 }
 
 fn loopback_v4(host: String) -> bool noalloc {
@@ -291,15 +315,21 @@ pkg fn endpoint(bucket: Bucket, take trust: Trust) -> Result[Endpoint, Error] {
     let Some(Name(host)) = parsed.host else {
         return Error(Fatal(Malformed))
     }
-    if parsed.userinfo != None || parsed.query != None || parsed.fragment != None ||
-        (parsed.path.end != parsed.path.start && string.slice(bucket.endpoint, parsed.path.start,
-        parsed.path.end) != "/") || bucket.bucket == "" {
+    if parsed.userinfo != None
+        || parsed.query != None
+        || parsed.fragment != None
+        || (
+            parsed.path.end != parsed.path.start
+                && string.slice(bucket.endpoint, parsed.path.start, parsed.path.end) != "/"
+        )
+        || bucket.bucket == "" {
         return Error(Fatal(Malformed))
     }
     // A plain-http path-style endpoint at an IPv4 loopback literal is the
     // loopback simulator (STORE §12.2): every answer must carry its proof.
-    let loopback = !secure && bucket.style == Path && loopback_v4(
-        string.from(string.slice(bucket.endpoint, host.start, host.end)))
+    let loopback = !secure
+        && bucket.style == Path
+        && loopback_v4(string.from(string.slice(bucket.endpoint, host.start, host.end)))
     let mut name = string.from("")
     if bucket.style == Virtual {
         string.push(mut name, bucket.bucket)
@@ -323,8 +353,14 @@ pkg fn endpoint(bucket: Bucket, take trust: Trust) -> Result[Endpoint, Error] {
         System => None,
         Roots(take certs) => Some(take certs),
     }
-    Ok(Endpoint(name: take name, authority: take authority, port, secure, proven: loopback,
-        roots: take roots))
+    Ok(Endpoint(
+        name: take name,
+        authority: take authority,
+        port,
+        secure,
+        proven: loopback,
+        roots: take roots,
+    ))
 }
 
 type Job: send {
@@ -422,9 +458,13 @@ fn wire_buffers() -> WireBuffers {
         }
         list.push(mut values, list.with_capacity(capacity))
     }
-    WireBuffers(values: take values, headers: list.with_capacity(FIELD_COUNT),
-        signing: list.with_capacity(16384), target: string.with_capacity(8192),
-        range_text: string.with_capacity(64))
+    WireBuffers(
+        values: take values,
+        headers: list.with_capacity(FIELD_COUNT),
+        signing: list.with_capacity(16384),
+        target: string.with_capacity(8192),
+        range_text: string.with_capacity(64),
+    )
 }
 
 fn value_buffer(mut slots: List[Bytes], index: u64) -> Bytes {
@@ -434,12 +474,18 @@ fn value_buffer(mut slots: List[Bytes], index: u64) -> Bytes {
 }
 
 fn set_header(mut headers: List[std.http_client.Header], index: u64, take value: Bytes) {
-    list.push(mut headers,
-        std.http_client.Header(name: wire_request.field_name(index), value: Public(take value)))
+    list.push(
+        mut headers,
+        std.http_client.Header(name: wire_request.field_name(index), value: Public(take value)),
+    )
 }
 
-fn copy_header(mut headers: List[std.http_client.Header], mut slots: List[Bytes], index: u64,
-    from: Bytes) {
+fn copy_header(
+    mut headers: List[std.http_client.Header],
+    mut slots: List[Bytes],
+    index: u64,
+    from: Bytes,
+) {
     let mut out = value_buffer(mut slots, index)
     list.append(mut out, from)
     set_header(mut headers, index, take out)
@@ -473,9 +519,21 @@ fn reclaim_request(mut w: WireBuffers, take req: std.http_client.Request) noallo
     reclaim_headers(mut w, take sent)
 }
 
-fn signed_request(mut job: Job, op: Operation, server: Endpoint, keys: aws_sigv4.SigningKeys,
-    access_key: String, token: String, clock: Clock, skew: i64, crc: Option[u32], from: u64,
-    to: u64, tag: ETag, mut w: WireBuffers) -> Result[std.http_client.Request, Error] {
+fn signed_request(
+    mut job: Job,
+    op: Operation,
+    server: Endpoint,
+    keys: aws_sigv4.SigningKeys,
+    access_key: String,
+    token: String,
+    clock: Clock,
+    skew: i64,
+    crc: Option[u32],
+    from: u64,
+    to: u64,
+    tag: ETag,
+    mut w: WireBuffers,
+) -> Result[std.http_client.Request, Error] {
     let now = host.wall_ms(clock)
     let timestamp = if skew < 0 {
         now - order.min(now, int.narrow(int.abs(skew)))
@@ -544,9 +602,13 @@ fn signed_request(mut job: Job, op: Operation, server: Endpoint, keys: aws_sigv4
     if op == S3Upload || op == S3Put || op == S3PutConditional {
         if let Some(id) = job.id {
             let mut field = value_buffer(mut w.values, ID_FIELD)
-            std.hex.append_from(mut field, 16, scoped fn(i: u64) -> u8 {
-                id[i]
-            })
+            std.hex.append_from(
+                mut field,
+                16,
+                scoped fn(i: u64) -> u8 {
+                    id[i]
+                },
+            )
             set_header(mut headers, ID_FIELD, take field)
         }
     }
@@ -559,17 +621,33 @@ fn signed_request(mut job: Job, op: Operation, server: Endpoint, keys: aws_sigv4
     } else {
         replace(mut job.query, string.new())
     }
-    let signed = aws_sigv4.Request(method: wire_request.method(op), uri: take uri_path,
-        query: take query, headers: take headers, payload: if !server.secure && valid_crc {
-        Plaintext
-    } else {
-        Tls
-    })
+    let signed = aws_sigv4.Request(
+        method: wire_request.method(op),
+        uri: take uri_path,
+        query: take query,
+        headers: take headers,
+        payload: if !server.secure && valid_crc {
+            Plaintext
+        } else {
+            Tls
+        },
+    )
     let mut authorization = value_buffer(mut w.values, AUTH_FIELD)
-    let authorized = aws_sigv4.authorize(keys, mut authorization, mut w.signing, now, timestamp,
-        access_key, signed)
-    let aws_sigv4.Request(headers: take signed_fields, uri: take restored_path,
-        query: take restored_query, ..) = take signed
+    let authorized = aws_sigv4.authorize(
+        keys,
+        mut authorization,
+        mut w.signing,
+        now,
+        timestamp,
+        access_key,
+        signed,
+    )
+    let aws_sigv4.Request(
+        headers: take signed_fields,
+        uri: take restored_path,
+        query: take restored_query,
+        ..,
+    ) = take signed
     job.path = take restored_path
     if op != S3Head {
         job.query = take restored_query
@@ -590,12 +668,18 @@ fn signed_request(mut job: Job, op: Operation, server: Endpoint, keys: aws_sigv4
     let host = list.remove(mut actual_fields, 0)
     reclaim_header(mut w.values, take host)
     set_header(mut actual_fields, AUTH_FIELD, take authorization)
-    Ok(std.http_client.Request(method: wire_request.method(op), target: take target,
-        headers: take actual_fields, body: Fixed(if wire_request.uploads_body(op) {
-        body_length(job)
-    } else {
-        0
-    })))
+    Ok(std.http_client.Request(
+        method: wire_request.method(op),
+        target: take target,
+        headers: take actual_fields,
+        body: Fixed(
+            if wire_request.uploads_body(op) {
+                body_length(job)
+            } else {
+                0
+            },
+        ),
+    ))
 }
 
 type Failure: send {
@@ -620,8 +704,13 @@ fn failure(phase: Phase, e: std.http_client.Error) -> Exchange noalloc {
         NoSpace => Invalid(Fatal(take reason)),
         UnsupportedSwitch => Invalid(Fatal(take reason)),
         TooLarge => Invalid(TooLarge),
-        _ => Refused(
-            Failure(phase, reason: take reason, status: 0, code: list.new(), server_time: None)),
+        _ => Refused(Failure(
+            phase,
+            reason: take reason,
+            status: 0,
+            code: list.new(),
+            server_time: None,
+        )),
     }
 }
 
@@ -699,8 +788,11 @@ fn receive_failure(e: std.http_client.Error) -> Exchange noalloc {
     failure(ResponseBody, e)
 }
 
-pkg fn collect(mut c: std.http_client.Connection, mut into: Bytes, mut overflow: Bytes) -> Result[
-    (), std.http_client.Error] waits {
+pkg fn collect(
+    mut c: std.http_client.Connection,
+    mut into: Bytes,
+    mut overflow: Bytes,
+) -> Result[(), std.http_client.Error] waits {
     list.clear(mut overflow)
     loop {
         if list.len(into) == list.capacity(into) {
@@ -718,8 +810,14 @@ pkg fn collect(mut c: std.http_client.Connection, mut into: Bytes, mut overflow:
 
 // Reads a relayed body into chunks of `into`'s capacity and hands each full
 // one to the link server, keeping the total within `room`.
-fn relay_collect(mut c: std.http_client.Connection, mut into: Bytes, mut progress: ReadProgress,
-    events: Sender[LaneEvent], room: u64, mut overflow: Bytes) -> Result[(), Exchange] waits {
+fn relay_collect(
+    mut c: std.http_client.Connection,
+    mut into: Bytes,
+    mut progress: ReadProgress,
+    events: Sender[LaneEvent],
+    room: u64,
+    mut overflow: Bytes,
+) -> Result[(), Exchange] waits {
     list.clear(mut overflow)
     let chunk = list.capacity(into)
     loop {
@@ -747,8 +845,15 @@ fn relay_collect(mut c: std.http_client.Connection, mut into: Bytes, mut progres
     }
 }
 
-fn listing(mut c: std.http_client.Connection, prefix: String, limit: u32, mut entries: List[Entry],
-    mut buffer: Bytes, mut probe: Bytes, mut scratch: ListScratch) -> Exchange waits {
+fn listing(
+    mut c: std.http_client.Connection,
+    prefix: String,
+    limit: u32,
+    mut entries: List[Entry],
+    mut buffer: Bytes,
+    mut probe: Bytes,
+    mut scratch: ListScratch,
+) -> Exchange waits {
     list.clear(mut buffer)
     let original = list.len(entries)
     let mut truncated: Option[bool] = None
@@ -787,8 +892,8 @@ fn listing(mut c: std.http_client.Connection, prefix: String, limit: u32, mut en
             },
             Close(name_start, name_end, local_start, tag_end) => {
                 if list.slice(buffer, local_start, name_end) == b"ListBucketResult" {
-                    if list.len(root_qname) != 0 && list.slice(buffer, name_start, name_end) !=
-                        root_qname {
+                    if list.len(root_qname) != 0
+                        && list.slice(buffer, name_start, name_end) != root_qname {
                         return Invalid(Fatal(Malformed))
                     }
                     closed = true
@@ -798,8 +903,12 @@ fn listing(mut c: std.http_client.Connection, prefix: String, limit: u32, mut en
             Open(name_start, name_end, local_start, tag_end, self_closing) => {
                 let (entry, page, is_root, embedded_error) = {
                     let local = list.slice(buffer, local_start, name_end)
-                    (local == b"Contents", local == b"IsTruncated", local == b"ListBucketResult",
-                        local == b"Error")
+                    (
+                        local == b"Contents",
+                        local == b"IsTruncated",
+                        local == b"ListBucketResult",
+                        local == b"Error",
+                    )
                 }
                 if embedded_error && !closed {
                     if let Error(e) = collect(mut c, mut buffer, mut probe) {
@@ -814,8 +923,11 @@ fn listing(mut c: std.http_client.Connection, prefix: String, limit: u32, mut en
                     if self_closing {
                         return Invalid(Fatal(Malformed))
                     }
-                    let close_result = xml_reply.find_close_tag(buffer, tag_end,
-                        list.slice(buffer, name_start, name_end))
+                    let close_result = xml_reply.find_close_tag(
+                        buffer,
+                        tag_end,
+                        list.slice(buffer, name_start, name_end),
+                    )
                     let Closed(body_end, close_end) = close_result else {
                         if let MalformedClose = close_result {
                             return Invalid(Fatal(Malformed))
@@ -903,8 +1015,13 @@ fn parse_pending(body: Bytes, prefix: String) -> Exchange {
                     return Invalid(Fatal(Malformed))
                 }
                 let entry = string.slice(text, body_start, body_end)
-                let (Some(raw_key), Some(raw_id)) = (xml_reply.xml_field(entry, "Key"),
-                    xml_reply.xml_field(entry, "UploadId")) else {
+                let (
+                    Some(raw_key),
+                    Some(raw_id),
+                ) = (
+                    xml_reply.xml_field(entry, "Key"),
+                    xml_reply.xml_field(entry, "UploadId"),
+                ) else {
                     return Invalid(Fatal(Malformed))
                 }
                 let mut key = string.new()
@@ -914,8 +1031,10 @@ fn parse_pending(body: Bytes, prefix: String) -> Exchange {
                 if !string.starts_with(key, prefix) {
                     return Invalid(Fatal(Malformed))
                 }
-                list.push(mut keys,
-                    string.from(string.slice(key, string.byte_len(prefix), string.byte_len(key))))
+                list.push(
+                    mut keys,
+                    string.from(string.slice(key, string.byte_len(prefix), string.byte_len(key))),
+                )
                 let mut id = string.new()
                 if let Error(take e) = xml_reply.decode_xml(mut id, raw_id) {
                     return Invalid(take e)
@@ -925,13 +1044,22 @@ fn parse_pending(body: Bytes, prefix: String) -> Exchange {
             },
         }
     }
-    let cursor: Option[UploadCursor] = match (xml_reply.xml_field(text, "NextKeyMarker"),
-        xml_reply.xml_field(text, "NextUploadIdMarker")) {
+    let cursor: Option[
+        UploadCursor,
+    ] = match (
+        xml_reply.xml_field(text, "NextKeyMarker"),
+        xml_reply.xml_field(text, "NextUploadIdMarker"),
+    ) {
         (Some(raw_key), Some(raw_id)) if more => {
             let mut key = string.new()
             let mut id = string.new()
-            let (Ok(_), Ok(_)) = (xml_reply.decode_xml(mut key, raw_key), xml_reply.decode_xml(
-                mut id, raw_id)) else {
+            let (
+                Ok(_),
+                Ok(_),
+            ) = (
+                xml_reply.decode_xml(mut key, raw_key),
+                xml_reply.decode_xml(mut id, raw_id),
+            ) else {
                 return Invalid(Fatal(Malformed))
             }
             if !string.starts_with(key, prefix) || id == "" {
@@ -961,14 +1089,24 @@ fn status_failure(status: u16, body: Bytes) -> Failure {
             }
         }
     }
-    Failure(phase: ResponseHead, reason: Status(status, clone(code)), status, code: take code,
-        server_time)
+    Failure(
+        phase: ResponseHead,
+        reason: Status(status, clone(code)),
+        status,
+        code: take code,
+        server_time,
+    )
 }
 
 fn bad_success(op: Operation) -> Exchange noalloc {
     if op == S3PutConditional || op == S3PutIf || op == S3Complete || op == S3CompleteConditional {
-        return Refused(Failure(phase: ResponseBody, reason: Malformed, status: 0, code: list.new(),
-            server_time: None))
+        return Refused(Failure(
+            phase: ResponseBody,
+            reason: Malformed,
+            status: 0,
+            code: list.new(),
+            server_time: None,
+        ))
     }
     Invalid(Fatal(Malformed))
 }
@@ -989,9 +1127,17 @@ type ReadProgress: send {
     relayed: u64
 }
 
-fn receive_object(mut c: std.http_client.Connection, mut into: Bytes, mut progress: ReadProgress,
-    status: u16, lo: u64, hi: u64, mut probe: Bytes, relay: Option[Sender[LaneEvent]],
-    room: u64) -> Exchange waits {
+fn receive_object(
+    mut c: std.http_client.Connection,
+    mut into: Bytes,
+    mut progress: ReadProgress,
+    status: u16,
+    lo: u64,
+    hi: u64,
+    mut probe: Bytes,
+    relay: Option[Sender[LaneEvent]],
+    room: u64,
+) -> Exchange waits {
     let (found, expected) = {
         let head = std.http_client.head(c)
         if status == 206 {
@@ -1050,8 +1196,9 @@ fn receive_object(mut c: std.http_client.Connection, mut into: Bytes, mut progre
         }
     }
     if let Some(events) = relay {
-        if let Error(take issue) = relay_collect(mut c, mut into, mut progress, events, room,
-            mut probe) {
+        if let Error(
+            take issue,
+        ) = relay_collect(mut c, mut into, mut progress, events, room, mut probe) {
             return take issue
         }
     } else {
@@ -1075,8 +1222,11 @@ fn receive_object(mut c: std.http_client.Connection, mut into: Bytes, mut progre
 // An opened 2xx head (std.http_range): a 206 must carry the Content-Range
 // that `http_range.range_span(want, size)` gives at the object size it names, and a Content-Length,
 // if any, of that span; a 200 is the whole object and needs its length.
-fn open_part(head: std.http_client.ResponseHead, want: std.http_range.Want, status: u16) ->
-    Exchange noalloc {
+fn open_part(
+    head: std.http_client.ResponseHead,
+    want: std.http_range.Want,
+    status: u16,
+) -> Exchange noalloc {
     let tag = match wire_request.header(head, "etag") {
         Some(value) => match wire_request.etag(value) {
             Ok(found) => found,
@@ -1123,9 +1273,19 @@ fn bucket_answer(status: u16, body: Bytes) -> bool {
     status == 404
 }
 
-fn receive_control(mut c: std.http_client.Connection, octets: u64, put: Option[Inline[u8, 16]],
-    op: Operation, status: u16, prefix: String, list_limit: u32, mut entries: List[Entry],
-    mut buffer: Bytes, mut probe: Bytes, mut scratch: ListScratch) -> Exchange waits {
+fn receive_control(
+    mut c: std.http_client.Connection,
+    octets: u64,
+    put: Option[Inline[u8, 16]],
+    op: Operation,
+    status: u16,
+    prefix: String,
+    list_limit: u32,
+    mut entries: List[Entry],
+    mut buffer: Bytes,
+    mut probe: Bytes,
+    mut scratch: ListScratch,
+) -> Exchange waits {
     if op == S3ListObjects && status == 200 {
         return listing(mut c, prefix, list_limit, mut entries, mut buffer, mut probe, mut scratch)
     }
@@ -1136,8 +1296,8 @@ fn receive_control(mut c: std.http_client.Connection, octets: u64, put: Option[I
     if op == S3FetchChanged && status == 304 {
         return Received(NotModified)
     }
-    if (op == S3GetBucketVersioning || op == S3GetBucketLifecycle) && bucket_answer(status,
-        buffer) {
+    if (op == S3GetBucketVersioning || op == S3GetBucketLifecycle)
+        && bucket_answer(status, buffer) {
         return Received(BucketDocument(status, clone(buffer)))
     }
     if status < 200 || status >= 300 || xml_reply.has_element(buffer, b"Error") {
@@ -1169,11 +1329,14 @@ fn receive_control(mut c: std.http_client.Connection, octets: u64, put: Option[I
         }
     }
     let head = std.http_client.head(c)
-    let mut info = match wire_request.read_meta(head, if op == S3Head {
-        size_or(std.http_client.advertised_length(head), 0)
-    } else {
-        octets
-    }) {
+    let mut info = match wire_request.read_meta(
+        head,
+        if op == S3Head {
+            size_or(std.http_client.advertised_length(head), 0)
+        } else {
+            octets
+        },
+    ) {
         Ok(take value) => take value,
         Error(take e) => {
             if op == S3PutIf {
@@ -1293,19 +1456,38 @@ fn update_peers(mut peers: List[Peer], ips: List[Ip]) {
     for i in 0u64 .. list.len(peers) {
         peers[i].listed = list.contains(ips, peers[i].ip)
     }
-    list.retain(mut peers, fn(p: Peer) -> bool {
-        p.listed || p.open != 0
-    })
+    list.retain(
+        mut peers,
+        fn(p: Peer) -> bool {
+            p.listed || p.open != 0
+        },
+    )
     for ip in ips {
         if peer_index(peers, ip) == None {
-            list.push(mut peers, Peer(ip, listed: true, open: 0, blocked: 0, health: Untried,
-                count: 0, next: 0, rates: [0; 9]))
+            list.push(
+                mut peers,
+                Peer(
+                    ip,
+                    listed: true,
+                    open: 0,
+                    blocked: 0,
+                    health: Untried,
+                    count: 0,
+                    next: 0,
+                    rates: [0; 9],
+                ),
+            )
         }
     }
 }
 
-fn resolve_peers(n: Net, c: Clock, name: String, deadline: u64, mut peers: List[Peer]) -> Result[(),
-    NetError] waits {
+fn resolve_peers(
+    n: Net,
+    c: Clock,
+    name: String,
+    deadline: u64,
+    mut peers: List[Peer],
+) -> Result[(), NetError] waits {
     let ips = resolve_ips(n, c, name, deadline)?
     update_peers(mut peers, ips)
     Ok(())
@@ -1323,8 +1505,14 @@ fn dns_loop(take dns: Dns) waits {
     loop {
         host.sleep_until(dns.clock, next)
         let now = host.mono_ns(dns.clock)
-        if let Ok(take ips) = resolve_ips(dns.network, dns.clock, dns.name,
-            int.saturating_add(now, DNS_RESOLVE_SLICE_NS)) {
+        if let Ok(
+            take ips,
+        ) = resolve_ips(
+            dns.network,
+            dns.clock,
+            dns.name,
+            int.saturating_add(now, DNS_RESOLVE_SLICE_NS),
+        ) {
             if let Error(_) = channel.send(dns.output, Resolved(take ips)) {
                 return
             }
@@ -1396,8 +1584,13 @@ fn available(peer: Peer, now: u64, tried: List[Ip]) -> bool noalloc {
     peer.listed && peer.blocked <= now && !list.contains(tried, peer.ip)
 }
 
-fn preferred(peers: List[Peer], i: u64, now: u64, tried: List[Ip], failed_families: u8) ->
-    bool noalloc {
+fn preferred(
+    peers: List[Peer],
+    i: u64,
+    now: u64,
+    tried: List[Ip],
+    failed_families: u8,
+) -> bool noalloc {
     if !available(peers[i], now, tried) {
         return false
     }
@@ -1450,8 +1643,12 @@ fn acquire(mut pool: Pool, tried: List[Ip]) -> Option[Addr] noalloc {
 
 fn pool_loop(take setup: Pool) waits {
     let mut pool = take setup
-    let dns = Dns(network: pool.network, clock: pool.clock, name: clone(pool.site.server.name),
-        output: channel.sender(pool.timer_tx))
+    let dns = Dns(
+        network: pool.network,
+        clock: pool.clock,
+        name: clone(pool.site.server.name),
+        output: channel.sender(pool.timer_tx),
+    )
     let resolver = task.spawn(pool.tasks, bytes DNS_BYTES, take dns, dns_loop)
     while let Ok(take message) = channel.receive(pool.input) {
         match take message {
@@ -1470,8 +1667,11 @@ fn pool_loop(take setup: Pool) waits {
                     pool.peers[i].open -= 1
                     if blocked {
                         pool.peers[i].health = ConnectFailed
-                        pool.peers[i].blocked = int.saturating_add(host.mono_ns(pool.clock),
-                            PEER_COOLDOWN_NS)
+                        pool.peers[i]
+                            .blocked = int.saturating_add(
+                            host.mono_ns(pool.clock),
+                            PEER_COOLDOWN_NS,
+                        )
                     }
                     if pool.peers[i].open == 0 && !pool.peers[i].listed {
                         let _ = list.remove(mut pool.peers, i)
@@ -1488,8 +1688,13 @@ fn pool_loop(take setup: Pool) waits {
                         pool.peers[i].next = (at + 1) % 9
                         pool.peers[i].count = order.min(9, pool.peers[i].count + 1)
                     }
-                    rotate = !preferred(pool.peers, i, now, list.new(),
-                        failing_families(pool.peers))
+                    rotate = !preferred(
+                        pool.peers,
+                        i,
+                        now,
+                        list.new(),
+                        failing_families(pool.peers),
+                    )
                 }
                 let _ = channel.try_send(pool.replies[lane], Rotate(rotate))
             },
@@ -1502,16 +1707,23 @@ fn pool_loop(take setup: Pool) waits {
 // A relayed client's lane also pins its pool lane for at most `u64`
 // nanoseconds of wait (`Hold`) and releases it (`Unhold`); a direct lane
 // refuses the first and ignores the second.
-type LaneMessage: send = Work(Job, Option[Sender[LaneEvent]]) | Reap | Hold(u64, Sender[Result[(),
-    Error]]) | Unhold
+type LaneMessage: send =
+    Work(Job, Option[Sender[LaneEvent]])
+    | Reap
+    | Hold(u64, Sender[Result[(), Error]])
+    | Unhold
 
 // Ordinary calls share the channel `start` paid for. A call takes only the reply
 // with its ticket (unique per client) or its lane's failure; a cancelled call's
 // reply is discarded by later calls.
 // A relayed job also asks its link server for body bytes and hands it read
 // ones, and before each retry asks whether its link is still open (`Again`).
-type LaneEvent: send = Finished(Reply) | LaneFailed(u64) | Pull(PutRead) | Chunk(Bytes) | Again(
-    Sender[bool])
+type LaneEvent: send =
+    Finished(Reply)
+    | LaneFailed(u64)
+    | Pull(PutRead)
+    | Chunk(Bytes)
+    | Again(Sender[bool])
 
 resource type LaneOutput: send {
     lane: u64,
@@ -1528,11 +1740,19 @@ type AuthState: send {
     day: u64
 }
 
-fn auth_state(c: Clock, region_name: String, take set: cred.Credentials) -> Result[AuthState,
-    aws_sigv4.Error] {
+fn auth_state(
+    c: Clock,
+    region_name: String,
+    take set: cred.Credentials,
+) -> Result[AuthState, aws_sigv4.Error] {
     let key = secret.share(set.secret)
-    let signer = aws_sigv4.open(host.wall_ms(c), take key, string.from(region_name), "s3",
-        signing_keys.key_ops())?
+    let signer = aws_sigv4.open(
+        host.wall_ms(c),
+        take key,
+        string.from(region_name),
+        "s3",
+        signing_keys.key_ops(),
+    )?
     Ok(AuthState(credentials: take set, signer: take signer, day: host.wall_ms(c) / 86400000))
 }
 
@@ -1544,13 +1764,20 @@ fn has_source(source: Option[Cred]) -> bool noalloc {
 }
 
 fn share_credentials(value: cred.Credentials) -> cred.Credentials {
-    cred.Credentials(access_key_id: clone(value.access_key_id), secret: secret.share(value.secret),
-        session_token: clone(value.session_token), expires_ns: value.expires_ns)
+    cred.Credentials(
+        access_key_id: clone(value.access_key_id),
+        secret: secret.share(value.secret),
+        session_token: clone(value.session_token),
+        expires_ns: value.expires_ns,
+    )
 }
 
 fn share_auth(state: AuthState) -> AuthState {
-    AuthState(credentials: share_credentials(state.credentials),
-        signer: aws_sigv4.share_signer(state.signer), day: state.day)
+    AuthState(
+        credentials: share_credentials(state.credentials),
+        signer: aws_sigv4.share_signer(state.signer),
+        day: state.day,
+    )
 }
 
 type Restore: send {
@@ -1565,18 +1792,40 @@ type Restore: send {
     report: Latest[RequestCounts]
 }
 
-fn validate_credentials(mut wire: WireBuffers, mut counts: RequestCounts, n: Net, server: Endpoint,
-    c: Clock, pool: Sender[PoolMessage], lease: Receiver[PoolReply], index: u64, path: String,
-    proposed: AuthState, deadline: u64) -> Result[(), std.rotate.ProofError] waits {
+fn validate_credentials(
+    mut wire: WireBuffers,
+    mut counts: RequestCounts,
+    n: Net,
+    server: Endpoint,
+    c: Clock,
+    pool: Sender[PoolMessage],
+    lease: Receiver[PoolReply],
+    index: u64,
+    path: String,
+    proposed: AuthState,
+    deadline: u64,
+) -> Result[(), std.rotate.ProofError] waits {
     counts.jobs = int.saturating_add(counts.jobs, 1)
     if host.mono_ns(c) >= deadline {
         return Error(TimedOut)
     }
     let mut probe = new_job(S3Head, string.from(path), list.new(), deadline)
     let keys = aws_sigv4.share_keys(proposed.signer)
-    let request = match signed_request(mut probe, S3Head, server, keys,
-        proposed.credentials.access_key_id, proposed.credentials.session_token, c, 0, None, 0,
-        MAX_U64, wire_request.empty_tag(), mut wire) {
+    let request = match signed_request(
+        mut probe,
+        S3Head,
+        server,
+        keys,
+        proposed.credentials.access_key_id,
+        proposed.credentials.session_token,
+        c,
+        0,
+        None,
+        0,
+        MAX_U64,
+        wire_request.empty_tag(),
+        mut wire,
+    ) {
         Ok(take req) => take req,
         Error(_) => return Error(Refused(string.from("cannot sign the bucket HEAD"))),
     }
@@ -1605,17 +1854,34 @@ fn validate_credentials(mut wire: WireBuffers, mut counts: RequestCounts, n: Net
 }
 
 // TLS-10's proof of use for bucket credentials: a signed bucket HEAD answered 2xx.
-fn validate(mut checker: Restore, proposed: AuthState, deadline: u64) -> Result[(),
-    std.rotate.ProofError] waits {
-    let valid = validate_credentials(mut checker.wire, mut checker.counts, checker.network,
-        checker.site.server, checker.clock, checker.pool, checker.lease, checker.index,
-        checker.site.bucket_path, proposed, deadline)
+fn validate(
+    mut checker: Restore,
+    proposed: AuthState,
+    deadline: u64,
+) -> Result[(), std.rotate.ProofError] waits {
+    let valid = validate_credentials(
+        mut checker.wire,
+        mut checker.counts,
+        checker.network,
+        checker.site.server,
+        checker.clock,
+        checker.pool,
+        checker.lease,
+        checker.index,
+        checker.site.bucket_path,
+        proposed,
+        deadline,
+    )
     latest.publish(checker.report, arc.new(checker.counts))
     valid
 }
 
-fn adopt(mut checker: Restore, mut active: AuthState, take offered: cred.Credentials,
-    deadline: u64) -> bool waits {
+fn adopt(
+    mut checker: Restore,
+    mut active: AuthState,
+    take offered: cred.Credentials,
+    deadline: u64,
+) -> bool waits {
     let Ok(candidate) = auth_state(checker.clock, checker.site.region_name, take offered) else {
         return false
     }
@@ -1657,18 +1923,42 @@ type RenewalStart: send {
 }
 
 fn renewal_start(take setup: RenewalStart) waits {
-    let RenewalStart(source, policy, clock, network, site: take site, secret: take root,
-        expires_ns, pool: take pool, lease: take lease, index, report: take report,
-        updates: take updates) = take setup
+    let RenewalStart(
+        source,
+        policy,
+        clock,
+        network,
+        site: take site,
+        secret: take root,
+        expires_ns,
+        pool: take pool,
+        lease: take lease,
+        index,
+        report: take report,
+        updates: take updates,
+    ) = take setup
     let set = site_credentials(site, take root, expires_ns)
     let Ok(take current) = auth_state(clock, site.region_name, take set) else {
         return
     }
-    let validator = Restore(clock, network, site: take site, pool: take pool, lease: take lease,
-        index, wire: wire_buffers(), counts: wire_request.EMPTY_REQUEST_COUNTS,
-        report: take report)
-    renewal_loop(Renewal(source, policy, validator: take validator, current: take current,
-        updates: take updates))
+    let validator = Restore(
+        clock,
+        network,
+        site: take site,
+        pool: take pool,
+        lease: take lease,
+        index,
+        wire: wire_buffers(),
+        counts: wire_request.EMPTY_REQUEST_COUNTS,
+        report: take report,
+    )
+    renewal_loop(Renewal(
+        source,
+        policy,
+        validator: take validator,
+        current: take current,
+        updates: take updates,
+    ))
 }
 
 fn renewal_loop(take input: Renewal) waits {
@@ -1697,8 +1987,10 @@ fn renewal_loop(take input: Renewal) waits {
         }
         if updated {
             backoff = policy.retry_ms
-            next = order.max(cred.refresh_wall_ms(sync.current.credentials.expires_ns, policy),
-                int.saturating_add(host.wall_ms(c), backoff))
+            next = order.max(
+                cred.refresh_wall_ms(sync.current.credentials.expires_ns, policy),
+                int.saturating_add(host.wall_ms(c), backoff),
+            )
         } else {
             let (wake, delay) = cred.refresh_retry(host.wall_ms(c), expiry, backoff, policy)
             next = wake
@@ -1717,16 +2009,26 @@ fn renew_lane(mut lane: Lane, deadline: u64) -> Result[(), CredentialRefreshErro
     let now_ns = int.saturating_mul(host.wall_ms(lane.clock), 1000000u64)
     let i = wire_request.request_index(ValidateCredentials)
     let proof = scoped fn(proposed: AuthState) -> Result[(), std.rotate.ProofError] waits {
-        validate_credentials(mut lane.wire, mut lane.counts.rows[i], lane.network,
-            lane.site.server, lane.clock, lane.pool, lane.lease, lane.index, lane.site.bucket_path,
-            proposed, deadline)
+        validate_credentials(
+            mut lane.wire,
+            mut lane.counts.rows[i],
+            lane.network,
+            lane.site.server,
+            lane.clock,
+            lane.pool,
+            lane.lease,
+            lane.index,
+            lane.site.bucket_path,
+            proposed,
+            deadline,
+        )
     }
-    let admitted = std.rotate.admit(take candidate, proof, expires_ns,
-        now_ns) ?=> |take e| match take e {
-        Expired => ReplacementExpired,
-        Unproven(Refused(take message)) => ProofRefused(take message),
-        Unproven(TimedOut) => ProofTimedOut,
-    }
+    let admitted = std.rotate.admit(take candidate, proof, expires_ns, now_ns)
+        ?=> |take e| match take e {
+            Expired => ReplacementExpired,
+            Unproven(Refused(take message)) => ProofRefused(take message),
+            Unproven(TimedOut) => ProofTimedOut,
+        }
     lane.auth = take admitted
     Ok(())
 }
@@ -1772,8 +2074,13 @@ type Lane: send {
     report: Latest[LaneCounts]
 }
 
-pkg fn connect_to(n: Net, server: Endpoint, address: Addr, clock: Clock, end: u64) -> Result[
-    std.http_client.Connection, std.http_client.Error] waits {
+pkg fn connect_to(
+    n: Net,
+    server: Endpoint,
+    address: Addr,
+    clock: Clock,
+    end: u64,
+) -> Result[std.http_client.Connection, std.http_client.Error] waits {
     if server.secure {
         let trust: Trust = match server.roots {
             Some(cert) => Roots(copy_bytes(cert)),
@@ -1785,8 +2092,15 @@ pkg fn connect_to(n: Net, server: Endpoint, address: Addr, clock: Clock, end: u6
     }
 }
 
-fn connect_pool(n: Net, server: Endpoint, clock: Clock, pool: Sender[PoolMessage], lease: Receiver[
-    PoolReply], index: u64, end: u64) -> Result[Held, Reason] waits {
+fn connect_pool(
+    n: Net,
+    server: Endpoint,
+    clock: Clock,
+    pool: Sender[PoolMessage],
+    lease: Receiver[PoolReply],
+    index: u64,
+    end: u64,
+) -> Result[Held, Reason] waits {
     // No request has been sent. Try each available address once before charging a retry.
     let mut tried: List[Ip] = list.new()
     let mut last: Reason = Net(Reset)
@@ -1831,24 +2145,43 @@ fn release(mut lane: Lane) waits noalloc {
     }
 }
 
-fn exchange(mut lane: Lane, mut job: Job, op: Operation, mut progress: ReadProgress, crc: Option[
-    u32], kind: RequestKind, retrying: bool) -> Exchange waits {
+fn exchange(
+    mut lane: Lane,
+    mut job: Job,
+    op: Operation,
+    mut progress: ReadProgress,
+    crc: Option[u32],
+    kind: RequestKind,
+    retrying: bool,
+) -> Exchange waits {
     let mut seen = wire_request.AttemptObservation(started: false, answered: false)
     let result = exchange_once(mut lane, mut job, op, mut progress, crc, mut seen)
     let successful = match result {
         Received(_) => true,
         _ => false,
     }
-    wire_request.count_attempt(mut lane.counts.rows[wire_request.request_index(kind)], seen,
-        retrying, successful)
+    wire_request.count_attempt(
+        mut lane.counts.rows[wire_request.request_index(kind)],
+        seen,
+        retrying,
+        successful,
+    )
     take result
 }
 
-fn exchange_once(mut lane: Lane, mut job: Job, op: Operation, mut progress: ReadProgress,
-    crc: Option[u32], mut seen: AttemptObservation) -> Exchange waits {
+fn exchange_once(
+    mut lane: Lane,
+    mut job: Job,
+    op: Operation,
+    mut progress: ReadProgress,
+    crc: Option[u32],
+    mut seen: AttemptObservation,
+) -> Exchange waits {
     let at = host.mono_ns(lane.clock)
-    let idle_limit = if op == S3PutConditional || op == S3PutIf || op == S3Complete || op ==
-        S3CompleteConditional {
+    let idle_limit = if op == S3PutConditional
+        || op == S3PutIf
+        || op == S3Complete
+        || op == S3CompleteConditional {
         CONDITIONAL_IDLE_NS
     } else {
         IDLE_NS
@@ -1864,11 +2197,25 @@ fn exchange_once(mut lane: Lane, mut job: Job, op: Operation, mut progress: Read
     let mut h = match take current {
         Some(take held) => take held,
         None => {
-            match connect_pool(lane.network, lane.site.server, lane.clock, lane.pool, lane.lease,
-                lane.index, job.deadline) {
+            match connect_pool(
+                lane.network,
+                lane.site.server,
+                lane.clock,
+                lane.pool,
+                lane.lease,
+                lane.index,
+                job.deadline,
+            ) {
                 Ok(take held) => take held,
-                Error(take reason) => return Refused(Failure(phase: BeforeRequest,
-                    reason: take reason, status: 0, code: list.new(), server_time: None)),
+                Error(
+                    take reason,
+                ) => return Refused(Failure(
+                    phase: BeforeRequest,
+                    reason: take reason,
+                    status: 0,
+                    code: list.new(),
+                    server_time: None,
+                )),
             }
         },
     }
@@ -1880,15 +2227,40 @@ fn exchange_once(mut lane: Lane, mut job: Job, op: Operation, mut progress: Read
     let sent_size = body_length(job)
     let keys = aws_sigv4.share_keys(lane.auth.signer)
     let expected_tag = progress.tag
-    let req = signed_request(mut job, op, lane.site.server, keys, lane.auth.credentials.access_key_id,
-        lane.auth.credentials.session_token, lane.clock, lane.skew, crc, from, to, expected_tag,
-        mut lane.wire)
+    let req = signed_request(
+        mut job,
+        op,
+        lane.site.server,
+        keys,
+        lane.auth.credentials.access_key_id,
+        lane.auth.credentials.session_token,
+        lane.clock,
+        lane.skew,
+        crc,
+        from,
+        to,
+        expected_tag,
+        mut lane.wire,
+    )
     let result = match take req {
         Error(take e) => Invalid(take e),
         Ok(take wire) => {
-            let response = transact(mut h.connection, wire, lane.proof, lane.site.server.secure,
-                lane.clock, mut job, op, mut progress, from, to, mut lane.control, mut lane.probe,
-                mut lane.list_parsing, mut seen)
+            let response = transact(
+                mut h.connection,
+                wire,
+                lane.proof,
+                lane.site.server.secure,
+                lane.clock,
+                mut job,
+                op,
+                mut progress,
+                from,
+                to,
+                mut lane.control,
+                mut lane.probe,
+                mut lane.list_parsing,
+                mut seen,
+            )
             reclaim_request(mut lane.wire, take wire)
             take response
         },
@@ -1932,8 +2304,11 @@ fn exchange_once(mut lane: Lane, mut job: Job, op: Operation, mut progress: Read
     take result
 }
 
-fn proven_answer(head: std.http_client.ResponseHead, wire: std.http_client.Request, key: Secret) ->
-    bool {
+fn proven_answer(
+    head: std.http_client.ResponseHead,
+    wire: std.http_client.Request,
+    key: Secret,
+) -> bool {
     let Some(text) = wire_request.header(head, sim.PROOF_FIELD) else {
         return false
     }
@@ -1969,8 +2344,13 @@ fn proven_answer(head: std.http_client.ResponseHead, wire: std.http_client.Reque
 }
 
 // A relayed job's body is pulled through its link server, not `source.reads`.
-fn pull_body(source: PutSource, relay: Option[Sender[LaneEvent]], offset: u64, length: u64,
-    deadline: Until) -> Result[Bytes, Exchange] waits {
+fn pull_body(
+    source: PutSource,
+    relay: Option[Sender[LaneEvent]],
+    offset: u64,
+    length: u64,
+    deadline: Until,
+) -> Result[Bytes, Exchange] waits {
     let (to, from): (Sender[Result[Bytes, ()]], Receiver[Result[Bytes, ()]]) = channel.new(1)
     let read = PutRead(offset, length, reply: take to)
     let asked = match relay {
@@ -1994,8 +2374,12 @@ fn pull_body(source: PutSource, relay: Option[Sender[LaneEvent]], offset: u64, l
     }
 }
 
-fn verify_source_end(source: PutSource, relay: Option[Sender[LaneEvent]], actual_crc: u32,
-    deadline: Until) -> Result[(), Exchange] waits {
+fn verify_source_end(
+    source: PutSource,
+    relay: Option[Sender[LaneEvent]],
+    actual_crc: u32,
+    deadline: Until,
+) -> Result[(), Exchange] waits {
     let end = pull_body(source, relay, source.length, 1, deadline)?
     if list.len(end) != 0 {
         return Error(Invalid(Fatal(Source(Overlong))))
@@ -2006,13 +2390,22 @@ fn verify_source_end(source: PutSource, relay: Option[Sender[LaneEvent]], actual
     Ok(())
 }
 
-fn write_source(mut c: std.http_client.Connection, source: PutSource,
-    relay: Option[Sender[LaneEvent]], deadline: Until) -> Result[(), Exchange] waits {
+fn write_source(
+    mut c: std.http_client.Connection,
+    source: PutSource,
+    relay: Option[Sender[LaneEvent]],
+    deadline: Until,
+) -> Result[(), Exchange] waits {
     let mut at: u64 = 0
     let mut crc: u32 = 0
     while at < source.length {
-        let block = pull_body(source, relay, at, order.min(PUT_READ_BYTES, source.length - at),
-            deadline)?
+        let block = pull_body(
+            source,
+            relay,
+            at,
+            order.min(PUT_READ_BYTES, source.length - at),
+            deadline,
+        )?
         if list.len(block) == 0 {
             return Error(Invalid(Fatal(Source(Short))))
         }
@@ -2027,10 +2420,22 @@ fn write_source(mut c: std.http_client.Connection, source: PutSource,
     Ok(())
 }
 
-fn transact(mut c: std.http_client.Connection, wire: std.http_client.Request, proof: Option[Secret],
-    secure: bool, clock: Clock, mut job: Job, op: Operation, mut progress: ReadProgress, from: u64,
-    to: u64, mut control: Bytes, mut probe: Bytes, mut scratch: ListScratch,
-    mut seen: AttemptObservation) -> Exchange waits {
+fn transact(
+    mut c: std.http_client.Connection,
+    wire: std.http_client.Request,
+    proof: Option[Secret],
+    secure: bool,
+    clock: Clock,
+    mut job: Job,
+    op: Operation,
+    mut progress: ReadProgress,
+    from: u64,
+    to: u64,
+    mut control: Bytes,
+    mut probe: Bytes,
+    mut scratch: ListScratch,
+    mut seen: AttemptObservation,
+) -> Exchange waits {
     let uploading = wire_request.uploads_body(op)
     let deadline = At(clock, job.deadline)
     if uploading {
@@ -2043,11 +2448,14 @@ fn transact(mut c: std.http_client.Connection, wire: std.http_client.Request, pr
         }
     }
     if let Error(e) = wire_request.start_request(mut c, wire, job.deadline, mut seen) {
-        return failure(if seen.started {
-            RequestSent
-        } else {
-            BeforeRequest
-        }, e)
+        return failure(
+            if seen.started {
+                RequestSent
+            } else {
+                BeforeRequest
+            },
+            e,
+        )
     }
     if uploading {
         if let Some(source) = view job.source {
@@ -2056,8 +2464,9 @@ fn transact(mut c: std.http_client.Connection, wire: std.http_client.Request, pr
             }
         } else {
             match std.http_client.write(mut c, job.data) {
-                Error(Write(Reset)) if !secure && op == S3PutIf => return failure(BeforeRequest,
-                    Write(Reset)),
+                Error(
+                    Write(Reset),
+                ) if !secure && op == S3PutIf => return failure(BeforeRequest, Write(Reset)),
                 Error(e) => return failure(RequestSent, e),
                 Ok(()) => (),
             }
@@ -2077,11 +2486,31 @@ fn transact(mut c: std.http_client.Connection, wire: std.http_client.Request, pr
         return open_part(std.http_client.head(c), job.want, status)
     }
     if wire_request.payload_read(op) && status >= 200 && status < 300 {
-        return receive_object(mut c, mut job.data, mut progress, status, from, to, mut probe,
-            job.relay, job.room)
+        return receive_object(
+            mut c,
+            mut job.data,
+            mut progress,
+            status,
+            from,
+            to,
+            mut probe,
+            job.relay,
+            job.room,
+        )
     }
-    receive_control(mut c, body_length(job), job.id, op, status, job.prefix, job.list_limit,
-        mut job.entries, mut control, mut probe, mut scratch)
+    receive_control(
+        mut c,
+        body_length(job),
+        job.id,
+        op,
+        status,
+        job.prefix,
+        job.list_limit,
+        mut job.entries,
+        mut control,
+        mut probe,
+        mut scratch,
+    )
 }
 
 fn wait_retry(mut lane: Lane, attempt: u64, throttle: bool, deadline: u64) waits {
@@ -2106,8 +2535,12 @@ fn retry_backoff(clock: Clock, random: Random, mut entropy: Bytes, span: u64, de
 
 type Resolution: send = Committed(Value) | Reissue | Doubtful | Undecided
 
-fn resolve_write(mut lane: Lane, mut job: Job, mut read: ReadProgress, retrying: bool) ->
-    Resolution waits {
+fn resolve_write(
+    mut lane: Lane,
+    mut job: Job,
+    mut read: ReadProgress,
+    retrying: bool,
+) -> Resolution waits {
     if host.mono_ns(lane.clock) >= job.deadline {
         return Undecided
     }
@@ -2158,19 +2591,28 @@ fn retry(mut lane: Lane, mut job: Job) -> Result[Value, Error] waits {
     }
 }
 
-fn retry_job(mut lane: Lane, mut job: Job, mut uncertain: Option[Reason]) -> Result[Value,
-    Error] waits {
+fn retry_job(
+    mut lane: Lane,
+    mut job: Job,
+    mut uncertain: Option[Reason],
+) -> Result[Value, Error] waits {
     let original_entries = list.len(job.entries)
     let initial_tag = if job.op == S3FetchChanged {
         wire_request.empty_tag()
     } else {
         job.tag
     }
-    let mut progress = ReadProgress(initial: list.len(job.data), size: None, tag: initial_tag,
-        relayed: 0)
+    let mut progress = ReadProgress(
+        initial: list.len(job.data),
+        size: None,
+        tag: initial_tag,
+        relayed: 0,
+    )
     // A completion's parts list carries no checksum, even when a link relays it.
-    let crc = if job.op == S3Put || job.op == S3PutConditional || job.op == S3PutIf || job.op ==
-        S3Part {
+    let crc = if job.op == S3Put
+        || job.op == S3PutConditional
+        || job.op == S3PutIf
+        || job.op == S3Part {
         match job.source {
             Some(source) => Some(source.crc32c),
             None => Some(crc32c.update(0, job.data)),
@@ -2216,8 +2658,15 @@ fn retry_job(mut lane: Lane, mut job: Job, mut uncertain: Option[Reason]) -> Res
         attempt += 1
         let mut throttle = false
         if !pending {
-            let outcome = exchange(mut lane, mut job, op, mut progress, crc, ObjectRequest(op),
-                attempt > 1)
+            let outcome = exchange(
+                mut lane,
+                mut job,
+                op,
+                mut progress,
+                crc,
+                ObjectRequest(op),
+                attempt > 1,
+            )
             match take outcome {
                 Received(take value) => return Ok(take value),
                 Invalid(take e) => {
@@ -2225,19 +2674,35 @@ fn retry_job(mut lane: Lane, mut job: Job, mut uncertain: Option[Reason]) -> Res
                     return Error(take e)
                 },
                 Refused(take response) => {
-                    let Failure(phase, reason: take reason, status, code: take code, server_time) =
-                        take response
+                    let Failure(
+                        phase,
+                        reason: take reason,
+                        status,
+                        code: take code,
+                        server_time,
+                    ) = take response
                     if let Cancelled = reason {
                         list.truncate(mut job.entries, original_entries)
-                        return if phase != BeforeRequest && (op == S3PutConditional || op ==
-                            S3PutIf || op == S3Complete || op == S3CompleteConditional) {
+                        return if phase != BeforeRequest
+                            && (
+                                op == S3PutConditional
+                                    || op == S3PutIf
+                                    || op == S3Complete
+                                    || op == S3CompleteConditional
+                            ) {
                             Error(Uncertain(take reason))
                         } else {
                             Error(Retriable(take reason))
                         }
                     }
-                    let decision = wire_request.classify(op, phase, status, code, ambiguous,
-                        progress.tag.len != 0)
+                    let decision = wire_request.classify(
+                        op,
+                        phase,
+                        status,
+                        code,
+                        ambiguous,
+                        progress.tag.len != 0,
+                    )
                     last = take reason
                     match decision {
                         Accept => return Ok(Object(wire_request.new_meta())),
@@ -2309,8 +2774,9 @@ fn retry_job(mut lane: Lane, mut job: Job, mut uncertain: Option[Reason]) -> Res
             }
         }
         list.truncate(mut job.entries, original_entries)
-        if wire_request.payload_read(op) && (list.len(job.data) > progress.initial ||
-            progress.relayed != 0) && progress.tag.len == 0 {
+        if wire_request.payload_read(op)
+            && (list.len(job.data) > progress.initial || progress.relayed != 0)
+            && progress.tag.len == 0 {
             return Error(Retriable(take last))
         }
         if attempt < MAX_ATTEMPTS && host.mono_ns(lane.clock) < job.deadline {
@@ -2380,26 +2846,63 @@ type LaneStart: send {
 }
 
 fn lane_loop(take setup: LaneStart) waits {
-    let LaneStart(index, network, tasks, clock, random, site: take site, secret: take root,
-        expires_ns, proof: take proof, source, refresh: take refresh, pool: take pool,
-        lease: take lease, input: take input, wake: take wake, output: take output,
-        report: take report) = take setup
+    let LaneStart(
+        index,
+        network,
+        tasks,
+        clock,
+        random,
+        site: take site,
+        secret: take root,
+        expires_ns,
+        proof: take proof,
+        source,
+        refresh: take refresh,
+        pool: take pool,
+        lease: take lease,
+        input: take input,
+        wake: take wake,
+        output: take output,
+        report: take report,
+    ) = take setup
     let set = site_credentials(site, take root, expires_ns)
     // `start` checked this signer; a lane that cannot open it fails as a lane.
     let Ok(take auth) = auth_state(clock, site.region_name, take set) else {
         return
     }
-    let mut lane = Lane(index, network, tasks, clock, random, site: take site, auth: take auth,
-        proof: take proof, source, refresh: take refresh, pool: take pool, lease: take lease,
-        input: take input, wake: take wake, output: take output, held: None,
-        wire: wire_buffers(), control: list.with_capacity(32768), list_parsing: list_scratch(),
-        probe: list.with_capacity(1), jitter: list.with_capacity(8), skew: 0,
+    let mut lane = Lane(
+        index,
+        network,
+        tasks,
+        clock,
+        random,
+        site: take site,
+        auth: take auth,
+        proof: take proof,
+        source,
+        refresh: take refresh,
+        pool: take pool,
+        lease: take lease,
+        input: take input,
+        wake: take wake,
+        output: take output,
+        held: None,
+        wire: wire_buffers(),
+        control: list.with_capacity(32768),
+        list_parsing: list_scratch(),
+        probe: list.with_capacity(1),
+        jitter: list.with_capacity(8),
+        skew: 0,
         counts: wire_request.LaneCounts(rows: [wire_request.EMPTY_REQUEST_COUNTS; 22]),
-        report: take report)
+        report: take report,
+    )
     let (arm, inbound): (Sender[u64], Receiver[u64]) = channel.new(1)
-    let timer = task.spawn(lane.tasks, bytes 4096,
+    let timer = task.spawn(
+        lane.tasks,
+        bytes 4096,
         IdleTimer(clock: lane.clock, input: take inbound, output: channel.sender(lane.wake)),
-        idle_timer)
+        idle_timer,
+    )
     let mut armed = false
     while let Ok(take next) = channel.receive(lane.input) {
         match take next {
@@ -2407,10 +2910,21 @@ fn lane_loop(take setup: LaneStart) waits {
                 let mut job = take pending
                 let result = retry(mut lane, mut job)
                 arm_idle(lane, arm, mut armed)
-                let Job(ticket, path: take path, data: take data, entries: take entries, ..) =
-                    take job
-                let finished = Finished(Reply(lane: lane.index, ticket, path: take path,
-                    result: take result, data: take data, entries: take entries))
+                let Job(
+                    ticket,
+                    path: take path,
+                    data: take data,
+                    entries: take entries,
+                    ..,
+                ) = take job
+                let finished = Finished(Reply(
+                    lane: lane.index,
+                    ticket,
+                    path: take path,
+                    result: take result,
+                    data: take data,
+                    entries: take entries,
+                ))
                 if let Some(tx) = answer {
                     let _ = channel.try_send(tx, take finished)
                 } else if let Error(_) = channel.send(lane.output.tx, take finished) {
@@ -2565,8 +3079,12 @@ fn ask(o: Opener, take job: Job) -> Result[Value, Error] waits {
 /// Range field is signed with the request. A 416 is `Unsatisfiable`; a 404
 /// is `NotFound`; a ranged 206 whose Content-Range is not the span `want`
 /// resolves to at the size it names is `Fatal(Malformed)`.
-pub fn open(o: Opener, key: String, want: std.http_range.Want, deadline_ns: u64) -> Result[Opened,
-    Error] waits {
+pub fn open(
+    o: Opener,
+    key: String,
+    want: std.http_range.Want,
+    deadline_ns: u64,
+) -> Result[Opened, Error] waits {
     if let Span(first, last) = want {
         if last < first {
             return Error(Fatal(Malformed))
@@ -2633,32 +3151,46 @@ fn client_charge(lanes: u64, renewal: bool) -> Option[u64] noalloc {
         0u64
     }
     let tasks = int.checked_add(lanes, renewing)?
-    let lane_parts = [charge.channel(bytes[LaneMessage], 2)?, charge.channel(bytes[PoolReply], 1)?,
-        charge.latest()?, charge.counted(bytes[LaneCounts])?,
-        charge.block(bytes[u64] + bytes[Sender[LaneEvent]], 0)?]
+    let lane_parts = [
+        charge.channel(bytes[LaneMessage], 2)?,
+        charge.channel(bytes[PoolReply], 1)?,
+        charge.latest()?,
+        charge.counted(bytes[LaneCounts])?,
+        charge.block(bytes[u64] + bytes[Sender[LaneEvent]], 0)?,
+    ]
     let mut lane = 0u64
     for part in lane_parts {
         lane = int.checked_add(lane, part)?
     }
-    let client_parts = [charge.counted(bytes[Site])?, charge.seq(1, NAME_BYTES)?,
-        charge.seq(1, AUTHORITY_BYTES)?, charge.seq(1, REGION_BYTES)?,
-        charge.seq(1, BUCKET_PATH_BYTES)?, charge.seq(1, 16)?, charge.seq(1, 4096)?,
-        charge.seq(bytes[Sender[LaneMessage]], lanes)?, charge.seq(bytes[Task[()]], lanes)?,
+    let client_parts = [
+        charge.counted(bytes[Site])?,
+        charge.seq(1, NAME_BYTES)?,
+        charge.seq(1, AUTHORITY_BYTES)?,
+        charge.seq(1, REGION_BYTES)?,
+        charge.seq(1, BUCKET_PATH_BYTES)?,
+        charge.seq(1, 16)?,
+        charge.seq(1, 4096)?,
+        charge.seq(bytes[Sender[LaneMessage]], lanes)?,
+        charge.seq(bytes[Task[()]], lanes)?,
         charge.seq(bytes[Latest[LaneCounts]], lanes)?,
         charge.channel(bytes[LaneEvent], int.checked_mul(lanes, 2)?)?,
         charge.seq(bytes[Peer], int.checked_add(MAX_PEERS, tasks)?)?,
         charge.seq(bytes[Sender[PoolReply]], tasks)?,
         charge.channel(bytes[PoolMessage], int.checked_add(int.checked_mul(lanes, 2)?, 4)?)?,
-        int.checked_mul(lanes, lane)?]
+        int.checked_mul(lanes, lane)?,
+    ]
     let mut total = 0u64
     for part in client_parts {
         total = int.checked_add(total, part)?
     }
     if renewal {
-        let renewal_parts = [charge.seq(bytes[Sender[cred.Credentials]], lanes)?,
+        let renewal_parts = [
+            charge.seq(bytes[Sender[cred.Credentials]], lanes)?,
             int.checked_mul(lanes, charge.channel(bytes[cred.Credentials], 1)?)?,
-            charge.channel(bytes[PoolReply], 1)?, charge.latest()?,
-            charge.counted(bytes[RequestCounts])?]
+            charge.channel(bytes[PoolReply], 1)?,
+            charge.latest()?,
+            charge.counted(bytes[RequestCounts])?,
+        ]
         for part in renewal_parts {
             total = int.checked_add(total, part)?
         }
@@ -2671,8 +3203,10 @@ fn client_charge(lanes: u64, renewal: bool) -> Option[u64] noalloc {
 /// endpoint and channels it makes in the caller's limit.
 pub fn lane_reservation(config: LaneConfig, renewal: bool) -> Option[u64] noalloc {
     let lanes = lane_count(config)
-    let mut total = int.checked_add(int.checked_mul(lanes, charge.task(bytes[()],
-        config.lane_bytes)?)?, charge.task(bytes[()], RESOLVER_BYTES)?)?
+    let mut total = int.checked_add(
+        int.checked_mul(lanes, charge.task(bytes[()], config.lane_bytes)?)?,
+        charge.task(bytes[()], RESOLVER_BYTES)?,
+    )?
     if renewal {
         total = int.checked_add(total, charge.task(bytes[()], RENEWAL_BYTES)?)?
     }
@@ -2687,17 +3221,27 @@ pub fn request_lanes(requests: Requests) -> LaneConfig noalloc {
 /// Tests whether the client's active lanes use this count and grant.
 pub fn matches_lanes(c: Client, config: LaneConfig) -> bool noalloc {
     let actual = request_lanes(c.requests)
-    !c.requests.linked && actual.requested_lanes == lane_count(config) && actual.lane_bytes ==
-        config.lane_bytes
+    !c.requests.linked
+        && actual.requested_lanes == lane_count(config)
+        && actual.lane_bytes == config.lane_bytes
 }
 
 /// Starts one owner task per lane, the resolver and, given a checked refresh
 /// source for expiring credentials, the renewal task. It admits exactly
 /// `lane_reservation(config, refresh_source != None)` in the caller's limit.
 /// Static credentials use None.
-pub fn start(n: Net, tasks: Tasks, take bucket: Bucket, take credentials_set: cred.Credentials,
-    refresh_source: Option[cred.RefreshSource], take trust: Trust, c: Clock, random: Random,
-    config: LaneConfig, deadline: u64) -> Result[Client, Error] waits {
+pub fn start(
+    n: Net,
+    tasks: Tasks,
+    take bucket: Bucket,
+    take credentials_set: cred.Credentials,
+    refresh_source: Option[cred.RefreshSource],
+    take trust: Trust,
+    c: Clock,
+    random: Random,
+    config: LaneConfig,
+    deadline: u64,
+) -> Result[Client, Error] waits {
     let renewal = match refresh_source {
         Some(value) => Some(cred.renewal(value)),
         None => None,
@@ -2710,11 +3254,19 @@ pub fn start(n: Net, tasks: Tasks, take bucket: Bucket, take credentials_set: cr
     if has_source(source) && !server.secure {
         return Error(Fatal(Malformed))
     }
-    let cred.Credentials(access_key_id: take key_id, secret: take root,
-        session_token: take token, expires_ns) = take credentials_set
+    let cred.Credentials(
+        access_key_id: take key_id,
+        secret: take root,
+        session_token: take token,
+        expires_ns,
+    ) = take credentials_set
     // Checks the region and key before any task starts; each task opens its own signer.
-    let check = cred.Credentials(access_key_id: string.new(), secret: secret.share(root),
-        session_token: string.new(), expires_ns)
+    let check = cred.Credentials(
+        access_key_id: string.new(),
+        secret: secret.share(root),
+        session_token: string.new(),
+        expires_ns,
+    )
     if let Error(_) = auth_state(c, bucket.aws_region, take check) {
         return Error(Fatal(Malformed))
     }
@@ -2745,8 +3297,10 @@ pub fn start(n: Net, tasks: Tasks, take bucket: Bucket, take credentials_set: cr
     if has_source(source) {
         send_credentials = list.with_capacity(lanes)
     }
-    let (pool_tx, pool_rx): (Sender[PoolMessage], Receiver[PoolMessage]) = channel.new(lanes * 2 +
-        4)
+    let (
+        pool_tx,
+        pool_rx,
+    ): (Sender[PoolMessage], Receiver[PoolMessage]) = channel.new(lanes * 2 + 4)
     let (tx, output): (Sender[LaneEvent], Receiver[LaneEvent]) = channel.new(lanes * 2)
     for index in 0u64 .. lanes {
         let (input, rx): (Sender[LaneMessage], Receiver[LaneMessage]) = channel.new(2)
@@ -2755,8 +3309,10 @@ pub fn start(n: Net, tasks: Tasks, take bucket: Bucket, take credentials_set: cr
         let refresh: Option[Receiver[cred.Credentials]] = if !has_source(source) {
             None
         } else {
-            let (updates, notices): (Sender[cred.Credentials], Receiver[cred.Credentials]) =
-                channel.new(1)
+            let (
+                updates,
+                notices,
+            ): (Sender[cred.Credentials], Receiver[cred.Credentials]) = channel.new(1)
             list.push(mut send_credentials, take updates)
             Some(take notices)
         }
@@ -2766,13 +3322,28 @@ pub fn start(n: Net, tasks: Tasks, take bucket: Bucket, take credentials_set: cr
         }
         let report = latest.new(arc.new(initial))
         list.push(mut reports, latest.handle(report))
-        let setup = LaneStart(index, network: n, tasks, clock: c, random, site: arc.share(shared),
-            secret: secret.share(root), expires_ns, proof: match proof {
-            Some(key) => Some(secret.share(key)),
-            None => None,
-        }, source, refresh: take refresh, pool: channel.sender(pool_tx), lease: take lease,
-            input: take rx, wake: channel.sender(input), output: take events,
-            report: take report)
+        let setup = LaneStart(
+            index,
+            network: n,
+            tasks,
+            clock: c,
+            random,
+            site: arc.share(shared),
+            secret: secret.share(root),
+            expires_ns,
+            proof: match proof {
+                Some(key) => Some(secret.share(key)),
+                None => None,
+            },
+            source,
+            refresh: take refresh,
+            pool: channel.sender(pool_tx),
+            lease: take lease,
+            input: take rx,
+            wake: channel.sender(input),
+            output: take events,
+            report: take report,
+        )
         let worker = task.spawn(tasks, bytes lane_bytes, take setup, lane_loop)
         list.push(mut workers, take worker)
         list.push(mut inputs, take input)
@@ -2783,34 +3354,85 @@ pub fn start(n: Net, tasks: Tasks, take bucket: Bucket, take credentials_set: cr
         list.push(mut replies, take lease_tx)
         let report = latest.new(arc.new(wire_request.EMPTY_REQUEST_COUNTS))
         renewal_report = Some(latest.handle(report))
-        let input = RenewalStart(source: grant, policy, clock: c, network: n,
-            site: arc.share(shared), secret: secret.share(root), expires_ns,
-            pool: channel.sender(pool_tx), lease: take lease, index: lanes, report: take report,
-            updates: take send_credentials)
+        let input = RenewalStart(
+            source: grant,
+            policy,
+            clock: c,
+            network: n,
+            site: arc.share(shared),
+            secret: secret.share(root),
+            expires_ns,
+            pool: channel.sender(pool_tx),
+            lease: take lease,
+            index: lanes,
+            report: take report,
+            updates: take send_credentials,
+        )
         Some(task.spawn(tasks, bytes RENEWAL_BYTES, take input, renewal_start))
     } else {
         None
     }
-    let pool = Pool(network: n, clock: c, tasks, site: take shared, input: take pool_rx,
-        timer_tx: take pool_tx, replies: take replies, peers: take peers)
+    let pool = Pool(
+        network: n,
+        clock: c,
+        tasks,
+        site: take shared,
+        input: take pool_rx,
+        timer_tx: take pool_tx,
+        replies: take replies,
+        peers: take peers,
+    )
     let resolver = task.spawn(tasks, bytes RESOLVER_BYTES, take pool, pool_loop)
     let monitor = RequestMonitor(lanes: take reports, renewal: take renewal_report)
-    let requests = Requests(bucket: take bucket, simulated: false, proven: verified_loopback,
-        lanes: take inputs, lane_bytes, output: take output, next: 0, serial: 0, random,
-        entropy: list.with_capacity(16), path: string.with_capacity(4096), clock: c,
-        monitor: take monitor, linked: false)
-    let lifetime = Workers(lanes: take workers, resolver: Some(take resolver),
-        renewal: take renewal_task, registration: None)
+    let requests = Requests(
+        bucket: take bucket,
+        simulated: false,
+        proven: verified_loopback,
+        lanes: take inputs,
+        lane_bytes,
+        output: take output,
+        next: 0,
+        serial: 0,
+        random,
+        entropy: list.with_capacity(16),
+        path: string.with_capacity(4096),
+        clock: c,
+        monitor: take monitor,
+        linked: false,
+    )
+    let lifetime = Workers(
+        lanes: take workers,
+        resolver: Some(take resolver),
+        renewal: take renewal_task,
+        registration: None,
+    )
     Ok(Client(requests: take requests, workers: Some(take lifetime)))
 }
 
 /// Starts a client whose provider port belongs to the S3 simulator.
-pub fn start_simulated(n: sim.Endpoint, tasks: Tasks, take bucket: Bucket,
-    take credentials_set: cred.Credentials, c: Clock, random: Random, config: LaneConfig,
-    deadline: u64) -> Result[Client, Error] waits {
+pub fn start_simulated(
+    n: sim.Endpoint,
+    tasks: Tasks,
+    take bucket: Bucket,
+    take credentials_set: cred.Credentials,
+    c: Clock,
+    random: Random,
+    config: LaneConfig,
+    deadline: u64,
+) -> Result[Client, Error] waits {
     let registration = sim.register_client(n) ?=> |e| Fatal(Net(e))
-    let mut client = start(sim.endpoint_network(n), tasks, take bucket, take credentials_set, None,
-        System, c, random, config, deadline)?
+    let mut client = start(
+        sim.endpoint_network(n),
+        tasks,
+        take bucket,
+        take credentials_set,
+        None,
+        System,
+        c,
+        random,
+        config,
+        deadline,
+    )?
     client.requests.simulated = true
     if let Some(mut lifetime) = client.workers {
         lifetime.registration = Some(take registration)
@@ -2843,21 +3465,52 @@ pub fn endpoint_secure(c: Client) -> bool noalloc {
 }
 
 fn new_job(op: Operation, take path: String, take data: Bytes, deadline: u64) -> Job {
-    Job(ticket: 0, op, path: take path, query: string.from(""), data: take data, source: None,
-        tag: wire_request.empty_tag(), id: None, lo: 0, hi: MAX_U64, want: Whole, deadline,
-        retry_uncertain: false, resolve_complete: true, list_limit: 0, prefix: string.new(),
-        entries: list.new(), relay: None, room: 0)
+    Job(
+        ticket: 0,
+        op,
+        path: take path,
+        query: string.from(""),
+        data: take data,
+        source: None,
+        tag: wire_request.empty_tag(),
+        id: None,
+        lo: 0,
+        hi: MAX_U64,
+        want: Whole,
+        deadline,
+        retry_uncertain: false,
+        resolve_complete: true,
+        list_limit: 0,
+        prefix: string.new(),
+        entries: list.new(),
+        relay: None,
+        room: 0,
+    )
 }
 
-fn submit(input: Sender[LaneMessage], index: u64, take request: Job) -> Option[
-    Reply] waits noalloc {
+fn submit(
+    input: Sender[LaneMessage],
+    index: u64,
+    take request: Job,
+) -> Option[Reply] waits noalloc {
     match channel.send(input, Work(take request, None)) {
         Ok(()) => None,
         Error(Closed(Work(take returned, _))) => {
-            let Job(ticket, path: take path, data: take data, entries: take entries, ..) =
-                take returned
-            Some(Reply(lane: index, ticket, path: take path, result: Error(Retriable(Cancelled)),
-                data: take data, entries: take entries))
+            let Job(
+                ticket,
+                path: take path,
+                data: take data,
+                entries: take entries,
+                ..,
+            ) = take returned
+            Some(Reply(
+                lane: index,
+                ticket,
+                path: take path,
+                result: Error(Retriable(Cancelled)),
+                data: take data,
+                entries: take entries,
+            ))
         },
         Error(_) => fail("object client submitted an invalid lane message"),
     }
@@ -2879,8 +3532,13 @@ fn draw_tickets(mut c: Client, count: u64) -> u64 noalloc {
 }
 
 // A failure of a lane in `lane_lo .. lane_hi` may have taken a ticket's job.
-fn receive_ticket(c: Client, first: u64, count: u64, lane_lo: u64, lane_hi: u64) ->
-    Reply waits noalloc {
+fn receive_ticket(
+    c: Client,
+    first: u64,
+    count: u64,
+    lane_lo: u64,
+    lane_hi: u64,
+) -> Reply waits noalloc {
     loop {
         match channel.receive(c.requests.output) {
             Ok(Finished(take reply)) => {
@@ -2959,13 +3617,22 @@ pub fn deadline_after_ms(c: Client, ms: u64) -> u64 noalloc {
 pub fn pause_retry(mut c: Client, attempt: u64, deadline_ns: u64) waits {
     if host.mono_ns(c.requests.clock) < deadline_ns {
         let span = TRANSPORT_BACKOFF_NS << order.min(attempt, MAX_ATTEMPTS - 1)
-        retry_backoff(c.requests.clock, c.requests.random, mut c.requests.entropy, span,
-            deadline_ns)
+        retry_backoff(
+            c.requests.clock,
+            c.requests.random,
+            mut c.requests.entropy,
+            span,
+            deadline_ns,
+        )
     }
 }
 
-pub fn fetch(mut c: Client, key: String, take into: Bytes, deadline_ns: u64) -> (Result[Meta,
-    Error], Bytes) waits {
+pub fn fetch(
+    mut c: Client,
+    key: String,
+    take into: Bytes,
+    deadline_ns: u64,
+) -> (Result[Meta, Error], Bytes) waits {
     let request = object_job(mut c, S3Fetch, key, take into, deadline_ns)
     let Reply(result: take result, data: take data, ..) = run(mut c, take request)
     (as_meta(take result), take data)
@@ -2988,8 +3655,13 @@ pub fn strong_match(tag: ETag, value: Bytes) -> bool noalloc {
     }
 }
 
-pub fn fetch_if_changed(mut c: Client, key: String, unchanged: ETag, take into: Bytes,
-    deadline_ns: u64) -> (Result[Option[Meta], Error], Bytes) waits {
+pub fn fetch_if_changed(
+    mut c: Client,
+    key: String,
+    unchanged: ETag,
+    take into: Bytes,
+    deadline_ns: u64,
+) -> (Result[Option[Meta], Error], Bytes) waits {
     if !wire_request.strong_tag(unchanged) {
         return (Error(Precondition), take into)
     }
@@ -3005,8 +3677,12 @@ pub fn fetch_if_changed(mut c: Client, key: String, unchanged: ETag, take into: 
     (take extracted, take data)
 }
 
-fn read_bucket_setting(mut c: Client, op: Operation, query: String, deadline_ns: u64) -> Result[
-    String, Error] waits {
+fn read_bucket_setting(
+    mut c: Client,
+    op: Operation,
+    query: String,
+    deadline_ns: u64,
+) -> Result[String, Error] waits {
     make_path(mut c.requests.path, c.requests.bucket, "", true)
     let path = replace(mut c.requests.path, string.new())
     let mut request = new_job(op, take path, list.new(), deadline_ns)
@@ -3023,8 +3699,12 @@ pub fn bucket_location(mut c: Client, deadline_ns: u64) -> Result[String, Error]
     read_bucket_setting(mut c, S3GetBucketLocation, "location=", deadline_ns)
 }
 
-fn read_bucket_document(mut c: Client, op: Operation, query: String, deadline_ns: u64) -> Result[
-    (u16, Bytes), Error] waits {
+fn read_bucket_document(
+    mut c: Client,
+    op: Operation,
+    query: String,
+    deadline_ns: u64,
+) -> Result[(u16, Bytes), Error] waits {
     make_path(mut c.requests.path, c.requests.bucket, "", true)
     let path = replace(mut c.requests.path, string.new())
     let mut request = new_job(op, take path, list.new(), deadline_ns)
@@ -3074,8 +3754,11 @@ pub fn inspect_retention(mut c: Client, prefix: String, deadline_ns: u64) -> Ret
                 Error(_) => Unknown(Fatal(Malformed)),
             }
         } else if status == 404 {
-            match lifecycle_policy.absence(body, c.requests.bucket.bucket,
-                c.requests.bucket.aws_region) {
+            match lifecycle_policy.absence(
+                body,
+                c.requests.bucket.bucket,
+                c.requests.bucket.aws_region,
+            ) {
                 Ok(()) => Answered(protection.retention(list.new(), prefix)),
                 Error(_) => Unknown(Fatal(Status(404, protection.error_code(body)))),
             }
@@ -3108,21 +3791,34 @@ pub type LifecycleStorageClass = lifecycle_policy.StorageClass
 
 /// Binds the lifecycle-only credential and scoped Net to an enrolled bucket on any S3 endpoint.
 /// An AWS endpoint requires the 12-digit expected owner; any other endpoint refuses one.
-pub fn open_lifecycle_reader(n: Net, clock: Clock, take bucket: Bucket,
-    take credentials: cred.Credentials, take expected_owner: Option[String]) -> Result[
-    LifecycleReader, LifecycleUnknown] {
+pub fn open_lifecycle_reader(
+    n: Net,
+    clock: Clock,
+    take bucket: Bucket,
+    take credentials: cred.Credentials,
+    take expected_owner: Option[String],
+) -> Result[LifecycleReader, LifecycleUnknown] {
     lifecycle_reader.bind(n, clock, take bucket, take credentials, take expected_owner)
 }
 
 /// Checks the literal protected prefix, including its trailing slash, by the absolute monotonic deadline.
-pub fn inspect_lifecycle(mut reader: LifecycleReader, prefix: String, deadline_ns: u64) ->
-    LifecycleOutcome waits {
+pub fn inspect_lifecycle(
+    mut reader: LifecycleReader,
+    prefix: String,
+    deadline_ns: u64,
+) -> LifecycleOutcome waits {
     lifecycle_reader.inspect(reader, prefix, deadline_ns)
 }
 
 /// A nonempty byte interval, inclusive at lo and exclusive at hi.
-pub fn fetch_range(mut c: Client, key: String, lo: u64, hi: u64, take into: Bytes,
-    deadline_ns: u64) -> (Result[Meta, Error], Bytes) waits {
+pub fn fetch_range(
+    mut c: Client,
+    key: String,
+    lo: u64,
+    hi: u64,
+    take into: Bytes,
+    deadline_ns: u64,
+) -> (Result[Meta, Error], Bytes) waits {
     if lo >= hi {
         return (Error(Precondition), take into)
     }
@@ -3157,13 +3853,17 @@ fn issue_read_range(o: Opener, lane: u64, take range: GetRange) -> RangeReply wa
     }
 }
 
-fn finish_read_range(o: Opener, take pending: RangeReply, deadline: u64) -> (Result[Meta, Error],
-    Bytes) waits noalloc {
+fn finish_read_range(
+    o: Opener,
+    take pending: RangeReply,
+    deadline: u64,
+) -> (Result[Meta, Error], Bytes) waits noalloc {
     match take pending {
         Error((take problem, take data)) => (Error(take problem), take data),
         Ok(take reply) => match channel.receive_until(reply, At(o.clock, deadline)) {
-            Ok(Finished(Reply(result: take result, data: take data, ..))) => (as_meta(take result),
-                take data),
+            Ok(
+                Finished(Reply(result: take result, data: take data, ..)),
+            ) => (as_meta(take result), take data),
             Error(Empty) => (Error(Retriable(Deadline)), list.new()),
             _ => (Error(Retriable(Cancelled)), list.new()),
         },
@@ -3192,8 +3892,11 @@ resource type JoinedRange {
 /// Reads on a selected lane and waits for the accepted request to release its
 /// buffer, including when the caller is cancelled. The lane enforces the
 /// request deadline. Cancellation before admission leaves no request queued.
-pub fn read_range_joined(o: Opener, lane: u64, take range: GetRange) -> (Result[Meta, Error],
-    Bytes) waits {
+pub fn read_range_joined(
+    o: Opener,
+    lane: u64,
+    take range: GetRange,
+) -> (Result[Meta, Error], Bytes) waits {
     if lane >= range_lanes(o) {
         let GetRange(buffer: take returned, ..) = take range
         return (Error(Precondition), take returned)
@@ -3209,29 +3912,40 @@ pub fn read_range_joined(o: Opener, lane: u64, take range: GetRange) -> (Result[
             }
             pending.reply = None
             match take response {
-                Ok(Finished(Reply(result: take result, data: take data, ..))) => (as_meta(
-                    take result), take data),
+                Ok(
+                    Finished(Reply(result: take result, data: take data, ..)),
+                ) => (as_meta(take result), take data),
                 _ => (Error(Retriable(Cancelled)), list.new()),
             }
         },
     }
 }
 
-pub fn read_ranges(o: Opener, take ranges: List[GetRange], streams: u64) -> List[(Result[Meta,
-    Error], Bytes)] waits {
+pub fn read_ranges(
+    o: Opener,
+    take ranges: List[GetRange],
+    streams: u64,
+) -> List[(Result[Meta, Error], Bytes)] waits {
     let width = order.min(list.len(ranges), order.min(streams, list.len(o.lanes)))
-    range_reads.read_batch(take ranges, width, scoped fn(lane: u64, take range: GetRange) ->
-        RangeReply waits {
-        issue_read_range(o, lane, take range)
-    }, scoped fn(take reply: RangeReply, until: u64) -> (Result[Meta, Error], Bytes) waits {
-        finish_read_range(o, take reply, until)
-    })
+    range_reads.read_batch(
+        take ranges,
+        width,
+        scoped fn(lane: u64, take range: GetRange) -> RangeReply waits {
+            issue_read_range(o, lane, take range)
+        },
+        scoped fn(take reply: RangeReply, until: u64) -> (Result[Meta, Error], Bytes) waits {
+            finish_read_range(o, take reply, until)
+        },
+    )
 }
 
 /// Fetch ranges concurrently on up to `streams` lanes. Results and their
 /// buffers follow request order, including errors.
-pub fn fetch_ranges(mut c: Client, take ranges: List[GetRange], streams: u64) -> List[(Result[Meta,
-    Error], Bytes)] waits {
+pub fn fetch_ranges(
+    mut c: Client,
+    take ranges: List[GetRange],
+    streams: u64,
+) -> List[(Result[Meta, Error], Bytes)] waits {
     let mut input = take ranges
     let n = list.len(input)
     let mut count = 0u64
@@ -3242,34 +3956,59 @@ pub fn fetch_ranges(mut c: Client, take ranges: List[GetRange], streams: u64) ->
         }
         list.push(mut ordered, (Error(Precondition), replace(mut input[i].buffer, list.new())))
     }
-    run_batch(mut c, mut ordered, n, count, streams, scoped fn(mut rows: List[(Result[Meta, Error],
-        Bytes)], mut client: Client, i: u64) -> Option[Job] {
-        let item = view input[i]
-        if item.lo >= item.hi {
-            return None
-        }
-        let (_, take data) = list.set(mut rows, i, (Error(Precondition), list.new()))
-        let mut request = object_job(mut client, S3FetchRange, item.key, take data, item.deadline)
-        request.lo = item.lo
-        request.hi = item.hi
-        Some(take request)
-    }, scoped fn(mut rows: List[(Result[Meta, Error], Bytes)], i: u64, take reply: Reply) {
-        let Reply(result: take outcome, data: take data, ..) = take reply
-        let _ = list.set(mut rows, i, (as_meta(take outcome), take data))
-    })
+    run_batch(
+        mut c,
+        mut ordered,
+        n,
+        count,
+        streams,
+        scoped fn(
+            mut rows: List[(Result[Meta, Error], Bytes)],
+            mut client: Client,
+            i: u64,
+        ) -> Option[Job] {
+            let item = view input[i]
+            if item.lo >= item.hi {
+                return None
+            }
+            let (_, take data) = list.set(mut rows, i, (Error(Precondition), list.new()))
+            let mut request = object_job(
+                mut client,
+                S3FetchRange,
+                item.key,
+                take data,
+                item.deadline,
+            )
+            request.lo = item.lo
+            request.hi = item.hi
+            Some(take request)
+        },
+        scoped fn(mut rows: List[(Result[Meta, Error], Bytes)], i: u64, take reply: Reply) {
+            let Reply(result: take outcome, data: take data, ..) = take reply
+            let _ = list.set(mut rows, i, (as_meta(take outcome), take data))
+        },
+    )
     take ordered
 }
 
-pub fn store(mut c: Client, key: String, take body: Bytes, deadline_ns: u64) -> (Result[Meta,
-    Error], Bytes) waits {
+pub fn store(
+    mut c: Client,
+    key: String,
+    take body: Bytes,
+    deadline_ns: u64,
+) -> (Result[Meta, Error], Bytes) waits {
     let mut request = object_job(mut c, S3Put, key, take body, deadline_ns)
     request.id = Some(wire_request.fresh_id(c.requests.random, mut c.requests.entropy))
     let Reply(result: take result, data: take data, ..) = run(mut c, take request)
     (as_meta(take result), take data)
 }
 
-pub fn store_no_clobber(mut c: Client, key: String, take body: Bytes, deadline_ns: u64) -> (Result[
-    Created, Error], Bytes) waits {
+pub fn store_no_clobber(
+    mut c: Client,
+    key: String,
+    take body: Bytes,
+    deadline_ns: u64,
+) -> (Result[Created, Error], Bytes) waits {
     let mut request = object_job(mut c, S3PutConditional, key, take body, deadline_ns)
     request.id = Some(wire_request.fresh_id(c.requests.random, mut c.requests.entropy))
     let Reply(result: take result, data: take data, ..) = run(mut c, take request)
@@ -3278,8 +4017,12 @@ pub fn store_no_clobber(mut c: Client, key: String, take body: Bytes, deadline_n
 
 /// Conditionally creates an object by pulling a fixed-length body from an owned source.
 /// Each attempt starts at offset zero. The source retains its backing and charges until closed.
-pub fn store_no_clobber_source(mut c: Client, key: String, take source: PutSource,
-    deadline_ns: u64) -> Result[Created, Error] waits {
+pub fn store_no_clobber_source(
+    mut c: Client,
+    key: String,
+    take source: PutSource,
+    deadline_ns: u64,
+) -> Result[Created, Error] waits {
     let mut request = object_job(mut c, S3PutConditional, key, list.new(), deadline_ns)
     request.source = Some(take source)
     request.id = Some(wire_request.fresh_id(c.requests.random, mut c.requests.entropy))
@@ -3289,8 +4032,13 @@ pub fn store_no_clobber_source(mut c: Client, key: String, take source: PutSourc
 
 /// Conditional PUT. The caller resolves an Uncertain outcome using its own
 /// protocol. The client returns the unmodified body so it can resend it.
-pub fn store_if(mut c: Client, key: String, pre: Precondition, take body: Bytes,
-    deadline_ns: u64) -> (Result[Conditional, Error], Bytes) waits {
+pub fn store_if(
+    mut c: Client,
+    key: String,
+    pre: Precondition,
+    take body: Bytes,
+    deadline_ns: u64,
+) -> (Result[Conditional, Error], Bytes) waits {
     match conditional_job(mut c, key, pre, take body, deadline_ns) {
         Ok(take request) => conditional_reply(run(mut c, take request)),
         Error((take returned, take problem)) => (Error(take problem), take returned),
@@ -3300,8 +4048,13 @@ pub fn store_if(mut c: Client, key: String, pre: Precondition, take body: Bytes,
 /// Conditional PUT with a single retry budget for transport failures and
 /// uncertain responses. Every retry uses the original body and precondition.
 /// The caller inspects the object to resolve Mismatch.
-pub fn store_if_retry(mut c: Client, key: String, pre: Precondition, take body: Bytes,
-    deadline_ns: u64) -> (Result[Conditional, Error], Bytes) waits {
+pub fn store_if_retry(
+    mut c: Client,
+    key: String,
+    pre: Precondition,
+    take body: Bytes,
+    deadline_ns: u64,
+) -> (Result[Conditional, Error], Bytes) waits {
     match store_if_issue(mut c, key, pre, take body, deadline_ns) {
         Ok(take pending) => store_if_finish(mut c, take pending),
         Error((take returned, take problem)) => (Error(take problem), take returned),
@@ -3310,8 +4063,13 @@ pub fn store_if_retry(mut c: Client, key: String, pre: Precondition, take body: 
 
 /// Builds and admits a retrying conditional PUT before sending it. A
 /// successful send hands ownership to the lane and issue returns without waiting again.
-pub fn store_if_issue(mut c: Client, key: String, pre: Precondition, take body: Bytes,
-    deadline_ns: u64) -> Result[PendingStore, (Bytes, Error)] waits {
+pub fn store_if_issue(
+    mut c: Client,
+    key: String,
+    pre: Precondition,
+    take body: Bytes,
+    deadline_ns: u64,
+) -> Result[PendingStore, (Bytes, Error)] waits {
     let mut request = conditional_job(mut c, key, pre, take body, deadline_ns)?
     request.retry_uncertain = true
     let index = next_lane(mut c)
@@ -3325,8 +4083,10 @@ pub fn store_if_issue(mut c: Client, key: String, pre: Precondition, take body: 
     }
 }
 
-fn issue_with_reply(input: Sender[LaneMessage], take request: Job) -> Result[Receiver[LaneEvent],
-    Job] waits {
+fn issue_with_reply(
+    input: Sender[LaneMessage],
+    take request: Job,
+) -> Result[Receiver[LaneEvent], Job] waits {
     let (tx, rx): (Sender[LaneEvent], Receiver[LaneEvent]) = channel.new(1)
     match channel.send(input, Work(take request, Some(take tx))) {
         Ok(()) => Ok(take rx),
@@ -3348,7 +4108,8 @@ pub opaque type IsolatedRequest {
 pub fn isolated_request(c: Client, prefix: String, key: String) -> IsolatedRequest {
     let bucket = view c.requests.bucket
     let mut path = string.with_capacity(
-        2 + 3 * (string.byte_len(bucket.bucket) + string.byte_len(prefix) + string.byte_len(key)))
+        2 + 3 * (string.byte_len(bucket.bucket) + string.byte_len(prefix) + string.byte_len(key)),
+    )
     string.push_char(mut path, '/')
     if bucket.style == Path {
         wire_request.percent_encode(mut path, string.as_bytes(bucket.bucket), false)
@@ -3359,8 +4120,11 @@ pub fn isolated_request(c: Client, prefix: String, key: String) -> IsolatedReque
     IsolatedRequest(path: take path)
 }
 
-fn isolated_admit(input: Sender[LaneMessage], take pending: Job, c: Clock) -> Result[Receiver[
-    LaneEvent], (Job, Error)] waits {
+fn isolated_admit(
+    input: Sender[LaneMessage],
+    take pending: Job,
+    c: Clock,
+) -> Result[Receiver[LaneEvent], (Job, Error)] waits {
     let (tx, rx): (Sender[LaneEvent], Receiver[LaneEvent]) = channel.new(1)
     let deadline = pending.deadline
     let mut job = take pending
@@ -3375,8 +4139,9 @@ fn isolated_admit(input: Sender[LaneMessage], take pending: Job, c: Clock) -> Re
                 job = take returned
                 host.sleep_until(c, order.min(deadline, int.saturating_add(now, 1000000)))
             },
-            Error(Closed(Work(take returned, _))) => return Error(
-                (take returned, Retriable(Cancelled))),
+            Error(
+                Closed(Work(take returned, _)),
+            ) => return Error((take returned, Retriable(Cancelled))),
             Error(_) => fail("object client submitted an invalid isolated lane message"),
         }
     }
@@ -3399,15 +4164,32 @@ fn run_isolated(mut c: Client, mut isolated: IsolatedRequest, take request: Job)
                 } else {
                     Retriable(take why)
                 }
-                Reply(lane: index, ticket: 0, path: string.new(), result: Error(take problem),
-                    data: list.new(), entries: list.new())
+                Reply(
+                    lane: index,
+                    ticket: 0,
+                    path: string.new(),
+                    result: Error(take problem),
+                    data: list.new(),
+                    entries: list.new(),
+                )
             },
         },
         Error((take returned, take problem)) => {
-            let Job(ticket, path: take path, data: take data, entries: take entries, ..) =
-                take returned
-            Reply(lane: index, ticket, path: take path, result: Error(take problem),
-                data: take data, entries: take entries)
+            let Job(
+                ticket,
+                path: take path,
+                data: take data,
+                entries: take entries,
+                ..,
+            ) = take returned
+            Reply(
+                lane: index,
+                ticket,
+                path: take path,
+                result: Error(take problem),
+                data: take data,
+                entries: take entries,
+            )
         },
     }
     isolated.path = replace(mut reply.path, string.new())
@@ -3415,21 +4197,33 @@ fn run_isolated(mut c: Client, mut isolated: IsolatedRequest, take request: Job)
 }
 
 /// A GET with a private reply, usable during cancellation cleanup.
-pub fn fetch_isolated(mut c: Client, mut isolated: IsolatedRequest, take into: Bytes,
-    deadline: u64) -> (Result[Meta, Error], Bytes) waits {
+pub fn fetch_isolated(
+    mut c: Client,
+    mut isolated: IsolatedRequest,
+    take into: Bytes,
+    deadline: u64,
+) -> (Result[Meta, Error], Bytes) waits {
     if string.byte_len(isolated.path) == 0 {
         return (Error(Precondition), take into)
     }
     let request = new_job(S3Fetch, replace(mut isolated.path, string.new()), take into, deadline)
-    let Reply(result: take result, data: take data, ..) = run_isolated(mut c, mut isolated,
-        take request)
+    let Reply(
+        result: take result,
+        data: take data,
+        ..,
+    ) = run_isolated(mut c, mut isolated, take request)
     (as_meta(take result), take data)
 }
 
 /// A conditional PUT with a private reply. Uncertain outcomes are returned
 /// to the caller without retry on possible delivery.
-pub fn store_if_isolated(mut c: Client, mut isolated: IsolatedRequest, pre: Precondition,
-    take body: Bytes, deadline: u64) -> (Result[Conditional, Error], Bytes) waits {
+pub fn store_if_isolated(
+    mut c: Client,
+    mut isolated: IsolatedRequest,
+    pre: Precondition,
+    take body: Bytes,
+    deadline: u64,
+) -> (Result[Conditional, Error], Bytes) waits {
     if string.byte_len(isolated.path) == 0 {
         return (Error(Precondition), take body)
     }
@@ -3438,23 +4232,34 @@ pub fn store_if_isolated(mut c: Client, mut isolated: IsolatedRequest, pre: Prec
         Match(_) => return (Error(Precondition), take body),
         Absent => wire_request.empty_tag(),
     }
-    let mut request = new_job(S3PutIf, replace(mut isolated.path, string.new()), take body,
-        deadline)
+    let mut request = new_job(
+        S3PutIf,
+        replace(mut isolated.path, string.new()),
+        take body,
+        deadline,
+    )
     request.tag = tag
     conditional_reply(run_isolated(mut c, mut isolated, take request))
 }
 
 /// Waits for the issued PUT's result and returns its body to the caller.
 /// Use the issuing client to reclaim its path buffer.
-pub fn store_if_finish(mut c: Client, take pending: PendingStore) -> (Result[Conditional, Error],
-    Bytes) waits noalloc {
+pub fn store_if_finish(
+    mut c: Client,
+    take pending: PendingStore,
+) -> (Result[Conditional, Error], Bytes) waits noalloc {
     let mut reply = receive(pending.output)
     c.requests.path = replace(mut reply.path, string.new())
     conditional_reply(take reply)
 }
 
-fn conditional_job(mut c: Client, key: String, pre: Precondition, take body: Bytes,
-    deadline_ns: u64) -> Result[Job, (Bytes, Error)] {
+fn conditional_job(
+    mut c: Client,
+    key: String,
+    pre: Precondition,
+    take body: Bytes,
+    deadline_ns: u64,
+) -> Result[Job, (Bytes, Error)] {
     let tag = match pre {
         Match(value) if wire_request.strong_tag(value) => value,
         Match(_) => return Error((take body, Precondition)),
@@ -3486,12 +4291,19 @@ pub fn erase(mut c: Client, key: String, deadline_ns: u64) -> Result[(), Error] 
 /// `versionId`). A credential without `s3:DeleteObjectVersion` answers
 /// `Fatal(Status(403, code))`; a version the bucket does not have answers
 /// `NotFound`.
-pub fn erase_version(mut c: Client, key: String, version: VersionId, deadline_ns: u64) -> Result[
-    (), Error] waits {
+pub fn erase_version(
+    mut c: Client,
+    key: String,
+    version: VersionId,
+    deadline_ns: u64,
+) -> Result[(), Error] waits {
     let mut request = object_job(mut c, S3EraseVersion, key, list.new(), deadline_ns)
     let mut query = string.from("versionId=")
-    wire_request.percent_encode(mut query, bytebuf.view_inline(version.octets, 0, version.len),
-        false)
+    wire_request.percent_encode(
+        mut query,
+        bytebuf.view_inline(version.octets, 0, version.len),
+        false,
+    )
     request.query = take query
     let Reply(result: take result, ..) = run(mut c, take request)
     as_unit(take result)
@@ -3500,8 +4312,14 @@ pub fn erase_version(mut c: Client, key: String, version: VersionId, deadline_ns
 pub const LIST_PAGE_MAX: u32 = 1000
 
 /// Appends a lexical page of at most `limit` entries. Zero returns `TooLarge`.
-pub fn list(mut c: Client, mut out: List[Entry], prefix: String, after: String, limit: u32,
-    deadline_ns: u64) -> Result[Page, Error] waits {
+pub fn list(
+    mut c: Client,
+    mut out: List[Entry],
+    prefix: String,
+    after: String,
+    limit: u32,
+    deadline_ns: u64,
+) -> Result[Page, Error] waits {
     let page_limit = order.min(LIST_PAGE_MAX, limit)
     let room: u64 = int.widen(page_limit)
     if room == 0 {
@@ -3535,8 +4353,12 @@ pub fn list(mut c: Client, mut out: List[Entry], prefix: String, after: String, 
     }
 }
 
-pub fn upload(mut c: Client, key: String, mode: Mode, deadline_ns: u64) -> Result[Upload,
-    Error] waits {
+pub fn upload(
+    mut c: Client,
+    key: String,
+    mode: Mode,
+    deadline_ns: u64,
+) -> Result[Upload, Error] waits {
     let path = request_path(c.requests.bucket, key, false)
     let mut request = new_job(S3Upload, clone(path), list.new(), deadline_ns)
     let id = wire_request.fresh_id(c.requests.random, mut c.requests.entropy)
@@ -3544,8 +4366,16 @@ pub fn upload(mut c: Client, key: String, mode: Mode, deadline_ns: u64) -> Resul
     request.query = string.from("uploads=")
     let Reply(result: take result, ..) = run(mut c, take request)
     match take result {
-        Ok(Initiated(take upload_id)) => Ok(Upload(path: take path, upload_id: take upload_id,
-            put_id: id, mode, committed: 0, parts: list.new())),
+        Ok(
+            Initiated(take upload_id),
+        ) => Ok(Upload(
+            path: take path,
+            upload_id: take upload_id,
+            put_id: id,
+            mode,
+            committed: 0,
+            parts: list.new(),
+        )),
         Error(take e) => Error(take e),
         _ => Error(Fatal(Malformed)),
     }
@@ -3563,8 +4393,12 @@ pub type PendingUpload: send {
     handle: Upload
 }
 
-fn upload_listing(mut c: Client, prefix: String, after: Option[UploadCursor], deadline_ns: u64) ->
-    Result[Value, Error] waits {
+fn upload_listing(
+    mut c: Client,
+    prefix: String,
+    after: Option[UploadCursor],
+    deadline_ns: u64,
+) -> Result[Value, Error] waits {
     let path = request_path(c.requests.bucket, "", true)
     let mut request = new_job(S3ListUploads, take path, list.new(), deadline_ns)
     request.prefix = clone(c.requests.bucket.prefix)
@@ -3592,14 +4426,24 @@ fn upload_listing(mut c: Client, prefix: String, after: Option[UploadCursor], de
 fn pending_handle(mut c: Client, key: String, take id: String) -> Upload {
     let path = request_path(c.requests.bucket, key, false)
     let put_id = wire_request.fresh_id(c.requests.random, mut c.requests.entropy)
-    Upload(path: take path, upload_id: take id, put_id, mode: Overwrite, committed: 0,
-        parts: list.new())
+    Upload(
+        path: take path,
+        upload_id: take id,
+        put_id,
+        mode: Overwrite,
+        committed: 0,
+        parts: list.new(),
+    )
 }
 
 /// Appends handles for up to 16 multipart uploads still pending under the
 /// prefix, for `abort`. The result is true when more remain.
-pub fn pending_uploads(mut c: Client, mut out: List[Upload], prefix: String, deadline_ns: u64) ->
-    Result[bool, Error] waits {
+pub fn pending_uploads(
+    mut c: Client,
+    mut out: List[Upload],
+    prefix: String,
+    deadline_ns: u64,
+) -> Result[bool, Error] waits {
     let listed = upload_listing(mut c, prefix, None, deadline_ns)?
     let Pending(take keys, take ids, more, _) = take listed else {
         return Error(Fatal(Malformed))
@@ -3615,8 +4459,13 @@ pub fn pending_uploads(mut c: Client, mut out: List[Upload], prefix: String, dea
 /// Lists a page of pending uploads together with their relative object keys.
 /// Pass the returned cursor to continue, even if every upload on this page
 /// must be kept. None marks the final page.
-pub fn pending_uploads_page(mut c: Client, mut out: List[PendingUpload], prefix: String,
-    after: Option[UploadCursor], deadline_ns: u64) -> Result[Option[UploadCursor], Error] waits {
+pub fn pending_uploads_page(
+    mut c: Client,
+    mut out: List[PendingUpload],
+    prefix: String,
+    after: Option[UploadCursor],
+    deadline_ns: u64,
+) -> Result[Option[UploadCursor], Error] waits {
     let listed = upload_listing(mut c, prefix, after, deadline_ns)?
     let Pending(take keys, take ids, more, take cursor) = take listed else {
         return Error(Fatal(Malformed))
@@ -3666,8 +4515,15 @@ fn record_batch_error(mut first: BatchError, i: u64, take problem: Error) noallo
 
 // Each lane holds the input ordinal of its current ticket. The ticket range
 // counts only submitted requests, while the ordinals also cover skipped rows.
-fn run_batch[S](mut c: Client, mut state: S, end: u64, count: u64, streams: u64, prepare: scoped fn(
-    mut S, mut Client, u64) -> Option[Job], on_reply: scoped fn(mut S, u64, take Reply)) waits {
+fn run_batch[S](
+    mut c: Client,
+    mut state: S,
+    end: u64,
+    count: u64,
+    streams: u64,
+    prepare: scoped fn(mut S, mut Client, u64) -> Option[Job],
+    on_reply: scoped fn(mut S, u64, take Reply),
+) waits {
     let first = draw_tickets(mut c, count)
     let width = order.min(streams, order.min(list.len(c.requests.lanes), count))
     let mut slots: List[u64] = list.with_capacity(width)
@@ -3713,34 +4569,52 @@ pub const MULTIPART_MAX_PARTS: u64 = 10000
 
 pub const MULTIPART_MAX_PART_BYTES: u64 = 5 * 1024 * 1024 * 1024
 
-fn send_parts(mut c: Client, mut bodies: List[Bytes], mut receipts: List[PartReceipt],
-    existing: u64, path: String, upload_id: String, deadline_ns: u64) -> Result[(), Error] waits {
+fn send_parts(
+    mut c: Client,
+    mut bodies: List[Bytes],
+    mut receipts: List[PartReceipt],
+    existing: u64,
+    path: String,
+    upload_id: String,
+    deadline_ns: u64,
+) -> Result[(), Error] waits {
     let count = list.len(bodies)
     let mut first = BatchError(ordinal: MAX_U64, status: Ok(()))
-    run_batch(mut c, mut bodies, count, count, list.len(c.requests.lanes), scoped fn(
-        mut pending: List[Bytes], mut client: Client, i: u64) -> Option[Job] {
-        let data = list.set(mut pending, i, list.new())
-        let mut request = new_job(S3Part, clone(path), take data, deadline_ns)
-        request.query = upload_query(upload_id, existing + i + 1)
-        Some(take request)
-    }, scoped fn(mut pending: List[Bytes], i: u64, take reply: Reply) {
-        let Reply(result: take outcome, data: take data, ..) = take reply
-        let size = list.len(data)
-        let _ = list.set(mut pending, i, take data)
-        match as_meta(take outcome) {
-            Ok(meta) if meta.etag.len != 0 => {
-                let _ = list.set(mut receipts, existing + i, PartReceipt(size, tag: meta.etag))
-            },
-            Ok(_) => record_batch_error(mut first, i, Fatal(Malformed)),
-            Error(take problem) => record_batch_error(mut first, i, take problem),
-        }
-    })
+    run_batch(
+        mut c,
+        mut bodies,
+        count,
+        count,
+        list.len(c.requests.lanes),
+        scoped fn(mut pending: List[Bytes], mut client: Client, i: u64) -> Option[Job] {
+            let data = list.set(mut pending, i, list.new())
+            let mut request = new_job(S3Part, clone(path), take data, deadline_ns)
+            request.query = upload_query(upload_id, existing + i + 1)
+            Some(take request)
+        },
+        scoped fn(mut pending: List[Bytes], i: u64, take reply: Reply) {
+            let Reply(result: take outcome, data: take data, ..) = take reply
+            let size = list.len(data)
+            let _ = list.set(mut pending, i, take data)
+            match as_meta(take outcome) {
+                Ok(meta) if meta.etag.len != 0 => {
+                    let _ = list.set(mut receipts, existing + i, PartReceipt(size, tag: meta.etag))
+                },
+                Ok(_) => record_batch_error(mut first, i, Fatal(Malformed)),
+                Error(take problem) => record_batch_error(mut first, i, take problem),
+            }
+        },
+    )
     let BatchError(status: take status, ..) = take first
     take status
 }
 
-pub fn parts(mut c: Client, mut u: Upload, take bodies: List[Bytes], deadline_ns: u64) -> (Result[
-    (), Error], List[Bytes]) waits {
+pub fn parts(
+    mut c: Client,
+    mut u: Upload,
+    take bodies: List[Bytes],
+    deadline_ns: u64,
+) -> (Result[(), Error], List[Bytes]) waits {
     let mut returned = take bodies
     let count = list.len(returned)
     let existing = u.committed
@@ -3749,8 +4623,15 @@ pub fn parts(mut c: Client, mut u: Upload, take bodies: List[Bytes], deadline_ns
     }
     list.truncate(mut u.parts, existing)
     list.fill(mut u.parts, count, PartReceipt(size: 0, tag: wire_request.empty_tag()))
-    let status = send_parts(mut c, mut returned, mut u.parts, existing, u.path, u.upload_id,
-        deadline_ns)
+    let status = send_parts(
+        mut c,
+        mut returned,
+        mut u.parts,
+        existing,
+        u.path,
+        u.upload_id,
+        deadline_ns,
+    )
     u.committed = if let Ok(()) = status {
         existing + count
     } else {
@@ -3768,13 +4649,21 @@ pub fn complete(mut c: Client, take u: Upload, deadline_ns: u64) -> Result[Creat
 
 /// Complete an upload with caller-owned resolution of uncertain replies.
 /// The handle remains available to abort if the caller starts a new upload.
-pub fn complete_unresolved(mut c: Client, u: Upload, deadline_ns: u64) -> Result[Created,
-    Error] waits {
+pub fn complete_unresolved(
+    mut c: Client,
+    u: Upload,
+    deadline_ns: u64,
+) -> Result[Created, Error] waits {
     complete_upload(mut c, u, clone(u.path), false, deadline_ns)
 }
 
-fn complete_upload(mut c: Client, u: Upload, take path: String, resolve: bool, deadline_ns: u64) ->
-    Result[Created, Error] waits {
+fn complete_upload(
+    mut c: Client,
+    u: Upload,
+    take path: String,
+    resolve: bool,
+    deadline_ns: u64,
+) -> Result[Created, Error] waits {
     if u.committed == 0 {
         return Error(Precondition)
     }
@@ -3820,12 +4709,18 @@ pub fn abort(mut c: Client, take u: Upload, deadline_ns: u64) -> Result[(), Erro
     as_unit(take result)
 }
 
-pub fn fetch_parts(mut c: Client, key: String, take buffers_in: List[Bytes], deadline_ns: u64) -> (
-    Result[Meta, Error], List[Bytes]) waits {
+pub fn fetch_parts(
+    mut c: Client,
+    key: String,
+    take buffers_in: List[Bytes],
+    deadline_ns: u64,
+) -> (Result[Meta, Error], List[Bytes]) waits {
     let mut buffers = take buffers_in
     let path = request_path(c.requests.bucket, key, false)
-    let Reply(result: take result, ..) = run(mut c,
-        new_job(S3Head, clone(path), list.new(), deadline_ns))
+    let Reply(
+        result: take result,
+        ..,
+    ) = run(mut c, new_job(S3Head, clone(path), list.new(), deadline_ns))
     let info = match as_meta(take result) {
         Ok(take meta) => take meta,
         Error(take e) => return (Error(take e), take buffers),
@@ -3849,28 +4744,35 @@ pub fn fetch_parts(mut c: Client, key: String, take buffers_in: List[Bytes], dea
     }
     let mut offset = 0u64
     let mut first = BatchError(ordinal: MAX_U64, status: Ok(()))
-    run_batch(mut c, mut buffers, prefix, count, list.len(c.requests.lanes), scoped fn(
-        mut pending: List[Bytes], mut client: Client, i: u64) -> Option[Job] {
-        let spare = int.saturating_sub(list.capacity(pending[i]), list.len(pending[i]))
-        if spare == 0 {
-            return None
-        }
-        let data = list.set(mut pending, i, list.new())
-        let mut request = new_job(S3FetchRange, clone(path), take data, deadline_ns)
-        request.lo = offset
-        offset += order.min(spare, info.size - offset)
-        request.hi = offset
-        request.tag = info.etag
-        Some(take request)
-    }, scoped fn(mut pending: List[Bytes], i: u64, take reply: Reply) {
-        let Reply(result: take part, data: take data, ..) = take reply
-        let _ = list.set(mut pending, i, take data)
-        match as_meta(take part) {
-            Ok(part_meta) if part_meta.size == info.size => {},
-            Ok(_) => record_batch_error(mut first, i, Precondition),
-            Error(take problem) => record_batch_error(mut first, i, take problem),
-        }
-    })
+    run_batch(
+        mut c,
+        mut buffers,
+        prefix,
+        count,
+        list.len(c.requests.lanes),
+        scoped fn(mut pending: List[Bytes], mut client: Client, i: u64) -> Option[Job] {
+            let spare = int.saturating_sub(list.capacity(pending[i]), list.len(pending[i]))
+            if spare == 0 {
+                return None
+            }
+            let data = list.set(mut pending, i, list.new())
+            let mut request = new_job(S3FetchRange, clone(path), take data, deadline_ns)
+            request.lo = offset
+            offset += order.min(spare, info.size - offset)
+            request.hi = offset
+            request.tag = info.etag
+            Some(take request)
+        },
+        scoped fn(mut pending: List[Bytes], i: u64, take reply: Reply) {
+            let Reply(result: take part, data: take data, ..) = take reply
+            let _ = list.set(mut pending, i, take data)
+            match as_meta(take part) {
+                Ok(part_meta) if part_meta.size == info.size => {},
+                Ok(_) => record_batch_error(mut first, i, Precondition),
+                Error(take problem) => record_batch_error(mut first, i, take problem),
+            }
+        },
+    )
     let BatchError(status: take status, ..) = take first
     match take status {
         Ok(()) => (Ok(take info), take buffers),

@@ -13,8 +13,43 @@ type Fixture {
 
 // AWS's example key, derived for 20130524/us-east-1/s3/aws4_request.
 fn example_key() -> Secret {
-    let digest: Inline[u8, 32] = [219, 184, 147, 172, 192, 16, 150, 73, 24, 241, 253, 67, 58, 221,
-        135, 199, 14, 139, 13, 182, 190, 48, 193, 251, 234, 254, 250, 94, 198, 186, 131, 120]
+    let digest: Inline[
+        u8,
+        32,
+    ] = [
+        219,
+        184,
+        147,
+        172,
+        192,
+        16,
+        150,
+        73,
+        24,
+        241,
+        253,
+        67,
+        58,
+        221,
+        135,
+        199,
+        14,
+        139,
+        13,
+        182,
+        190,
+        48,
+        193,
+        251,
+        234,
+        254,
+        250,
+        94,
+        198,
+        186,
+        131,
+        120,
+    ]
     let mut key: Bytes = list.with_capacity(32)
     let _ = bytebuf.append_inline(mut key, digest, 0, 32)
     result.unwrap(secret.seal(take key, "verify"))
@@ -23,8 +58,13 @@ fn example_key() -> Secret {
 // A client of `lanes` lanes on a clean simulated bucket, pooled for `links`
 // links with `reserve` lanes held for urgent ones. When `seed` is set, the
 // client first stores it.
-fn pooled(tasks: Tasks, seed: Option[String], lanes: u64, reserve: u64, links: u64) -> Fixture
-    waits {
+fn pooled(
+    tasks: Tasks,
+    seed: Option[String],
+    lanes: u64,
+    reserve: u64,
+    links: u64,
+) -> Fixture waits {
     let (world, clock) = std.sim.world.new(29, 0, 1369353600000)
     let driver = task.spawn(tasks, bytes 65536, take world, run_lanes_clock)
     let address = net.localhost(8080)
@@ -41,26 +81,55 @@ fn pooled(tasks: Tasks, seed: Option[String], lanes: u64, reserve: u64, links: u
     list.push(mut words, 29)
     let mut scripts: List[List[u64]] = list.with_capacity(1)
     list.push(mut scripts, take words)
-    let plan = std.sim.world.plan_from(std.sim.world.Script(tail: Some(29), streams: take scripts),
-        0)
-    let config = sim.Config(address, cut: None, network: take model, after_resolve: None,
+    let plan = std.sim.world.plan_from(
+        std.sim.world.Script(tail: Some(29), streams: take scripts),
+        0,
+    )
+    let config = sim.Config(
+        address,
+        cut: None,
+        network: take model,
+        after_resolve: None,
         credential: string.from("AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request"),
-        signing_key: example_key(), faults: take faults,
-        holds: list.new(), exists_status: 412, fragment_bytes: 64, max_body: 65536,
-        protection: Protected)
-    let (service, server) = sim.start_service(tasks, take config, take plan, clock, 131072,
-        8388608)
-    let bucket = Bucket(endpoint: string.from("http://s3.test:8080"),
-        aws_region: string.from("us-east-1"), bucket: string.from("bucket"),
-        prefix: string.from(""), style: Virtual)
+        signing_key: example_key(),
+        faults: take faults,
+        holds: list.new(),
+        exists_status: 412,
+        fragment_bytes: 64,
+        max_body: 65536,
+        protection: Protected,
+    )
+    let (service, server) = sim.start_service(tasks, take config, take plan, clock, 131072, 8388608)
+    let bucket = Bucket(
+        endpoint: string.from("http://s3.test:8080"),
+        aws_region: string.from("us-east-1"),
+        bucket: string.from("bucket"),
+        prefix: string.from(""),
+        style: Virtual,
+    )
     let data = string.into_bytes(string.from("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"))
     let root = result.unwrap(secret.seal(take data, "kdf"))
-    let mut client = result.unwrap(start_simulated(service, tasks, take bucket,
-        cred.from_secret("AKIAIOSFODNN7EXAMPLE", take root, ""), clock, provide.random(29),
-        LaneConfig(requested_lanes: lanes, lane_bytes: 1048576), host.mono_ns(clock) + 1000000000))
+    let mut client = result
+        .unwrap(start_simulated(
+        service,
+        tasks,
+        take bucket,
+        cred.from_secret("AKIAIOSFODNN7EXAMPLE", take root, ""),
+        clock,
+        provide.random(29),
+        LaneConfig(requested_lanes: lanes, lane_bytes: 1048576),
+        host.mono_ns(clock) + 1000000000,
+    ))
     if let Some(key) = seed {
-        let (stored, _) = store(mut client, key, string.into_bytes(string.from("secret")),
-            host.mono_ns(clock) + 1000000000)
+        let (
+            stored,
+            _,
+        ) = store(
+            mut client,
+            key,
+            string.into_bytes(string.from("secret")),
+            host.mono_ns(clock) + 1000000000,
+        )
         let _ = result.unwrap(take stored)
     }
     let pool = result.unwrap(lane_pool(take client, tasks, links, reserve))
@@ -79,9 +148,26 @@ fn ended_report(take f: Fixture) -> sim.Report waits {
 // A2 §2's two grants: every object operation but listing pending uploads at
 // the Place prefix, and GET, range GET and conditional PUT at the stream root.
 fn slot_terms(pin_ns: u64) -> LinkTerms {
-    let place: Inline[Operation, 15] = [S3Fetch, S3FetchRange, S3FetchChanged, S3Head, S3Put,
-        S3PutConditional, S3PutIf, S3ListObjects, S3Erase, S3EraseVersion, S3Upload, S3Part,
-        S3Complete, S3CompleteConditional, S3Abort]
+    let place: Inline[
+        Operation,
+        15,
+    ] = [
+        S3Fetch,
+        S3FetchRange,
+        S3FetchChanged,
+        S3Head,
+        S3Put,
+        S3PutConditional,
+        S3PutIf,
+        S3ListObjects,
+        S3Erase,
+        S3EraseVersion,
+        S3Upload,
+        S3Part,
+        S3Complete,
+        S3CompleteConditional,
+        S3Abort,
+    ]
     let stream: Inline[Operation, 4] = [S3Fetch, S3FetchRange, S3PutConditional, S3PutIf]
     let mut place_ops: List[Operation] = list.with_capacity(15)
     for op in place {
@@ -98,12 +184,19 @@ fn slot_terms(pin_ns: u64) -> LinkTerms {
 }
 
 fn place_facts() -> LinkFacts {
-    LinkFacts(endpoint: string.from("http://s3.test:8080"), aws_region: string.from("us-east-1"),
-        bucket: string.from("bucket"), prefix: string.from(PLACE), simulated: true)
+    LinkFacts(
+        endpoint: string.from("http://s3.test:8080"),
+        aws_region: string.from("us-east-1"),
+        bucket: string.from("bucket"),
+        prefix: string.from(PLACE),
+        simulated: true,
+    )
 }
 
-fn local_link(mut f: Fixture, take terms: LinkTerms) -> (LinkId, core.Client[LinkCall], Inbox[
-    LinkReply]) {
+fn local_link(
+    mut f: Fixture,
+    take terms: LinkTerms,
+) -> (LinkId, core.Client[LinkCall], Inbox[LinkReply]) {
     let (replies, inbox) = result.unwrap(link_replies())
     let (id, calls) = result.unwrap(serve_link(mut f.pool, take terms, take replies))
     (id, take calls, take inbox)
@@ -111,20 +204,39 @@ fn local_link(mut f: Fixture, take terms: LinkTerms) -> (LinkId, core.Client[Lin
 
 fn relayed_on(mut f: Fixture, take terms: LinkTerms, seed: u64) -> (LinkId, Client) {
     let (id, calls, inbox) = local_link(mut f, take terms)
-    let c = result.unwrap(relayed(f.pool.tasks, f.clock, provide.random(seed), Local(take calls,
-        take inbox), place_facts()))
+    let c = result
+        .unwrap(relayed(
+        f.pool.tasks,
+        f.clock,
+        provide.random(seed),
+        Local(take calls, take inbox),
+        place_facts(),
+    ))
     (id, take c)
 }
 
 fn crafted(op: Operation, path: String, query: String, body: bool) -> LinkRequest {
-    LinkRequest(op: link_op(op), path: string.from(path), query: string.from(query),
-        tag: result.unwrap(wire_request.etag(b"\"0123\"")), id: list.new(), lo: 0, hi: 1,
-        wait_ns: 1000000000, retry_uncertain: false, resolve_complete: false,
-        list_limit: LINK_LIST_PAGE, body, body_bytes: if body {
-        1
-    } else {
-        0
-    }, crc32c: crc32c.update(0, b"x"), room: 4096)
+    LinkRequest(
+        op: link_op(op),
+        path: string.from(path),
+        query: string.from(query),
+        tag: result.unwrap(wire_request.etag(b"\"0123\"")),
+        id: list.new(),
+        lo: 0,
+        hi: 1,
+        wait_ns: 1000000000,
+        retry_uncertain: false,
+        resolve_complete: false,
+        list_limit: LINK_LIST_PAGE,
+        body,
+        body_bytes: if body {
+            1
+        } else {
+            0
+        },
+        crc32c: crc32c.update(0, b"x"),
+        room: 4096,
+    )
 }
 
 type Heard: send {
@@ -134,8 +246,11 @@ type Heard: send {
 
 // Sends one crafted call and answers its pulls with one byte, as a hostile
 // relayed unit would.
-fn hostile_call(calls: core.Client[LinkCall], inbox: Inbox[LinkReply], take request: LinkRequest) ->
-    Heard waits {
+fn hostile_call(
+    calls: core.Client[LinkCall],
+    inbox: Inbox[LinkReply],
+    take request: LinkRequest,
+) -> Heard waits {
     let mut heard = Heard(outcome: None, keys: list.new())
     if let Error(_) = conn.send(calls, Call(take request)) {
         return take heard
@@ -186,21 +301,25 @@ fn matrix_call(code: u8, root: String) -> LinkRequest {
     let mut path = string.from("/")
     let mut query = string.new()
     if op == S3ListObjects || op == S3ListUploads {
-        query = string.from(if op == S3ListObjects {
-            "list-type=2&max-keys=32&prefix="
-        } else {
-            "uploads=&prefix="
-        })
+        query = string.from(
+            if op == S3ListObjects {
+                "list-type=2&max-keys=32&prefix="
+            } else {
+                "uploads=&prefix="
+            },
+        )
         string.push(mut query, encoded(key))
     } else {
         wire_request.percent_encode(mut path, string.as_bytes(key), true)
-        query = string.from(match op {
-            S3Upload => "uploads=",
-            S3Part => "partNumber=1&uploadId=u",
-            S3Complete | S3CompleteConditional | S3Abort => "uploadId=u",
-            S3EraseVersion => "versionId=v1",
-            _ => "",
-        })
+        query = string.from(
+            match op {
+                S3Upload => "uploads=",
+                S3Part => "partNumber=1&uploadId=u",
+                S3Complete | S3CompleteConditional | S3Abort => "uploadId=u",
+                S3EraseVersion => "versionId=v1",
+                _ => "",
+            },
+        )
     }
     let mut request = crafted(op, path, query, wire_request.uploads_body(op))
     if op == S3Upload {
@@ -241,8 +360,16 @@ fn refusal(mut out: String, what: String, i: u64) {
 fn relayed_link_reaches_only_its_root(tasks: Tasks) -> Result[(), String] waits {
     let mut f = pooled(tasks, Some(string.from("other/secret")), 1, 0, 2)
     let mut problems = string.new()
-    let bad_roots: Inline[(String, String), 5] = [("place/", "place/sub/"), ("place/", "place/"),
-        ("", "s-1/"), ("place", "s-1/"), ("s-1/", "s-1/a/")]
+    let bad_roots: Inline[
+        (String, String),
+        5,
+    ] = [
+        ("place/", "place/sub/"),
+        ("place/", "place/"),
+        ("", "s-1/"),
+        ("place", "s-1/"),
+        ("s-1/", "s-1/a/"),
+    ]
     let mut b = 0u64
     for (first, second) in bad_roots {
         let mut grants: List[LinkGrant] = list.with_capacity(2)
@@ -256,8 +383,9 @@ fn relayed_link_reaches_only_its_root(tasks: Tasks) -> Result[(), String] waits 
         b += 1
     }
     let (none_replies, _) = result.unwrap(link_replies())
-    if let Ok(_) = serve_link(mut f.pool, LinkTerms(grants: list.new(), pin_ns: 0),
-        take none_replies) {
+    if let Ok(
+        _,
+    ) = serve_link(mut f.pool, LinkTerms(grants: list.new(), pin_ns: 0), take none_replies) {
         refusal(mut problems, "a link with no grant was served, case ", b)
     }
     let (_, calls, inbox) = local_link(mut f, slot_terms(0))
@@ -274,7 +402,10 @@ fn relayed_link_reaches_only_its_root(tasks: Tasks) -> Result[(), String] waits 
             }
         }
     }
-    let hostile: Inline[(Operation, String, String, bool), 20] = [
+    let hostile: Inline[
+        (Operation, String, String, bool),
+        20,
+    ] = [
         (S3Put, "/place/../escape", "", true),
         (S3Put, "/place/a/../../escape", "", true),
         (S3Put, "/place/%2E%2E/escape", "", true),
@@ -293,8 +424,12 @@ fn relayed_link_reaches_only_its_root(tasks: Tasks) -> Result[(), String] waits 
         (S3ListObjects, "/", "list-type=2&max-keys=32&prefix=place%2F&delimiter=%2F", false),
         (S3ListObjects, "/", "list-type=1&max-keys=32&prefix=place%2F", false),
         (S3ListObjects, "/", "list-type=2&max-keys=32&prefix=pla", false),
-        (S3ListObjects, "/", "list-type=2&max-keys=32&prefix=place%2F&start-after=other%2Fsecret",
-            false),
+        (
+            S3ListObjects,
+            "/",
+            "list-type=2&max-keys=32&prefix=place%2F&start-after=other%2Fsecret",
+            false,
+        ),
         (S3ListUploads, "/", "uploads=&prefix=place%2F&key-marker=other%2Fsecret", false),
     ]
     let mut i = 0u64
@@ -304,22 +439,31 @@ fn relayed_link_reaches_only_its_root(tasks: Tasks) -> Result[(), String] waits 
         }
         i += 1
     }
-    let unprefixed = hostile_call(calls, inbox, crafted(S3ListObjects, "/", "list-type=2&max-keys=32",
-        false))
+    let unprefixed = hostile_call(
+        calls,
+        inbox,
+        crafted(S3ListObjects, "/", "list-type=2&max-keys=32", false),
+    )
     if !was_refused(unprefixed) {
         refusal(mut problems, "a listing with no prefix was not refused: ", 0)
     }
     // The Place listing returns bucket-level keys: the two objects the matrix
     // stored there, a plain PUT and a create-only PUT.
-    let place_listing = hostile_call(calls, inbox, crafted(S3ListObjects, "/",
-        "list-type=2&max-keys=32&prefix=place%2F", false))
+    let place_listing = hostile_call(
+        calls,
+        inbox,
+        crafted(S3ListObjects, "/", "list-type=2&max-keys=32&prefix=place%2F", false),
+    )
     lists_admitted += 1
     let mut want: List[Bytes] = list.with_capacity(2)
     list.push(mut want, string.into_bytes(string.from("place/m4")))
     list.push(mut want, string.into_bytes(string.from("place/m5")))
     if place_listing.keys != want {
-        refusal(mut problems, "the Place listing named other keys; it named ", list.len(
-            place_listing.keys))
+        refusal(
+            mut problems,
+            "the Place listing named other keys; it named ",
+            list.len(place_listing.keys),
+        )
     }
     let _ = take calls
     let _ = take inbox
@@ -473,8 +617,14 @@ type RelayProbe: send {
 // replies it makes itself: the call connection is the pool's, the replies
 // the relayed unit's.
 fn run_relayed(take p: RelayProbe) -> bool {
-    let RelayProbe(tasks, clock, end: take end, calls: take calls, facts: take facts, random) =
-        take p
+    let RelayProbe(
+        tasks,
+        clock,
+        end: take end,
+        calls: take calls,
+        facts: take facts,
+        random,
+    ) = take p
     let link_end = match take end {
         Some(take given) => take given,
         None => {
@@ -503,15 +653,23 @@ fn relayed_admits(tasks: Tasks, clock: Clock, take end: Option[LinkEnd], limit: 
     let calls: Option[core.Client[LinkCall]] = if option.is_some(end) {
         None
     } else {
-        let made: Result[(core.Client[LinkCall], Inbox[LinkCall]), Capacity] = conn.new(
-            LINK_ITEMS, bytes LINK_CALL_BYTES)
+        let made: Result[
+            (core.Client[LinkCall], Inbox[LinkCall]),
+            Capacity,
+        ] = conn.new(LINK_ITEMS, bytes LINK_CALL_BYTES)
         let Ok((sender, _)) = take made else {
             return false
         }
         Some(take sender)
     }
-    let probe = RelayProbe(tasks, clock, end: take end, calls: take calls, facts: place_facts(),
-        random: provide.random(3))
+    let probe = RelayProbe(
+        tasks,
+        clock,
+        end: take end,
+        calls: take calls,
+        facts: place_facts(),
+        random: provide.random(3),
+    )
     match task.try_spawn(tasks, bytes limit, take probe, run_relayed) {
         Ok(take t) => match task.join(take t) {
             Ok(done) => done,
@@ -618,8 +776,13 @@ fn note(mut problems: String, ok: bool, what: String) {
 fn run_kinds(take k: Kinds) -> String waits {
     let Kinds(tasks, clock, input: take input, output: take output, random) = take k
     let mut problems = string.new()
-    let mut c = match relayed(tasks, clock, random, Remote(take input, take output),
-        place_facts()) {
+    let mut c = match relayed(
+        tasks,
+        clock,
+        random,
+        Remote(take input, take output),
+        place_facts(),
+    ) {
         Ok(take made) => take made,
         Error(_) => return string.from("relayed refused"),
     }
@@ -634,25 +797,39 @@ fn run_kinds(take k: Kinds) -> String waits {
         },
     }
     let (reads_tx, reads): (Sender[PutRead], Receiver[PutRead]) = channel.new(1)
-    let source_task = task.spawn(tasks, bytes 65536, Body(text: filled(6000, 9), reads: take reads),
-        serve_body)
-    let source = PutSource(length: 6000, crc32c: crc32c.update(0, filled(6000, 9)),
-        reads: take reads_tx)
-    note(mut problems, match store_no_clobber_source(mut c, "src", take source, deadline) {
-        Ok(Created(_)) => true,
-        _ => false,
-    }, "create-only PUT from a source")
+    let source_task = task.spawn(
+        tasks,
+        bytes 65536,
+        Body(text: filled(6000, 9), reads: take reads),
+        serve_body,
+    )
+    let source = PutSource(
+        length: 6000,
+        crc32c: crc32c.update(0, filled(6000, 9)),
+        reads: take reads_tx,
+    )
+    note(
+        mut problems,
+        match store_no_clobber_source(mut c, "src", take source, deadline) {
+            Ok(Created(_)) => true,
+            _ => false,
+        },
+        "create-only PUT from a source",
+    )
     let _ = task.cancel_join(take source_task)
     let (fetched, data) = fetch(mut c, "big", list.with_capacity(8192), deadline)
     note(mut problems, result.is_ok((fetched)) && data == big, "GET")
     let (ranged, part) = fetch_range(mut c, "big", 10, 20, list.with_capacity(16), deadline)
-    note(mut problems, result.is_ok((ranged)) && part == list.slice(big, 10, 20),
-        "range GET")
+    note(mut problems, result.is_ok((ranged)) && part == list.slice(big, 10, 20), "range GET")
     let (changed, _) = fetch_if_changed(mut c, "big", tag, list.with_capacity(8192), deadline)
-    note(mut problems, match changed {
-        Ok(None) => true,
-        _ => false,
-    }, "conditional GET")
+    note(
+        mut problems,
+        match changed {
+            Ok(None) => true,
+            _ => false,
+        },
+        "conditional GET",
+    )
     note(mut problems, result.is_ok((stat(opener(c), "big", deadline))), "HEAD")
     let mut entries: List[Entry] = list.with_capacity(32)
     let listed = list(mut c, mut entries, "", "", 32, deadline)
@@ -663,10 +840,14 @@ fn run_kinds(take k: Kinds) -> String waits {
     }
     note(mut problems, result.is_ok((listed)) && names == "big,src,", "LIST")
     let (replaced, _) = store_if(mut c, "big", Match(tag), filled(10, 1), deadline)
-    note(mut problems, match replaced {
-        Ok(Applied(_)) => true,
-        _ => false,
-    }, "If-Match PUT")
+    note(
+        mut problems,
+        match replaced {
+            Ok(Applied(_)) => true,
+            _ => false,
+        },
+        "If-Match PUT",
+    )
     note(mut problems, result.is_ok((erase(mut c, "src", deadline))), "DELETE")
     let mut version = VersionId(octets: [0; 256], len: 4)
     version.octets[0] = b'n'
@@ -684,15 +865,13 @@ fn run_kinds(take k: Kinds) -> String waits {
                 list.push(mut bodies, filled(5000, 3))
                 let (sent, _) = parts(mut c, mut held, take bodies, deadline)
                 note(mut problems, result.is_ok((sent)), "part")
-                note(mut problems, result.is_ok((complete(mut c, take held, deadline))),
-                    "complete")
+                note(mut problems, result.is_ok((complete(mut c, take held, deadline))), "complete")
             },
             Error(_) => note(mut problems, false, "multipart start"),
         }
     }
     match upload(mut c, "gone", Overwrite, deadline) {
-        Ok(take u) => note(mut problems, result.is_ok((abort(mut c, take u, deadline))),
-            "abort"),
+        Ok(take u) => note(mut problems, result.is_ok((abort(mut c, take u, deadline))), "abort"),
         Error(_) => note(mut problems, false, "multipart start"),
     }
     let _ = set_prefix(mut c, string.from(STREAM))
@@ -709,10 +888,14 @@ fn run_kinds(take k: Kinds) -> String waits {
     let (span, _) = fetch_range(mut c, "reg", 0, 8, list.with_capacity(8), deadline)
     note(mut problems, result.is_ok((span)), "stream range GET")
     let (swapped, _) = store_if(mut c, "reg", Match(reg_tag), filled(100, 6), deadline)
-    note(mut problems, match swapped {
-        Ok(Applied(_)) => true,
-        _ => false,
-    }, "stream If-Match PUT")
+    note(
+        mut problems,
+        match swapped {
+            Ok(Applied(_)) => true,
+            _ => false,
+        },
+        "stream If-Match PUT",
+    )
     let _ = take c
     take problems
 }
@@ -728,23 +911,39 @@ fn run_kinds(take k: Kinds) -> String waits {
 fn relayed_stream_admits_its_reservation(tasks: Tasks) -> Result[(), String] waits {
     let mut f = pooled(tasks, None, 1, 0, 2)
     let (network, port) = provide.net(bytes 65536)
-    let net_task = task.spawn(tasks, bytes 4194304, NetServe(port: take port, clock: f.clock,
-        tasks, network), serve_net)
+    let net_task = task.spawn(
+        tasks,
+        bytes 4194304,
+        NetServe(port: take port, clock: f.clock, tasks, network),
+        serve_net,
+    )
     let reserved = option.unwrap(relayed_reservation(true))
     let mut problems = string.new()
     let ((r1, w1), _far1) = socket_pair(network)
     if !relayed_admits(tasks, f.clock, Some(Remote(take r1, take w1)), reserved) {
-        refusal(mut problems, "a relayed client over a socket refused at its reservation ", reserved)
+        refusal(
+            mut problems,
+            "a relayed client over a socket refused at its reservation ",
+            reserved,
+        )
     }
     let ((r2, w2), _far2) = socket_pair(network)
     if relayed_admits(tasks, f.clock, Some(Remote(take r2, take w2)), reserved - 1) {
-        refusal(mut problems, "a relayed client over a socket started below its reservation ",
-            reserved - 1)
+        refusal(
+            mut problems,
+            "a relayed client over a socket started below its reservation ",
+            reserved - 1,
+        )
     }
     let ((near_r, near_w), (far_r, far_w)) = socket_pair(network)
     let _ = result.unwrap(serve_link_stream(mut f.pool, slot_terms(0), take far_r, take far_w))
-    let kinds = Kinds(tasks, clock: f.clock, input: take near_r, output: take near_w,
-        random: provide.random(5))
+    let kinds = Kinds(
+        tasks,
+        clock: f.clock,
+        input: take near_r,
+        output: take near_w,
+        random: provide.random(5),
+    )
     // The caller's own bodies, buffers and body source take the room past the reservation.
     match task.try_spawn(tasks, bytes reserved + 1048576, take kinds, run_kinds) {
         Ok(take t) => match task.join(take t) {
@@ -756,9 +955,20 @@ fn relayed_stream_admits_its_reservation(tasks: Tasks) -> Result[(), String] wai
     let report = ended_report(take f)
     let _ = take network
     let _ = task.cancel_join(take net_task)
-    let seen: Inline[(String, String), 9] = [("PUT", "place/big"), ("PUT", "place/src"), (
-        "GET", "place/big"), ("HEAD", "place/big"), ("DELETE", "place/src"), ("DELETE",
-        "place/big"), ("POST", "place/mp"), ("DELETE", "place/gone"), ("PUT", "s-1/reg")]
+    let seen: Inline[
+        (String, String),
+        9,
+    ] = [
+        ("PUT", "place/big"),
+        ("PUT", "place/src"),
+        ("GET", "place/big"),
+        ("HEAD", "place/big"),
+        ("DELETE", "place/src"),
+        ("DELETE", "place/big"),
+        ("POST", "place/mp"),
+        ("DELETE", "place/gone"),
+        ("PUT", "s-1/reg"),
+    ]
     let mut i = 0u64
     for (method, key) in seen {
         let mut found = false

@@ -85,9 +85,14 @@ fn allowed_attributes(raw: Bytes, root: bool) -> bool {
         hi -= 1
     }
     let attributes = list.slice(raw, lo, hi)
-    list.len(attributes) == 0 || (root && (attributes ==
-        b"xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"" || attributes ==
-        b"xmlns='http://s3.amazonaws.com/doc/2006-03-01/'"))
+    list.len(attributes) == 0
+        || (
+            root
+                && (
+                    attributes == b"xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\""
+                        || attributes == b"xmlns='http://s3.amazonaws.com/doc/2006-03-01/'"
+                )
+        )
 }
 
 // Every opening tag must finish in this element's own closing tag. A node
@@ -97,17 +102,25 @@ fn element(body: String, mut cursor: Cursor, depth: u64) -> Result[Element, Reas
         return Error(PolicyLimit)
     }
     let octets = string.as_bytes(body)
-    let Open(name_start, name_end, local_start, tag_end, self_closing) = xml_reply.scan_tag(octets,
-        cursor.at) else {
+    let Open(
+        name_start,
+        name_end,
+        local_start,
+        tag_end,
+        self_closing,
+    ) = xml_reply.scan_tag(octets, cursor.at) else {
         return Error(MalformedPolicy)
     }
-    let attributes_end = tag_end - (if self_closing {
-        2
-    } else {
-        1
-    })
-    if name_start != local_start || !allowed_attributes(list.slice(octets, name_end,
-        attributes_end), depth == 0) {
+    let attributes_end = tag_end -
+        (
+            if self_closing {
+                2
+            } else {
+                1
+            }
+        )
+    if name_start != local_start
+        || !allowed_attributes(list.slice(octets, name_end, attributes_end), depth == 0) {
         return Error(UnknownPolicyField)
     }
     let name = string.from(string.slice(body, name_start, name_end))
@@ -161,10 +174,11 @@ pkg fn document(octets: Bytes) -> Result[Element, Reason] {
             return Error(MalformedPolicy)
         }
         let decl = string.slice(body, cursor.at, end + 2)
-        if decl != "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" && decl !=
-            "<?xml version=\"1.0\" encoding=\"utf-8\"?>" && decl !=
-            "<?xml version='1.0' encoding='UTF-8'?>" && decl != "<?xml version=\"1.0\"?>" && decl !=
-            "<?xml version='1.0'?>" {
+        if decl != "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+            && decl != "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+            && decl != "<?xml version='1.0' encoding='UTF-8'?>"
+            && decl != "<?xml version=\"1.0\"?>"
+            && decl != "<?xml version='1.0'?>" {
             return Error(MalformedPolicy)
         }
         cursor.at = end + 2

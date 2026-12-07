@@ -42,8 +42,14 @@ pub type AttemptObservation {
     answered: bool
 }
 
-pub const EMPTY_REQUEST_COUNTS: RequestCounts = RequestCounts(jobs: 0, attempts: 0, retries: 0,
-    starts: 0, responses: 0, successes: 0)
+pub const EMPTY_REQUEST_COUNTS: RequestCounts = RequestCounts(
+    jobs: 0,
+    attempts: 0,
+    retries: 0,
+    starts: 0,
+    responses: 0,
+    successes: 0,
+)
 
 pub type LaneCounts: shareable + send {
     rows: Inline[RequestCounts, 22]
@@ -76,8 +82,12 @@ pub fn request_index(kind: RequestKind) -> u64 noalloc {
     }
 }
 
-pub fn count_attempt(mut counts: RequestCounts, seen: AttemptObservation, retrying: bool,
-    successful: bool) noalloc {
+pub fn count_attempt(
+    mut counts: RequestCounts,
+    seen: AttemptObservation,
+    retrying: bool,
+    successful: bool,
+) noalloc {
     counts.attempts = int.saturating_add(counts.attempts, 1)
     if retrying {
         counts.retries = int.saturating_add(counts.retries, 1)
@@ -144,8 +154,12 @@ pub fn field_name(index: u64) -> String noalloc {
 }
 
 pub fn uploads_body(op: Operation) -> bool noalloc {
-    op == S3Put || op == S3PutConditional || op == S3PutIf || op == S3Part || op == S3Complete ||
-        op == S3CompleteConditional
+    op == S3Put
+        || op == S3PutConditional
+        || op == S3PutIf
+        || op == S3Part
+        || op == S3Complete
+        || op == S3CompleteConditional
 }
 
 pub fn payload_read(op: Operation) -> bool noalloc {
@@ -160,8 +174,13 @@ fn ascii(b: u8) -> char noalloc {
 // unreserved set, including characters that RFC 3986 allows in path segments.
 pub fn percent_encode(mut out: String, raw: Bytes, keep_slash: bool) {
     for b in raw {
-        if int.is_ascii_alpha(b) || int.is_ascii_digit(b) || b == b'-' || b == b'_' || b == b'.' ||
-            b == b'~' || keep_slash && b == b'/' {
+        if int.is_ascii_alpha(b)
+            || int.is_ascii_digit(b)
+            || b == b'-'
+            || b == b'_'
+            || b == b'.'
+            || b == b'~'
+            || keep_slash && b == b'/' {
             string.push_char(mut out, ascii(b))
         } else {
             let (hi, lo) = std.hex.encode_byte(b, true)
@@ -210,8 +229,12 @@ pub fn decode_id(data: Bytes) -> Option[Inline[u8, 16]] noalloc {
     Some(id)
 }
 
-pub fn start_request(mut c: std.http_client.Connection, wire: std.http_client.Request,
-    deadline: u64, mut seen: AttemptObservation) -> Result[(), std.http_client.Error] waits {
+pub fn start_request(
+    mut c: std.http_client.Connection,
+    wire: std.http_client.Request,
+    deadline: u64,
+    mut seen: AttemptObservation,
+) -> Result[(), std.http_client.Error] waits {
     let started = std.http_client.start(mut c, wire, deadline)
     seen.started = std.http_client.request_started(c)
     started
@@ -231,11 +254,18 @@ pub type Decision: key =
     | CorrectSkew
     | Reject
 
-pub fn classify(op: Operation, phase: Phase, status: u16, code: Bytes, resolving: bool,
-    pinned: bool) -> Decision noalloc {
+pub fn classify(
+    op: Operation,
+    phase: Phase,
+    status: u16,
+    code: Bytes,
+    resolving: bool,
+    pinned: bool,
+) -> Decision noalloc {
     if op == S3PutIf {
-        if phase == BeforeRequest || status == 409 || (status == 400 && code == string.as_bytes(
-            "RequestTimeout")) {
+        if phase == BeforeRequest
+            || status == 409
+            || (status == 400 && code == string.as_bytes("RequestTimeout")) {
             return Retry
         }
         if status == 412 {
@@ -306,8 +336,10 @@ pub fn classify(op: Operation, phase: Phase, status: u16, code: Bytes, resolving
     Reject
 }
 
-pub fn header(head: std.http_client.ResponseHead, name: String) -> Option[View[
-    Bytes]] in head noalloc {
+pub fn header(
+    head: std.http_client.ResponseHead,
+    name: String,
+) -> Option[View[Bytes]] in head noalloc {
     let key = string.as_bytes(name)
     for i in 0u64 .. std.http_client.field_count(head) {
         let (field, value) = option.unwrap(std.http_client.field_at(head, i))
@@ -341,8 +373,11 @@ pub fn etag(data: Bytes) -> Result[s3.ETag, s3.Error] noalloc {
 // The `null` version is the one a bucket without versioning, or with it
 // suspended, writes: no version a caller could name apart from the key.
 pub fn version_id(data: Bytes) -> Result[Option[s3.VersionId], s3.Error] noalloc {
-    if list.len(data) == 4 && data[0] == b'n' && data[1] == b'u' && data[2] == b'l' &&
-        data[3] == b'l' {
+    if list.len(data) == 4
+        && data[0] == b'n'
+        && data[1] == b'u'
+        && data[2] == b'l'
+        && data[3] == b'l' {
         return Ok(None)
     }
     if list.len(data) == 0 || list.len(data) > 256 {
