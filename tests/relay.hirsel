@@ -55,7 +55,7 @@ fn example_key() -> Secret {
     result.unwrap(secret.seal(take key, "verify"))
 }
 
-// A client of `lanes` lanes on a clean simulated bucket, pooled for `links`
+// A client of `lanes` lanes on a simulated bucket, pooled for `links`
 // links with `reserve` lanes held for urgent ones. When `seed` is set, the
 // client first stores it.
 fn pooled(
@@ -64,6 +64,7 @@ fn pooled(
     lanes: u64,
     reserve: u64,
     links: u64,
+    take fault: sim.Fault,
 ) -> Fixture waits {
     let (world, clock) = std.sim.world.new(29, 0, 1369353600000)
     let driver = task.spawn(tasks, bytes 65536, take world, run_lanes_clock)
@@ -73,6 +74,7 @@ fn pooled(
     list.push(mut ips, address.ip)
     std.sim.net.resolve_as(mut model, string.from("bucket.s3.test"), take ips)
     let mut faults: List[sim.Fault] = list.with_capacity(64)
+    list.push(mut faults, take fault)
     while list.len(faults) < 64 {
         list.push(mut faults, Clean)
     }
@@ -213,6 +215,23 @@ fn relayed_on(mut f: Fixture, take terms: LinkTerms, seed: u64) -> (LinkId, Clie
         place_facts(),
     ))
     (id, take c)
+}
+
+@test
+fn list_once_preserves_the_request_bound_over_a_link(tasks: Tasks) -> Result[(), String] waits {
+    let mut f = pooled(tasks, None, 1, 0, 1, InternalError)
+    let (_, client) = relayed_on(mut f, slot_terms(0), 43)
+    let mut c = take client
+    let mut entries: List[Entry] = list.new()
+    let listed = list_once(mut c, mut entries, "", "", 1, after_ms(f.clock, 5000))
+    let _ = take c
+    let report = ended_report(take f)
+    if let Error(Retriable(_)) = listed {
+        if report.attempts == 1 && list.len(entries) == 0 {
+            return Ok(())
+        }
+    }
+    Error(string.from("the linked LIST must report the failure after one request"))
 }
 
 fn crafted(op: Operation, path: String, query: String, body: bool) -> LinkRequest {
@@ -358,7 +377,7 @@ fn refusal(mut out: String, what: String, i: u64) {
 // checks the root but not the operation, or forwards a path verbatim.
 @test
 fn relayed_link_reaches_only_its_root(tasks: Tasks) -> Result[(), String] waits {
-    let mut f = pooled(tasks, Some(string.from("other/secret")), 1, 0, 2)
+    let mut f = pooled(tasks, Some(string.from("other/secret")), 1, 0, 2, Clean)
     let mut problems = string.new()
     let bad_roots: Inline[
         (String, String),
@@ -528,7 +547,7 @@ fn as_body(text: String) -> Bytes {
 @test
 fn pin_and_reserve(tasks: Tasks) -> Result[(), String] waits {
     let pin_ns = 200000000u64
-    let mut f = pooled(tasks, None, 2, 1, 3)
+    let mut f = pooled(tasks, None, 2, 1, 3, Clean)
     let control = pool_control(f.pool)
     let (_, a_client) = relayed_on(mut f, slot_terms(pin_ns), 41)
     let mut a = take a_client
@@ -909,7 +928,7 @@ fn run_kinds(take k: Kinds) -> String waits {
 // out a part `relayed` admits, or a versioned DELETE loses its `versionId`.
 @test
 fn relayed_stream_admits_its_reservation(tasks: Tasks) -> Result[(), String] waits {
-    let mut f = pooled(tasks, None, 1, 0, 2)
+    let mut f = pooled(tasks, None, 1, 0, 2, Clean)
     let (network, port) = provide.net(bytes 65536)
     let net_task = task.spawn(
         tasks,

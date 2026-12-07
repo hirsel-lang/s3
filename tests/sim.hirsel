@@ -1024,6 +1024,22 @@ fn object_ranges(tasks: Tasks) -> bool waits {
 }
 
 @test
+fn list_once_leaves_retry_to_caller(tasks: Tasks) -> Result[(), ()] waits {
+    let (client, _, server, driver) = object_fixture(tasks, 56, "440", 412)
+    let mut c = take client
+    let mut entries: List[s3.Entry] = list.new()
+    let once = s3.list_once(mut c, mut entries, "", "", 1, OBJECT_END)
+    if let Error(Retriable(Status(500, _))) = once {} else {
+        fail("list_once retried the first failed request")
+    }
+    let page = result.unwrap(s3.list(mut c, mut entries, "", "", 1, OBJECT_END))
+    let _ = take c
+    let seen = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    laws_support.holds(!page.truncated && list.len(entries) == 0 && seen.attempts == 3)
+}
+
+@test
 fn object_list_respects_limit_with_spare_capacity(tasks: Tasks) -> Result[(), ()] waits {
     laws_support.holds(list_respects_limit_with_spare_capacity(tasks))
 }

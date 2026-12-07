@@ -165,7 +165,12 @@ fn link_op(op: Operation) -> u8 noalloc {
     }
 }
 
+const LINK_LIST_ONCE: u8 = 17
+
 fn link_operation(code: u8) -> Option[Operation] noalloc {
+    if code == LINK_LIST_ONCE {
+        return Some(S3ListObjects)
+    }
     let ops: Inline[
         Operation,
         16,
@@ -1529,6 +1534,11 @@ fn link_job(s: LinkServer, take request: LinkRequest, now: u64) -> Result[Job, E
         hi,
         want: Whole,
         deadline: int.saturating_add(now, wait_ns),
+        attempts_max: if code == LINK_LIST_ONCE {
+            1
+        } else {
+            MAX_ATTEMPTS
+        },
         retry_uncertain,
         resolve_complete,
         list_limit: page,
@@ -1796,7 +1806,11 @@ fn relay_pin(mut wire: RelayWire, wait_ns: u64) -> Result[(), Error] waits {
 }
 
 fn relay_job(mut wire: RelayWire, clock: Clock, mut job: Job) -> Result[Value, Error] waits {
-    let code = link_op(job.op)
+    let code = if job.op == S3ListObjects && job.attempts_max == 1 {
+        LINK_LIST_ONCE
+    } else {
+        link_op(job.op)
+    }
     if code == 0 || job.op == S3ListUploads {
         return Error(Fatal(Malformed))
     }
