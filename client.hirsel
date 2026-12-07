@@ -340,6 +340,7 @@ type Job: send {
     hi: u64,
     want: std.http_range.Want,
     deadline: u64,
+    attempts_max: u64,
     retry_uncertain: bool,
     resolve_complete: bool,
     list_limit: u32,
@@ -2186,7 +2187,7 @@ fn retry_job(mut lane: Lane, mut job: Job, mut uncertain: Option[Reason]) -> Res
     let mut last: Reason = Deadline
     let op = job.op
     let mut attempt = 0u64
-    while attempt < MAX_ATTEMPTS && host.mono_ns(lane.clock) < job.deadline {
+    while attempt < job.attempts_max && host.mono_ns(lane.clock) < job.deadline {
         // A lane never retries after its link ended (A1 §2, fencing).
         if attempt != 0 && !relay_live(job.relay) {
             return Error(Retriable(Cancelled))
@@ -2252,7 +2253,7 @@ fn retry_job(mut lane: Lane, mut job: Job, mut uncertain: Option[Reason]) -> Res
                         },
                         Reject => return Error(Fatal(take last)),
                         Refresh => {
-                            if refreshed || attempt == MAX_ATTEMPTS {
+                            if refreshed || attempt == job.attempts_max {
                                 return Error(Fatal(take last))
                             }
                             if let Error(_) = renew_lane(mut lane, job.deadline) {
@@ -2313,7 +2314,7 @@ fn retry_job(mut lane: Lane, mut job: Job, mut uncertain: Option[Reason]) -> Res
             progress.relayed != 0) && progress.tag.len == 0 {
             return Error(Retriable(take last))
         }
-        if attempt < MAX_ATTEMPTS && host.mono_ns(lane.clock) < job.deadline {
+        if attempt < job.attempts_max && host.mono_ns(lane.clock) < job.deadline {
             wait_retry(mut lane, attempt, throttle, job.deadline)
         }
     }
@@ -2844,7 +2845,7 @@ pub fn endpoint_secure(c: Client) -> bool noalloc {
 
 fn new_job(op: Operation, take path: String, take data: Bytes, deadline: u64) -> Job {
     Job(ticket: 0, op, path: take path, query: string.from(""), data: take data, source: None,
-        tag: wire_request.empty_tag(), id: None, lo: 0, hi: MAX_U64, want: Whole, deadline,
+        tag: wire_request.empty_tag(), id: None, lo: 0, hi: MAX_U64, want: Whole, deadline, attempts_max: MAX_ATTEMPTS,
         retry_uncertain: false, resolve_complete: true, list_limit: 0, prefix: string.new(),
         entries: list.new(), relay: None, room: 0)
 }
@@ -3502,6 +3503,18 @@ pub const LIST_PAGE_MAX: u32 = 1000
 /// Appends a lexical page of at most `limit` entries. Zero returns `TooLarge`.
 pub fn list(mut c: Client, mut out: List[Entry], prefix: String, after: String, limit: u32,
     deadline_ns: u64) -> Result[Page, Error] waits {
+    list_page(mut c, mut out, prefix, after, limit, deadline_ns, MAX_ATTEMPTS)
+}
+
+/// Appends a lexical page using at most one HTTP request. A caller that meters requests
+/// can retry under a later allowance.
+pub fn list_once(mut c: Client, mut out: List[Entry], prefix: String, after: String, limit: u32,
+    deadline_ns: u64) -> Result[Page, Error] waits {
+    list_page(mut c, mut out, prefix, after, limit, deadline_ns, 1)
+}
+
+fn list_page(mut c: Client, mut out: List[Entry], prefix: String, after: String, limit: u32,
+    deadline_ns: u64, attempts_max: u64) -> Result[Page, Error] waits {
     let page_limit = order.min(LIST_PAGE_MAX, limit)
     let room: u64 = int.widen(page_limit)
     if room == 0 {
@@ -3512,6 +3525,7 @@ pub fn list(mut c: Client, mut out: List[Entry], prefix: String, after: String, 
     }
     let path = request_path(c.requests.bucket, "", true)
     let mut request = new_job(S3ListObjects, take path, list.new(), deadline_ns)
+    request.attempts_max = attempts_max
     request.list_limit = page_limit
     request.prefix = clone(c.requests.bucket.prefix)
     let mut query = string.from("list-type=2&max-keys=")

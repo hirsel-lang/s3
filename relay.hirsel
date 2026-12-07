@@ -1380,7 +1380,8 @@ fn link_job(s: LinkServer, take request: LinkRequest, now: u64) -> Result[Job, E
     // Listed keys stay bucket-level; the relayed client strips its own prefix.
     Ok(Job(ticket: 0, op, path: take path, query: take rebuilt, data: take data,
         source: take source, tag, id, lo, hi, want: Whole, deadline: int.saturating_add(now,
-        wait_ns), retry_uncertain, resolve_complete, list_limit: page, prefix: string.new(),
+        wait_ns), attempts_max: MAX_ATTEMPTS, retry_uncertain, resolve_complete, list_limit: page,
+        prefix: string.new(),
         entries: list.new(), relay: None, room))
 }
 
