@@ -1,0 +1,352 @@
+// Laws of `s3.error_text`: every constructor below `s3.Error` renders under its
+// source name with its payload, and a status body yields at most its S3 code.
+
+type Case {
+    error: s3.Error,
+    text: String
+}
+
+fn case(take error: s3.Error, take text: String) -> Case {
+    Case(error: take error, text: take text)
+}
+
+fn body(text: String) -> Bytes {
+    string.into_bytes(string.from(text))
+}
+
+fn net(take n: NetError) -> s3.Error {
+    Retriable(Net(take n))
+}
+
+fn http(take h: std.http_client.Error) -> s3.Error {
+    Retriable(Http(take h))
+}
+
+fn refresh(take c: s3.CredentialRefreshError) -> s3.Error {
+    Fatal(CredentialRefresh(take c))
+}
+
+fn holds_all(cases: List[Case]) -> bool {
+    for c in cases {
+        if s3.error_text(c.error) != c.text {
+            return false
+        }
+    }
+    true
+}
+
+@test
+fn error_text_names_every_variant_with_its_payload() -> Result[(), ()] {
+    let mut cases: List[Case] = list.new()
+    // Top level and every Reason.
+    list.push(mut cases, case(Fatal(Status(403, body(""))), "Fatal(Status(403))"))
+    list.push(mut cases, case(Retriable(Malformed), "Retriable(Malformed)"))
+    list.push(mut cases, case(Uncertain(Deadline), "Uncertain(Deadline)"))
+    list.push(mut cases, case(Retriable(Cancelled), "Retriable(Cancelled)"))
+    list.push(mut cases, case(Retriable(Lanes), "Retriable(Lanes)"))
+    list.push(mut cases, case(TooLarge, "TooLarge"))
+    list.push(mut cases, case(NotFound, "NotFound"))
+    list.push(mut cases, case(Precondition, "Precondition"))
+    list.push(mut cases, case(Fatal(Source(ReadFailed)), "Fatal(Source(ReadFailed))"))
+    list.push(mut cases, case(Fatal(Source(Short)), "Fatal(Source(Short))"))
+    list.push(mut cases, case(Fatal(Source(Overlong)), "Fatal(Source(Overlong))"))
+    list.push(mut cases, case(Fatal(Source(ChecksumMismatch)), "Fatal(Source(ChecksumMismatch))"))
+    // NetError, with TlsFailure, CertFailure and TlsSetting inside.
+    list.push(mut cases, case(net(Denied), "Retriable(Net(Denied))"))
+    list.push(mut cases, case(net(Refused), "Retriable(Net(Refused))"))
+    list.push(mut cases, case(net(Unreachable), "Retriable(Net(Unreachable))"))
+    list.push(mut cases, case(net(InUse), "Retriable(Net(InUse))"))
+    list.push(mut cases, case(net(Reset), "Retriable(Net(Reset))"))
+    list.push(mut cases, case(net(TimedOut), "Retriable(Net(TimedOut))"))
+    list.push(mut cases, case(net(Aborted), "Retriable(Net(Aborted))"))
+    list.push(mut cases, case(net(Other(4294967295)), "Retriable(Net(Other(4294967295)))"))
+    list.push(mut cases, case(net(BoundNotListening(9)), "Retriable(Net(BoundNotListening(9)))"))
+    list.push(mut cases, case(net(Oversize(max: 1500)), "Retriable(Net(Oversize(max: 1500)))"))
+    list.push(mut cases, case(net(Exhausted), "Retriable(Net(Exhausted))"))
+    list.push(
+        mut cases,
+        case(
+            net(Tls(Certificate(UnknownIssuer))),
+            "Retriable(Net(Tls(Certificate(UnknownIssuer))))",
+        ),
+    )
+    list.push(
+        mut cases,
+        case(net(Tls(Certificate(NameMismatch))), "Retriable(Net(Tls(Certificate(NameMismatch))))"),
+    )
+    list.push(
+        mut cases,
+        case(net(Tls(Certificate(Expired))), "Retriable(Net(Tls(Certificate(Expired))))"),
+    )
+    list.push(
+        mut cases,
+        case(net(Tls(Certificate(NotYetValid))), "Retriable(Net(Tls(Certificate(NotYetValid))))"),
+    )
+    list.push(
+        mut cases,
+        case(net(Tls(Certificate(Invalid))), "Retriable(Net(Tls(Certificate(Invalid))))"),
+    )
+    list.push(
+        mut cases,
+        case(net(Tls(Certificate(Absent))), "Retriable(Net(Tls(Certificate(Absent))))"),
+    )
+    list.push(mut cases, case(net(Tls(Name)), "Retriable(Net(Tls(Name)))"))
+    list.push(mut cases, case(net(Tls(Alpn)), "Retriable(Net(Tls(Alpn)))"))
+    list.push(mut cases, case(net(Tls(Roots)), "Retriable(Net(Tls(Roots)))"))
+    list.push(mut cases, case(net(Tls(Protocol(255))), "Retriable(Net(Tls(Protocol(255))))"))
+    list.push(mut cases, case(net(Tls(Closed)), "Retriable(Net(Tls(Closed)))"))
+    list.push(mut cases, case(net(Tls(Truncated)), "Retriable(Net(Tls(Truncated)))"))
+    list.push(mut cases, case(net(Tls(Chain)), "Retriable(Net(Tls(Chain)))"))
+    list.push(mut cases, case(net(Tls(Key)), "Retriable(Net(Tls(Key)))"))
+    list.push(mut cases, case(net(Tls(Unrequested)), "Retriable(Net(Tls(Unrequested)))"))
+    list.push(
+        mut cases,
+        case(net(Tls(UnsupportedProfile)), "Retriable(Net(Tls(UnsupportedProfile)))"),
+    )
+    list.push(
+        mut cases,
+        case(net(Tls(Settings(Document))), "Retriable(Net(Tls(Settings(Document))))"),
+    )
+    list.push(
+        mut cases,
+        case(net(Tls(Settings(AlpnCount))), "Retriable(Net(Tls(Settings(AlpnCount))))"),
+    )
+    list.push(
+        mut cases,
+        case(net(Tls(Settings(TicketCache))), "Retriable(Net(Tls(Settings(TicketCache))))"),
+    )
+    list.push(
+        mut cases,
+        case(
+            net(Tls(Settings(CommittedCiphertext))),
+            "Retriable(Net(Tls(Settings(CommittedCiphertext))))",
+        ),
+    )
+    // std.http_client.Error.
+    list.push(mut cases, case(http(InvalidRequest), "Retriable(Http(InvalidRequest))"))
+    list.push(mut cases, case(http(State), "Retriable(Http(State))"))
+    list.push(mut cases, case(http(NoSpace), "Retriable(Http(NoSpace))"))
+    list.push(mut cases, case(http(Connect(Denied)), "Retriable(Http(Connect(Denied)))"))
+    list.push(mut cases, case(http(Write(Reset)), "Retriable(Http(Write(Reset)))"))
+    list.push(
+        mut cases,
+        case(http(Receive(Tls(Truncated))), "Retriable(Http(Receive(Tls(Truncated))))"),
+    )
+    list.push(mut cases, case(http(MalformedHead), "Retriable(Http(MalformedHead))"))
+    list.push(mut cases, case(http(UnsupportedSwitch), "Retriable(Http(UnsupportedSwitch))"))
+    list.push(mut cases, case(http(BodyFraming), "Retriable(Http(BodyFraming))"))
+    list.push(mut cases, case(http(TooLarge), "Retriable(Http(TooLarge))"))
+    list.push(mut cases, case(http(TargetTooLarge), "Retriable(Http(TargetTooLarge))"))
+    list.push(mut cases, case(http(FieldsTooLarge), "Retriable(Http(FieldsTooLarge))"))
+    list.push(mut cases, case(http(Deadline), "Retriable(Http(Deadline))"))
+    list.push(mut cases, case(http(Cancelled), "Retriable(Http(Cancelled))"))
+    // CredentialRefreshError, with CredError, IoError and aws_sigv4.Error inside.
+    list.push(mut cases, case(refresh(NoSource), "Fatal(CredentialRefresh(NoSource))"))
+    list.push(
+        mut cases,
+        case(refresh(AlreadyRefreshed), "Fatal(CredentialRefresh(AlreadyRefreshed))"),
+    )
+    list.push(
+        mut cases,
+        case(refresh(ReplacementExpired), "Fatal(CredentialRefresh(ReplacementExpired))"),
+    )
+    list.push(mut cases, case(refresh(ProofTimedOut), "Fatal(CredentialRefresh(ProofTimedOut))"))
+    list.push(
+        mut cases,
+        case(
+            refresh(ProofRefused(string.from("the signed bucket HEAD was refused"))),
+            "Fatal(CredentialRefresh(ProofRefused(\"the signed bucket HEAD was refused\")))",
+        ),
+    )
+    list.push(
+        mut cases,
+        case(
+            refresh(Fetch(Room(key_id: 20, token: 0))),
+            "Fatal(CredentialRefresh(Fetch(Room(key_id: 20, token: 0))))",
+        ),
+    )
+    list.push(
+        mut cases,
+        case(refresh(Fetch(Net(Refused))), "Fatal(CredentialRefresh(Fetch(Net(Refused))))"),
+    )
+    list.push(
+        mut cases,
+        case(refresh(Fetch(Token(NotFound))), "Fatal(CredentialRefresh(Fetch(Token(NotFound))))"),
+    )
+    list.push(
+        mut cases,
+        case(refresh(Fetch(Token(Denied))), "Fatal(CredentialRefresh(Fetch(Token(Denied))))"),
+    )
+    list.push(
+        mut cases,
+        case(refresh(Fetch(Token(Exists))), "Fatal(CredentialRefresh(Fetch(Token(Exists))))"),
+    )
+    list.push(
+        mut cases,
+        case(refresh(Fetch(Token(Closed))), "Fatal(CredentialRefresh(Fetch(Token(Closed))))"),
+    )
+    list.push(
+        mut cases,
+        case(refresh(Fetch(Token(Other(13)))), "Fatal(CredentialRefresh(Fetch(Token(Other(13)))))"),
+    )
+    list.push(
+        mut cases,
+        case(refresh(Fetch(Status(401))), "Fatal(CredentialRefresh(Fetch(Status(401))))"),
+    )
+    list.push(
+        mut cases,
+        case(refresh(Fetch(Malformed)), "Fatal(CredentialRefresh(Fetch(Malformed)))"),
+    )
+    list.push(mut cases, case(refresh(Fetch(Invalid)), "Fatal(CredentialRefresh(Fetch(Invalid)))"))
+    list.push(
+        mut cases,
+        case(
+            refresh(InvalidSigner(Derive(Invalid))),
+            "Fatal(CredentialRefresh(InvalidSigner(Derive(Invalid))))",
+        ),
+    )
+    list.push(
+        mut cases,
+        case(
+            refresh(InvalidSigner(Derive(Capacity(Capacity(requested: 96, available: 64))))),
+            "Fatal(CredentialRefresh(InvalidSigner(Derive(Capacity(requested: 96, available: 64)))))",
+        ),
+    )
+    list.push(
+        mut cases,
+        case(
+            refresh(InvalidSigner(Mac(Denied()))),
+            "Fatal(CredentialRefresh(InvalidSigner(Mac(Denied))))",
+        ),
+    )
+    list.push(
+        mut cases,
+        case(
+            refresh(InvalidSigner(InvalidScope)),
+            "Fatal(CredentialRefresh(InvalidSigner(InvalidScope)))",
+        ),
+    )
+    list.push(
+        mut cases,
+        case(
+            refresh(InvalidSigner(InvalidDate)),
+            "Fatal(CredentialRefresh(InvalidSigner(InvalidDate)))",
+        ),
+    )
+    list.push(
+        mut cases,
+        case(
+            refresh(InvalidSigner(KeyUnavailable)),
+            "Fatal(CredentialRefresh(InvalidSigner(KeyUnavailable)))",
+        ),
+    )
+    list.push(
+        mut cases,
+        case(
+            refresh(InvalidSigner(InvalidRequest)),
+            "Fatal(CredentialRefresh(InvalidSigner(InvalidRequest)))",
+        ),
+    )
+    list.push(
+        mut cases,
+        case(
+            refresh(InvalidSigner(MissingChecksum)),
+            "Fatal(CredentialRefresh(InvalidSigner(MissingChecksum)))",
+        ),
+    )
+    list.push(
+        mut cases,
+        case(
+            refresh(InvalidSigner(InvalidExpiry)),
+            "Fatal(CredentialRefresh(InvalidSigner(InvalidExpiry)))",
+        ),
+    )
+    list.push(
+        mut cases,
+        case(refresh(InvalidSigner(NoSpace)), "Fatal(CredentialRefresh(InvalidSigner(NoSpace)))"),
+    )
+    laws_support.holds(holds_all(cases))
+}
+
+// A SignatureDoesNotMatch body carries the access key ID, the string to sign
+// and the canonical request; only the code may reach the text, and a code that
+// is not a plain identifier is dropped whole.
+@test
+fn error_text_status_shows_only_a_plain_s3_code() -> Result[(), ()] {
+    let signature =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>SignatureDoesNotMatch</Code><Message>The request signature we calculated does not match</Message><AWSAccessKeyId>AKIAIOSFODNN7EXAMPLE</AWSAccessKeyId><StringToSign>AWS4-HMAC-SHA256\n20130524T000000Z</StringToSign><CanonicalRequest>GET\n/test.txt</CanonicalRequest></Error>"
+    let mut cases: List[Case] = list.new()
+    list.push(
+        mut cases,
+        case(Fatal(Status(403, body(signature))), "Fatal(Status(403, SignatureDoesNotMatch))"),
+    )
+    list.push(
+        mut cases,
+        case(
+            Retriable(Status(503, body("<Error><Code>SlowDown</Code></Error>"))),
+            "Retriable(Status(503, SlowDown))",
+        ),
+    )
+    // Namespaced code element, as some S3-compatible stores answer.
+    list.push(
+        mut cases,
+        case(
+            Fatal(Status(
+                404,
+                body("<s3:Error xmlns:s3=\"x\"><s3:Code>NoSuchKey</s3:Code></s3:Error>"),
+            )),
+            "Fatal(Status(404, NoSuchKey))",
+        ),
+    )
+    // Hostile, empty, oversized or unterminated codes render the status alone.
+    list.push(
+        mut cases,
+        case(
+            Fatal(Status(
+                403,
+                body("<Error><Code>Access), Leak(AKIAIOSFODNN7EXAMPLE</Code></Error>"),
+            )),
+            "Fatal(Status(403))",
+        ),
+    )
+    list.push(
+        mut cases,
+        case(Fatal(Status(403, body("<Error><Code></Code></Error>"))), "Fatal(Status(403))"),
+    )
+    list.push(
+        mut cases,
+        case(
+            Fatal(Status(
+                403,
+                body(
+                    "<Error><Code>AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA</Code></Error>",
+                ),
+            )),
+            "Fatal(Status(403))",
+        ),
+    )
+    list.push(
+        mut cases,
+        case(
+            Fatal(Status(
+                403,
+                body(
+                    "<Error><Code>BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB</Code></Error>",
+                ),
+            )),
+            "Fatal(Status(403, BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB))",
+        ),
+    )
+    list.push(
+        mut cases,
+        case(Fatal(Status(403, body("<Error><Code>AccessDenied"))), "Fatal(Status(403))"),
+    )
+    list.push(
+        mut cases,
+        case(
+            Fatal(Status(500, body("not xml at all: AKIAIOSFODNN7EXAMPLE"))),
+            "Fatal(Status(500))",
+        ),
+    )
+    laws_support.holds(holds_all(cases))
+}

@@ -1,0 +1,344 @@
+// The text form of an S3 refusal: each constructor by name with its payload,
+// nested causes included, e.g. `Retriable(Http(Connect(Denied)))`. No arm uses
+// a wildcard, so a new variant anywhere below `Error` fails to compile here.
+
+const S3_CODE_MAX: u64 = 64
+
+/// Renders `e` with every nested cause and status code. A `Status` reply shows
+/// its code and, when the body names one, the S3 error `<Code>` as
+/// `Status(403, AccessDenied)`; nothing else from the body is rendered.
+pub fn error_text(e: Error) -> String {
+    let mut out = string.from("")
+    push_error(mut out, e)
+    out
+}
+
+fn ctor_open(mut out: String, name: String) {
+    string.push(mut out, name)
+    string.push_char(mut out, '(')
+}
+
+fn ctor_close(mut out: String) {
+    string.push_char(mut out, ')')
+}
+
+fn push_error(mut out: String, e: Error) {
+    match e {
+        Fatal(r) => {
+            ctor_open(mut out, "Fatal")
+            push_reason(mut out, r)
+            ctor_close(mut out)
+        },
+        Retriable(r) => {
+            ctor_open(mut out, "Retriable")
+            push_reason(mut out, r)
+            ctor_close(mut out)
+        },
+        Uncertain(r) => {
+            ctor_open(mut out, "Uncertain")
+            push_reason(mut out, r)
+            ctor_close(mut out)
+        },
+        TooLarge => string.push(mut out, "TooLarge"),
+        NotFound => string.push(mut out, "NotFound"),
+        Precondition => string.push(mut out, "Precondition"),
+    }
+}
+
+fn push_reason(mut out: String, r: Reason) {
+    match r {
+        Status(code, body) => {
+            ctor_open(mut out, "Status")
+            string.push_u64(mut out, int.widen(code))
+            push_s3_code(mut out, body)
+            ctor_close(mut out)
+        },
+        Net(n) => {
+            ctor_open(mut out, "Net")
+            push_net(mut out, n)
+            ctor_close(mut out)
+        },
+        Http(h) => {
+            ctor_open(mut out, "Http")
+            push_http(mut out, h)
+            ctor_close(mut out)
+        },
+        CredentialRefresh(c) => {
+            ctor_open(mut out, "CredentialRefresh")
+            push_refresh(mut out, c)
+            ctor_close(mut out)
+        },
+        Source(s) => {
+            ctor_open(mut out, "Source")
+            string.push(mut out, source_name(s))
+            ctor_close(mut out)
+        },
+        Malformed => string.push(mut out, "Malformed"),
+        Deadline => string.push(mut out, "Deadline"),
+        Cancelled => string.push(mut out, "Cancelled"),
+        Lanes => string.push(mut out, "Lanes"),
+    }
+}
+
+// The body's first `<Code>`, only when it is 1..=64 ASCII letters and digits:
+// S3 codes are identifiers, and the rest of an error body (Message,
+// AWSAccessKeyId, StringToSign, CanonicalRequest) never reaches the text.
+fn push_s3_code(mut out: String, body: Bytes) {
+    let FoundElement(body_start, body_end, ..) = xml_reply.find_element(body, 0, b"Code") else {
+        return
+    }
+    let len = body_end - body_start
+    if len == 0 || len > S3_CODE_MAX {
+        return
+    }
+    let mut at = body_start
+    while at < body_end {
+        let b = body[at]
+        let alnum = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9')
+        if !alnum {
+            return
+        }
+        at += 1
+    }
+    let Some(code) = string.view_utf8(list.slice(body, body_start, body_end)) else {
+        return
+    }
+    string.push(mut out, ", ")
+    string.push(mut out, code)
+}
+
+fn source_name(s: SourceError) -> String {
+    match s {
+        ReadFailed => "ReadFailed",
+        Short => "Short",
+        Overlong => "Overlong",
+        ChecksumMismatch => "ChecksumMismatch",
+    }
+}
+
+fn push_http(mut out: String, h: std.http_client.Error) {
+    match h {
+        InvalidRequest => string.push(mut out, "InvalidRequest"),
+        State => string.push(mut out, "State"),
+        NoSpace => string.push(mut out, "NoSpace"),
+        Connect(n) => {
+            ctor_open(mut out, "Connect")
+            push_net(mut out, n)
+            ctor_close(mut out)
+        },
+        Write(n) => {
+            ctor_open(mut out, "Write")
+            push_net(mut out, n)
+            ctor_close(mut out)
+        },
+        Receive(n) => {
+            ctor_open(mut out, "Receive")
+            push_net(mut out, n)
+            ctor_close(mut out)
+        },
+        MalformedHead => string.push(mut out, "MalformedHead"),
+        UnsupportedSwitch => string.push(mut out, "UnsupportedSwitch"),
+        BodyFraming => string.push(mut out, "BodyFraming"),
+        TooLarge => string.push(mut out, "TooLarge"),
+        TargetTooLarge => string.push(mut out, "TargetTooLarge"),
+        FieldsTooLarge => string.push(mut out, "FieldsTooLarge"),
+        Deadline => string.push(mut out, "Deadline"),
+        Cancelled => string.push(mut out, "Cancelled"),
+    }
+}
+
+fn push_net(mut out: String, n: NetError) {
+    match n {
+        Denied => string.push(mut out, "Denied"),
+        Refused => string.push(mut out, "Refused"),
+        Unreachable => string.push(mut out, "Unreachable"),
+        InUse => string.push(mut out, "InUse"),
+        Reset => string.push(mut out, "Reset"),
+        TimedOut => string.push(mut out, "TimedOut"),
+        Aborted => string.push(mut out, "Aborted"),
+        Other(code) => {
+            ctor_open(mut out, "Other")
+            string.push_u64(mut out, int.widen(code))
+            ctor_close(mut out)
+        },
+        Tls(t) => {
+            ctor_open(mut out, "Tls")
+            push_tls(mut out, t)
+            ctor_close(mut out)
+        },
+        BoundNotListening(port) => {
+            ctor_open(mut out, "BoundNotListening")
+            string.push_u64(mut out, int.widen(port))
+            ctor_close(mut out)
+        },
+        Oversize(max) => {
+            ctor_open(mut out, "Oversize")
+            string.push(mut out, "max: ")
+            string.push_u64(mut out, int.widen(max))
+            ctor_close(mut out)
+        },
+        Exhausted => string.push(mut out, "Exhausted"),
+    }
+}
+
+fn push_tls(mut out: String, t: TlsFailure) {
+    match t {
+        Certificate(c) => {
+            ctor_open(mut out, "Certificate")
+            string.push(mut out, cert_name(c))
+            ctor_close(mut out)
+        },
+        Name => string.push(mut out, "Name"),
+        Alpn => string.push(mut out, "Alpn"),
+        Roots => string.push(mut out, "Roots"),
+        Protocol(alert) => {
+            ctor_open(mut out, "Protocol")
+            string.push_u64(mut out, int.widen(alert))
+            ctor_close(mut out)
+        },
+        Closed => string.push(mut out, "Closed"),
+        Truncated => string.push(mut out, "Truncated"),
+        Chain => string.push(mut out, "Chain"),
+        Key => string.push(mut out, "Key"),
+        Settings(s) => {
+            ctor_open(mut out, "Settings")
+            string.push(mut out, tls_setting_name(s))
+            ctor_close(mut out)
+        },
+        Unrequested => string.push(mut out, "Unrequested"),
+        UnsupportedProfile => string.push(mut out, "UnsupportedProfile"),
+    }
+}
+
+fn cert_name(c: CertFailure) -> String {
+    match c {
+        UnknownIssuer => "UnknownIssuer",
+        NameMismatch => "NameMismatch",
+        Expired => "Expired",
+        NotYetValid => "NotYetValid",
+        Invalid => "Invalid",
+        Absent => "Absent",
+    }
+}
+
+fn tls_setting_name(s: TlsSetting) -> String {
+    match s {
+        Document => "Document",
+        AlpnCount => "AlpnCount",
+        TicketCache => "TicketCache",
+        CommittedCiphertext => "CommittedCiphertext",
+    }
+}
+
+fn push_refresh(mut out: String, c: CredentialRefreshError) {
+    match c {
+        NoSource => string.push(mut out, "NoSource"),
+        AlreadyRefreshed => string.push(mut out, "AlreadyRefreshed"),
+        Fetch(f) => {
+            ctor_open(mut out, "Fetch")
+            push_cred(mut out, f)
+            ctor_close(mut out)
+        },
+        InvalidSigner(s) => {
+            ctor_open(mut out, "InvalidSigner")
+            push_signer(mut out, s)
+            ctor_close(mut out)
+        },
+        ReplacementExpired => string.push(mut out, "ReplacementExpired"),
+        // The proof's message is one of the client's fixed sentences, never peer text.
+        ProofRefused(message) => {
+            ctor_open(mut out, "ProofRefused")
+            push_quoted(mut out, message)
+            ctor_close(mut out)
+        },
+        ProofTimedOut => string.push(mut out, "ProofTimedOut"),
+    }
+}
+
+fn push_quoted(mut out: String, text: String) {
+    string.push_char(mut out, '"')
+    string.push(mut out, text)
+    string.push_char(mut out, '"')
+}
+
+fn push_cred(mut out: String, c: CredError) {
+    match c {
+        Room(key_id, token) => {
+            ctor_open(mut out, "Room")
+            string.push(mut out, "key_id: ")
+            string.push_u64(mut out, key_id)
+            string.push(mut out, ", token: ")
+            string.push_u64(mut out, token)
+            ctor_close(mut out)
+        },
+        Net(n) => {
+            ctor_open(mut out, "Net")
+            push_net(mut out, n)
+            ctor_close(mut out)
+        },
+        Token(io) => {
+            ctor_open(mut out, "Token")
+            push_io(mut out, io)
+            ctor_close(mut out)
+        },
+        Status(code) => {
+            ctor_open(mut out, "Status")
+            string.push_u64(mut out, int.widen(code))
+            ctor_close(mut out)
+        },
+        Malformed => string.push(mut out, "Malformed"),
+        Invalid => string.push(mut out, "Invalid"),
+    }
+}
+
+fn push_io(mut out: String, io: IoError) {
+    match io {
+        NotFound => string.push(mut out, "NotFound"),
+        Denied => string.push(mut out, "Denied"),
+        Exists => string.push(mut out, "Exists"),
+        Closed => string.push(mut out, "Closed"),
+        Other(code) => {
+            ctor_open(mut out, "Other")
+            string.push_u64(mut out, int.widen(code))
+            ctor_close(mut out)
+        },
+    }
+}
+
+fn push_signer(mut out: String, s: aws_sigv4.Error) {
+    match s {
+        Derive(d) => {
+            ctor_open(mut out, "Derive")
+            match d {
+                Invalid => string.push(mut out, "Invalid"),
+                Capacity(c) => {
+                    ctor_open(mut out, "Capacity")
+                    push_capacity(mut out, c)
+                    ctor_close(mut out)
+                },
+            }
+            ctor_close(mut out)
+        },
+        Mac(m) => {
+            ctor_open(mut out, "Mac")
+            match m {
+                Denied() => string.push(mut out, "Denied"),
+            }
+            ctor_close(mut out)
+        },
+        InvalidScope => string.push(mut out, "InvalidScope"),
+        InvalidDate => string.push(mut out, "InvalidDate"),
+        KeyUnavailable => string.push(mut out, "KeyUnavailable"),
+        InvalidRequest => string.push(mut out, "InvalidRequest"),
+        MissingChecksum => string.push(mut out, "MissingChecksum"),
+        InvalidExpiry => string.push(mut out, "InvalidExpiry"),
+        NoSpace => string.push(mut out, "NoSpace"),
+    }
+}
+
+fn push_capacity(mut out: String, c: Capacity) {
+    string.push(mut out, "requested: ")
+    string.push_u64(mut out, c.requested)
+    string.push(mut out, ", available: ")
+    string.push_u64(mut out, c.available)
+}

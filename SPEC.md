@@ -185,6 +185,12 @@ backoff and draw jitter from the supplied Random capability.
 `TooLarge` covers caller capacity and response bounds. `NotFound` is a
 missing object and `Precondition` means a pinned version changed.
 
+`error_text(e)` renders an `Error` as its constructors with their payloads,
+every nested cause included, for example `Retriable(Http(Connect(Denied)))`
+or `Retriable(Net(Tls(Certificate(Expired))))`. A `Status` shows its code and
+the reply's S3 error code when that is 1 to 64 ASCII letters and digits, as
+`Fatal(Status(403, AccessDenied))`. Nothing else from a reply body is shown.
+
 | Phase and response | Action |
 | --- | --- |
 | DNS, connect, TLS or a reset before any request byte committed | Retry. |
