@@ -2706,6 +2706,32 @@ fn inspection_reads_aws_lifecycle_answers(clock: Clock, tasks: Tasks) -> Result[
     )
 }
 
+@test
+fn inspection_reads_scaleway_configuration(clock: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    let configuration =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Configuration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Rule><ID>scw</ID><Filter><Prefix>archive/</Prefix></Filter><Status>Enabled</Status><Expiration><Days>19</Days></Expiration></Rule></Configuration>"
+    let (_, retention) = answering(tasks, clock, VERSIONING_ENABLED, 200, configuration, "archive/")
+    let Answered(found) = retention else {
+        fail("Scaleway Configuration did not return its matching rule")
+    }
+    assert(list.len(found.rules) == 1)
+    let rule = found.rules[0]
+    assert(rule.id == Some("scw") && rule.prefix == "archive/" && list.len(rule.actions) == 1)
+    let ExpireCurrent(Days(19)) = rule.actions[0] else {
+        fail("Scaleway Configuration did not preserve the expiration action")
+    }
+    for malformed in [
+        b"<UnknownConfiguration/>",
+        b"<Configuration>unexpected</Configuration>",
+        b"<LifecycleConfiguration>unexpected</LifecycleConfiguration>",
+    ] {
+        let Error(MalformedPolicy) = lifecycle_policy.interpret(malformed, "archive/") else {
+            fail("the lifecycle parser did not return MalformedPolicy for an invalid root")
+        }
+    }
+    Ok(())
+}
+
 // The simulator's default bucket and each of its switches, as the client
 // inspects them for one prefix.
 @test
