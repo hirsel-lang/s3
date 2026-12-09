@@ -5,10 +5,12 @@
 //
 // Keys are absolute: a relayed client names bucket-level keys exactly as a
 // direct client does. A link carries the grants its pool fixed when it served
-// it, each a root and a set of operations. The link server decodes every key
-// with the canonical decoder, refuses `.` and `..` segments, and sends a
-// request only when its key, and for a listing its prefix and start-after,
-// lie under one grant whose set has the operation. It prepends nothing.
+// it, each a root and two sets of operations. The link server decodes every
+// key with the canonical decoder, refuses `.` and `..` segments, and sends a
+// request only when one grant admits its key, and for a listing its prefix and
+// start-after: a name under the root when the grant's `any` set has the
+// operation, or the root followed by one of the grant's `keys` when its
+// `named` set has it. It prepends nothing.
 //
 // The pool's admission task owns the free lanes. A request waits in arrival
 // order for one of the ordinary lanes; the reserve goes only to links marked
@@ -33,6 +35,9 @@ pub const LINK_SERVER_BYTES: u64 = 65536
 
 /// The most lanes a pool's client may have.
 pub const POOL_LANES_MAX: u64 = 64
+
+/// The most keys one grant's `named` set reaches.
+pub const LINK_KEYS_MAX: u64 = 8192
 
 // The room of a local link's call connection: one record and one chunk.
 const LINK_CALL_BYTES: u64 = 6144
@@ -103,10 +108,15 @@ pub type LinkReply: codec + cross =
 /// A set of link operations: bit n − 1 admits link operation code n (1..16).
 pub type LinkOps = u32
 
-/// One root a link reaches, ending in `/`, and the operations it admits there.
-pub type LinkGrant: cross {
+/// One root a link reaches, ending in `/`. `any` admits its operations on
+/// every key, listing prefix and start-after under the root. `named` admits
+/// its operations only on the root followed by one of `keys`, which are
+/// sorted by byte and unique, and never admits a listing.
+pub type LinkGrant: send {
     root: String,
-    ops: LinkOps
+    any: LinkOps,
+    named: LinkOps,
+    keys: List[String]
 }
 
 /// What a pool fixes when it serves a link: its grants, and the longest a pin
@@ -869,6 +879,11 @@ pub fn finish_pool(take pool: LanePool) -> Client waits {
     take client
 }
 
+// A link lists only through `any`: `named` reaches exact keys.
+fn listing_bits() -> LinkOps noalloc {
+    op_bit(link_op(S3ListObjects)) | op_bit(link_op(S3ListUploads))
+}
+
 fn grants_valid(grants: List[LinkGrant]) -> bool noalloc {
     if list.len(grants) == 0 {
         return false
@@ -876,6 +891,16 @@ fn grants_valid(grants: List[LinkGrant]) -> bool noalloc {
     for g in grants {
         if !string.ends_with(g.root, "/") {
             return false
+        }
+        let n = list.len(g.keys)
+        if n > LINK_KEYS_MAX || g.named & listing_bits() != 0 || (g.named != 0 && n == 0) {
+            return false
+        }
+        for i in 1u64 .. n {
+            if list.compare_bytes(string.as_bytes(g.keys[i - 1]), string.as_bytes(g.keys[i]))
+                != Less {
+                return false
+            }
         }
     }
     for i in 0u64 .. list.len(grants) {
@@ -886,6 +911,28 @@ fn grants_valid(grants: List[LinkGrant]) -> bool noalloc {
         }
     }
     true
+}
+
+/// The charge of the storage `terms` holds: its grant list, and each grant's
+/// root, key list and keys, at their capacities.
+pub fn link_terms_bytes(terms: LinkTerms) -> Option[u64] noalloc {
+    let mut total = seq_bytes(bytes[LinkGrant], list.capacity(terms.grants))?
+    for g in terms.grants {
+        total = int.checked_add(total, seq_bytes(1, list.capacity(string.as_bytes(g.root)))?)?
+        total = int.checked_add(total, seq_bytes(bytes[String], list.capacity(g.keys))?)?
+        for k in g.keys {
+            total = int.checked_add(total, seq_bytes(1, list.capacity(string.as_bytes(k)))?)?
+        }
+    }
+    Some(total)
+}
+
+// A sequence of no capacity holds no block.
+fn seq_bytes(element: u64, capacity: u64) -> Option[u64] noalloc {
+    if capacity == 0 {
+        return Some(0)
+    }
+    charge.seq(element, capacity)
 }
 
 /// What one `serve_link` (`remote` false) or `serve_link_stream` (true)
@@ -978,8 +1025,10 @@ fn start_server(mut pool: LanePool, link: LinkId, take terms: LinkTerms, take wi
 
 /// Serves one link from the pool's unit: requests arrive on the returned
 /// client and are answered on `replies`. Answers `Fatal(Malformed)` for terms
-/// with no grant, a root not ending in `/`, or one root under another, and
-/// `TooLarge` while `links` links are open.
+/// with no grant, a root not ending in `/`, one root under another, or a
+/// grant whose `named` set is not empty with no keys or has a listing, whose
+/// keys are unsorted or repeat, or that has more than `LINK_KEYS_MAX` keys;
+/// and `TooLarge` while `links` links are open.
 pub fn serve_link(
     mut pool: LanePool,
     take terms: LinkTerms,
@@ -1334,24 +1383,51 @@ fn link_key(path: String) -> Option[String] {
     Some(key)
 }
 
-// Whether one grant has `op` and holds every name in `names` under its root.
+// Whether one grant admits `op` on every name in `names`.
 fn in_grant(grants: List[LinkGrant], op: Operation, names: List[String]) -> bool noalloc {
     let bit = op_bit(link_op(op))
     if bit == 0 || list.len(names) == 0 {
         return false
     }
     for g in grants {
-        if g.ops & bit == 0 {
-            continue
-        }
         let mut all = true
         for name in names {
-            if !string.starts_with(name, g.root) {
+            if !grant_admits(g, bit, name) {
                 all = false
             }
         }
         if all {
             return true
+        }
+    }
+    false
+}
+
+fn grant_admits(g: LinkGrant, bit: LinkOps, name: String) -> bool noalloc {
+    if !string.starts_with(name, g.root) {
+        return false
+    }
+    if g.any & bit != 0 {
+        return true
+    }
+    g.named & bit != 0
+        && named_key(g.keys, string.slice(name, string.byte_len(g.root), string.byte_len(name)))
+}
+
+// Whether the sorted `keys` hold `k`, by binary search.
+fn named_key(keys: List[String], k: String) -> bool noalloc {
+    let mut lo = 0u64
+    let mut hi = list.len(keys)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match list.compare_bytes(string.as_bytes(keys[mid]), string.as_bytes(k)) {
+            Less => {
+                lo = mid + 1
+            },
+            Greater => {
+                hi = mid
+            },
+            Equal => return true,
         }
     }
     false

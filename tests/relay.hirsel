@@ -180,8 +180,14 @@ fn slot_terms(pin_ns: u64) -> LinkTerms {
         list.push(mut stream_ops, op)
     }
     let mut grants: List[LinkGrant] = list.with_capacity(2)
-    list.push(mut grants, LinkGrant(root: string.from(PLACE), ops: link_ops(place_ops)))
-    list.push(mut grants, LinkGrant(root: string.from(STREAM), ops: link_ops(stream_ops)))
+    list.push(
+        mut grants,
+        LinkGrant(root: string.from(PLACE), any: link_ops(place_ops), named: 0, keys: list.new()),
+    )
+    list.push(
+        mut grants,
+        LinkGrant(root: string.from(STREAM), any: link_ops(stream_ops), named: 0, keys: list.new()),
+    )
     LinkTerms(grants: take grants, pin_ns)
 }
 
@@ -392,8 +398,14 @@ fn relayed_link_reaches_only_its_root(tasks: Tasks) -> Result[(), String] waits 
     let mut b = 0u64
     for (first, second) in bad_roots {
         let mut grants: List[LinkGrant] = list.with_capacity(2)
-        list.push(mut grants, LinkGrant(root: string.from(first), ops: 65535))
-        list.push(mut grants, LinkGrant(root: string.from(second), ops: 65535))
+        list.push(
+            mut grants,
+            LinkGrant(root: string.from(first), any: 65535, named: 0, keys: list.new()),
+        )
+        list.push(
+            mut grants,
+            LinkGrant(root: string.from(second), any: 65535, named: 0, keys: list.new()),
+        )
         let (replies, _) = result.unwrap(link_replies())
         match serve_link(mut f.pool, LinkTerms(grants: take grants, pin_ns: 0), take replies) {
             Error(Fatal(Malformed)) => {},
@@ -523,6 +535,186 @@ fn relayed_link_reaches_only_its_root(tasks: Tasks) -> Result[(), String] waits 
     if listings != lists_admitted {
         refusal(mut problems, "listings the bucket saw: ", listings)
     }
+    if string.byte_len(problems) != 0 {
+        return Error(take problems)
+    }
+    Ok(())
+}
+
+const FORK: String = "fork/"
+
+// A named grant at `fork/` for GET and create-only PUT on `keys`.
+fn named_terms(take keys: List[String]) -> LinkTerms {
+    let mut ops: List[Operation] = list.with_capacity(2)
+    list.push(mut ops, S3Fetch)
+    list.push(mut ops, S3PutConditional)
+    let mut grants: List[LinkGrant] = list.with_capacity(1)
+    list.push(
+        mut grants,
+        LinkGrant(root: string.from(FORK), any: 0, named: link_ops(ops), keys: take keys),
+    )
+    LinkTerms(grants: take grants, pin_ns: 0)
+}
+
+fn two_keys(a: String, b: String) -> List[String] {
+    let mut out: List[String] = list.with_capacity(2)
+    list.push(mut out, string.from(a))
+    list.push(mut out, string.from(b))
+    take out
+}
+
+fn key_call(op: Operation, key: String) -> LinkRequest {
+    let mut path = string.from("/")
+    wire_request.percent_encode(mut path, string.as_bytes(key), true)
+    crafted(op, path, "", op == S3PutConditional)
+}
+
+// L1 (G-103 S&R-0): a `named` grant admits the root followed by each of its
+// keys, and refuses a sibling, a prefix and an extension of a key, an
+// operation outside `named`, and a listing under the root, sending none of
+// them. The oracle is the hand-written key sets below and the bucket's own
+// record. Red when `named` is checked as a root prefix or ignored.
+@test
+fn named_grant_reaches_only_its_keys(tasks: Tasks) -> Result[(), String] waits {
+    let mut f = pooled(tasks, None, 1, 0, 1, Clean)
+    let mut problems = string.new()
+    let mut keys: List[String] = list.with_capacity(3)
+    list.push(mut keys, string.from("c/1"))
+    list.push(mut keys, string.from("c/2"))
+    list.push(mut keys, string.from("d"))
+    let (_, calls, inbox) = local_link(mut f, named_terms(take keys))
+    let admitted: Inline[String, 3] = ["fork/c/1", "fork/c/2", "fork/d"]
+    let refused: Inline[
+        String,
+        9,
+    ] = [
+        "fork/c/3",
+        "fork/e",
+        "fork/b",
+        "fork/c",
+        "fork/c/",
+        "fork/",
+        "fork/c/1x",
+        "fork/c/1/a",
+        "fork/dd",
+    ]
+    let mut i = 0u64
+    for key in admitted {
+        if was_refused(hostile_call(calls, inbox, key_call(S3PutConditional, key))) {
+            refusal(mut problems, "a named key's PUT was refused: ", i)
+        }
+        if was_refused(hostile_call(calls, inbox, key_call(S3Fetch, key))) {
+            refusal(mut problems, "a named key's GET was refused: ", i)
+        }
+        if !was_refused(hostile_call(calls, inbox, key_call(S3Erase, key))) {
+            refusal(mut problems, "an operation outside named was admitted: ", i)
+        }
+        i += 1
+    }
+    i = 0
+    for key in refused {
+        if !was_refused(hostile_call(calls, inbox, key_call(S3Fetch, key))) {
+            refusal(mut problems, "a GET outside the named keys was admitted: ", i)
+        }
+        if !was_refused(hostile_call(calls, inbox, key_call(S3PutConditional, key))) {
+            refusal(mut problems, "a PUT outside the named keys was admitted: ", i)
+        }
+        i += 1
+    }
+    let listing = crafted(S3ListObjects, "/", "list-type=2&max-keys=32&prefix=fork%2Fc%2F1", false)
+    if !was_refused(hostile_call(calls, inbox, take listing)) {
+        refusal(mut problems, "a listing under a named grant was admitted: ", 0)
+    }
+    let _ = take calls
+    let _ = take inbox
+    let report = ended_report(take f)
+    i = 0
+    for key in admitted {
+        let mut seen = 0u64
+        for r in report.requests {
+            if r.key == key {
+                seen += 1
+            }
+        }
+        if seen != 2 {
+            refusal(mut problems, "requests the bucket saw for a named key: ", seen)
+        }
+        i += 1
+    }
+    if list.len(report.requests) != 6 {
+        refusal(mut problems, "requests the bucket saw in all: ", list.len(report.requests))
+    }
+    if string.byte_len(problems) != 0 {
+        return Error(take problems)
+    }
+    Ok(())
+}
+
+// `n` sorted unique keys `k0000`, `k0001`, ...
+fn numbered_keys(n: u64) -> List[String] {
+    let mut out: List[String] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        let mut k = string.from("k")
+        let mut width = 1000u64
+        while width != 0 {
+            string.push_u64(mut k, i / width % 10)
+            width = width / 10
+        }
+        list.push(mut out, take k)
+    }
+    take out
+}
+
+// L2 (G-103 S&R-0): serving refuses each malformed `named` grant as
+// `Fatal(Malformed)`: `named` with no keys, unsorted keys, a repeated key,
+// `named` with ListObjects or ListUploads, and LINK_KEYS_MAX + 1 keys. The
+// controls, one key and exactly LINK_KEYS_MAX keys, are served. Red when
+// any of these checks is dropped from `grants_valid`.
+@test
+fn malformed_named_grants_are_refused(tasks: Tasks) -> Result[(), String] waits {
+    let mut f = pooled(tasks, None, 1, 0, 2, Clean)
+    let mut problems = string.new()
+    let mut cases: List[LinkTerms] = list.with_capacity(6)
+    list.push(mut cases, named_terms(list.new()))
+    list.push(mut cases, named_terms(two_keys("b", "a")))
+    list.push(mut cases, named_terms(two_keys("b", "b")))
+    let listings: Inline[Operation, 2] = [S3ListObjects, S3ListUploads]
+    for op in listings {
+        let mut ops: List[Operation] = list.with_capacity(2)
+        list.push(mut ops, S3Fetch)
+        list.push(mut ops, op)
+        let mut grants: List[LinkGrant] = list.with_capacity(1)
+        let mut one: List[String] = list.with_capacity(1)
+        list.push(mut one, string.from("a"))
+        list.push(
+            mut grants,
+            LinkGrant(root: string.from(FORK), any: 0, named: link_ops(ops), keys: take one),
+        )
+        list.push(mut cases, LinkTerms(grants: take grants, pin_ns: 0))
+    }
+    list.push(mut cases, named_terms(numbered_keys(LINK_KEYS_MAX + 1)))
+    let mut i = 0u64
+    for take terms in take cases {
+        let (replies, _) = result.unwrap(link_replies())
+        match serve_link(mut f.pool, take terms, take replies) {
+            Error(Fatal(Malformed)) => {},
+            _ => refusal(mut problems, "a malformed named grant was served, case ", i),
+        }
+        i += 1
+    }
+    let mut one: List[String] = list.with_capacity(1)
+    list.push(mut one, string.from("a"))
+    let (one_replies, _) = result.unwrap(link_replies())
+    if let Error(_) = serve_link(mut f.pool, named_terms(take one), take one_replies) {
+        refusal(mut problems, "a one-key named grant was refused: ", 0)
+    }
+    let (full_replies, _) = result.unwrap(link_replies())
+    if let Error(
+        _,
+    ) = serve_link(mut f.pool, named_terms(numbered_keys(LINK_KEYS_MAX)), take full_replies) {
+        refusal(mut problems, "a named grant of LINK_KEYS_MAX keys was refused: ", 0)
+    }
+    let _ = ended_report(take f)
     if string.byte_len(problems) != 0 {
         return Error(take problems)
     }
