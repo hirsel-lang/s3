@@ -37,33 +37,3 @@ pub fn content_range(b: Bytes) -> Result[Range, s3.Error] noalloc {
     }
     Ok(Range(lo, hi: last + 1, size))
 }
-
-/// Read in input order with at most one private reply outstanding per active lane.
-pub fn read_batch[P](
-    take ranges: List[s3.GetRange],
-    width: u64,
-    issue: scoped fn(u64, take s3.GetRange) -> P waits,
-    collect_reply: scoped fn(take P, u64) -> (Result[s3.Meta, s3.Error], Bytes) waits,
-) -> List[(Result[s3.Meta, s3.Error], Bytes)] waits {
-    let count = list.len(ranges)
-    let mut results: List[(Result[s3.Meta, s3.Error], Bytes)] = list.with_capacity(count)
-    let mut pending: List[(P, u64)] = list.with_capacity(width)
-    for take range in take ranges {
-        if width == 0 {
-            let s3.GetRange(buffer: take buffer, ..) = take range
-            list.push(mut results, (Error(Precondition), take buffer))
-            continue
-        }
-        let deadline = range.deadline
-        let issued = issue(list.len(pending), take range)
-        list.push(mut pending, (take issued, deadline))
-        if list.len(pending) == width || list.len(results) + list.len(pending) == count {
-            for take item in take pending {
-                let (take answer, until) = take item
-                list.push(mut results, collect_reply(take answer, until))
-            }
-            pending = list.with_capacity(width)
-        }
-    }
-    take results
-}

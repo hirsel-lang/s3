@@ -957,7 +957,7 @@ type LinkServer: send {
     bucket: Bucket,
     grants: List[LinkGrant],
     pin_ns: u64,
-    lanes: List[Sender[LaneMessage]],
+    lanes: List[LaneInbox],
     admission: Sender[Admit]
 }
 
@@ -993,11 +993,9 @@ fn start_server(mut pool: LanePool, link: LinkId, take terms: LinkTerms, take wi
         prefix: string.new(),
         style: source.style,
     )
-    let mut lanes: List[
-        Sender[LaneMessage],
-    ] = list.with_capacity(list.len(pool.client.requests.lanes))
+    let mut lanes: List[LaneInbox] = list.with_capacity(list.len(pool.client.requests.lanes))
     for lane in pool.client.requests.lanes {
-        list.push(mut lanes, channel.sender(lane))
+        list.push(mut lanes, share_lane(lane))
     }
     let LinkTerms(grants: take grants, pin_ns) = take terms
     let server = LinkServer(
@@ -1237,10 +1235,12 @@ fn serve_call(mut s: LinkServer, mut w: ServerWire, take request: LinkRequest) -
         return false
     }
     let mut in_flight = take flight
-    if let Error(_) = channel.send(s.lanes[lane], Work(take job, Some(take events_tx))) {
+    if let Error(
+        (_, take why),
+    ) = admit_lane(s.lanes[lane], Some(take events_tx), take job, s.clock) {
         in_flight.events = None
         let _ = take in_flight
-        return reply_done(mut w, Failed(link_failure(Retriable(Cancelled))))
+        return reply_done(mut w, Failed(link_failure(take why)))
     }
     // The lane's attempt ends before its lane is free, even when the link is gone.
     let mut reachable = true
@@ -1622,6 +1622,7 @@ fn link_job(s: LinkServer, take request: LinkRequest, now: u64) -> Result[Job, E
         entries: list.new(),
         relay: None,
         room,
+        range_wake: None,
     ))
 }
 
@@ -1633,7 +1634,7 @@ fn relay_parts() -> Option[u64] noalloc {
         charge.channel(bytes[LaneMessage], 2)?,
         charge.channel(bytes[LaneEvent], 2)?,
         charge.block(bytes[u64] + bytes[Sender[LaneEvent]], 0)?,
-        charge.seq(bytes[Sender[LaneMessage]], 1)?,
+        charge.seq(bytes[LaneInbox], 1)?,
         charge.seq(bytes[Task[()]], 1)?,
         charge.seq(1, 16)?,
     ]
@@ -1699,8 +1700,8 @@ pub fn relayed(
     }
     let _ = take tx
     let setup = RelayLane(end: take end, clock, input: take rx, output: take events)
-    let mut lanes: List[Sender[LaneMessage]] = list.with_capacity(1)
-    list.push(mut lanes, take input)
+    let mut lanes: List[LaneInbox] = list.with_capacity(1)
+    list.push(mut lanes, LaneInbox(input: take input, claim: None))
     let mut workers: List[Task[()]] = list.with_capacity(1)
     list.push(mut workers, task.spawn(tasks, bytes RELAY_STREAM_BYTES, take setup, relay_loop))
     let LinkFacts(
@@ -1723,6 +1724,7 @@ pub fn relayed(
         proven: false,
         lanes: take lanes,
         lane_bytes: RELAY_STREAM_BYTES,
+        serve_reserve: 0,
         output: take output,
         next: 0,
         serial: 0,
@@ -1760,6 +1762,7 @@ fn relay_loop(take setup: RelayLane) waits {
                     path: take path,
                     data: take data,
                     entries: take entries,
+                    range_wake: take wake,
                     ..,
                 ) = take job
                 let finished = Finished(Reply(
@@ -1771,7 +1774,7 @@ fn relay_loop(take setup: RelayLane) waits {
                     entries: take entries,
                 ))
                 if let Some(tx) = answer {
-                    let _ = channel.try_send(tx, take finished)
+                    finish_isolated(tx, take finished, take wake)
                 } else if let Error(_) = channel.send(output.tx, take finished) {
                     break
                 }
@@ -2059,7 +2062,7 @@ pub fn pin_lane(mut c: Client, deadline_ns: u64) -> Result[(), Error] waits {
         return Error(Retriable(Lanes))
     }
     let (reply, answer): (Sender[Result[(), Error]], Receiver[Result[(), Error]]) = channel.new(1)
-    if let Error(_) = channel.send(c.requests.lanes[0], Hold(deadline_ns - now, take reply)) {
+    if let Error(_) = channel.send(c.requests.lanes[0].input, Hold(deadline_ns - now, take reply)) {
         return Error(Retriable(Cancelled))
     }
     match channel.receive(answer) {
@@ -2071,6 +2074,6 @@ pub fn pin_lane(mut c: Client, deadline_ns: u64) -> Result[(), Error] waits {
 /// Releases this relayed client's pinned lane, if it holds one.
 pub fn unpin_lane(mut c: Client) waits {
     if c.requests.linked {
-        let _ = channel.send(c.requests.lanes[0], Unhold)
+        let _ = channel.send(c.requests.lanes[0].input, Unhold)
     }
 }

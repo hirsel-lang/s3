@@ -191,6 +191,8 @@ fn start_admits_its_reservation(tasks: Tasks, credential: Cred) -> Result[(), St
         cut: None,
         network: take model,
         after_resolve: None,
+        tail: None,
+        bandwidth: None,
         credential: string.from("AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request"),
         signing_key: result.unwrap(secret.narrow(lanes_mac(), "verify")),
         faults: take faults,

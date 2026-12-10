@@ -1,5 +1,9 @@
 const DEFAULT_LANES: u64 = 8
 
+const SERVING_LANES: u64 = 2
+
+const PART_SIZED: u64 = 5 * 1024 * 1024
+
 const MAX_ATTEMPTS: u64 = 5
 
 const THROTTLE_BACKOFF_NS: u64 = 100000000
@@ -83,7 +87,7 @@ pub type Reason: shareable + cross =
     | Malformed
     | Deadline
     | Cancelled
-    // A relayed request found no lane of its pool free by its deadline and sent nothing.
+    // No eligible lane could admit the request.
     | Lanes
 
 pub type Error: shareable + cross =
@@ -386,7 +390,8 @@ type Job: send {
     // A relayed job's link server: the lane pulls its body and hands over
     // what it reads in chunks of `data`'s capacity, never more than `room`.
     relay: Option[Sender[LaneEvent]],
-    room: u64
+    room: u64,
+    range_wake: Option[Sender[()]]
 }
 
 fn body_length(job: Job) -> u64 noalloc {
@@ -2841,6 +2846,7 @@ type LaneStart: send {
     pool: Sender[PoolMessage],
     lease: Receiver[PoolReply],
     input: Receiver[LaneMessage],
+    in_use: Option[Receiver[()]],
     wake: Sender[LaneMessage],
     output: LaneOutput,
     report: Latest[LaneCounts]
@@ -2862,6 +2868,7 @@ fn lane_loop(take setup: LaneStart) waits {
         pool: take pool,
         lease: take lease,
         input: take input,
+        in_use: take in_use,
         wake: take wake,
         output: take output,
         report: take report,
@@ -2916,8 +2923,12 @@ fn lane_loop(take setup: LaneStart) waits {
                     path: take path,
                     data: take data,
                     entries: take entries,
+                    range_wake: take wake,
                     ..,
                 ) = take job
+                if let Some(occupied) = view in_use {
+                    let _ = channel.try_receive(occupied)
+                }
                 let finished = Finished(Reply(
                     lane: lane.index,
                     ticket,
@@ -2927,7 +2938,7 @@ fn lane_loop(take setup: LaneStart) waits {
                     entries: take entries,
                 ))
                 if let Some(tx) = answer {
-                    let _ = channel.try_send(tx, take finished)
+                    finish_isolated(tx, take finished, take wake)
                 } else if let Error(_) = channel.send(lane.output.tx, take finished) {
                     break
                 }
@@ -2953,12 +2964,26 @@ fn lane_loop(take setup: LaneStart) waits {
     let _ = task.cancel_join(take timer)
 }
 
+type LaneInbox: send {
+    input: Sender[LaneMessage],
+    claim: Option[Sender[()]]
+}
+
+fn share_lane(lane: LaneInbox) -> LaneInbox noalloc {
+    let claim = match lane.claim {
+        Some(gate) => Some(channel.sender(gate)),
+        None => None,
+    }
+    LaneInbox(input: channel.sender(lane.input), claim: take claim)
+}
+
 pub opaque type Requests: send {
     bucket: Bucket,
     simulated: bool,
     proven: bool,
-    lanes: List[Sender[LaneMessage]],
+    lanes: List[LaneInbox],
     lane_bytes: u64,
+    serve_reserve: u64,
     output: Receiver[LaneEvent],
     next: u64,
     serial: u64,
@@ -3027,29 +3052,56 @@ pub fn request_counts(m: RequestMonitor, kind: RequestKind) -> RequestCounts noa
     total
 }
 
-/// Opens objects from any task through the client's lanes (std.http_range).
-/// Each call is answered on its own channel; dropping the client cancels
-/// the calls still waiting.
+// A private reply may have been withdrawn. Ring only after publishing it.
+fn finish_isolated(tx: Sender[LaneEvent], take event: LaneEvent, wake: Option[Sender[()]]) noalloc {
+    if let Ok(()) = channel.try_send(tx, take event) {
+        if let Some(bell) = wake {
+            let _ = channel.try_send(bell, ())
+        }
+    }
+}
+
+/// Opens objects from any task through the client's lanes.
 pub opaque type Opener: send {
     bucket: Bucket,
-    lanes: List[Sender[LaneMessage]],
-    clock: Clock
+    lanes: List[LaneInbox],
+    clock: Clock,
+    serve_reserve: u64,
+    turn: Sender[u64],
+    turns: Receiver[u64]
 }
 
 pub fn opener(c: Client) -> Opener {
-    share_lanes(c.requests.bucket, c.requests.lanes, c.requests.clock)
+    share_lanes(c.requests.bucket, c.requests.lanes, c.requests.clock, c.requests.serve_reserve)
 }
 
 pub fn share_opener(o: Opener) -> Opener {
-    share_lanes(o.bucket, o.lanes, o.clock)
+    share_lanes(o.bucket, o.lanes, o.clock, o.serve_reserve)
 }
 
-fn share_lanes(bucket: Bucket, lanes: List[Sender[LaneMessage]], clock: Clock) -> Opener {
-    let mut copies: List[Sender[LaneMessage]] = list.with_capacity(list.len(lanes))
+fn share_lanes(bucket: Bucket, lanes: List[LaneInbox], clock: Clock, serve_reserve: u64) -> Opener {
+    let mut copies: List[LaneInbox] = list.with_capacity(list.len(lanes))
     for lane in lanes {
-        list.push(mut copies, channel.sender(lane))
+        list.push(mut copies, share_lane(lane))
     }
-    Opener(bucket: clone(bucket), lanes: take copies, clock)
+    let (turn, turns): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let _ = channel.try_send(turn, 0)
+    Opener(
+        bucket: clone(bucket),
+        lanes: take copies,
+        clock,
+        serve_reserve,
+        turn: take turn,
+        turns: take turns,
+    )
+}
+
+fn opener_turn(o: Opener) -> u64 noalloc {
+    if let Ok(turn) = channel.try_receive(o.turns) {
+        let _ = channel.try_send(o.turn, int.wrapping_add(turn, 1))
+        return turn
+    }
+    0
 }
 
 /// The deadline `ms` milliseconds from now on the opener's clock.
@@ -3057,14 +3109,15 @@ pub fn opener_deadline_ms(o: Opener, ms: u64) -> u64 noalloc {
     clock.deadline_after_ms(host.mono_ns(o.clock), ms)
 }
 
-// One key always takes one lane: the byte sum of its path picks it.
+fn opener_admit(o: Opener, take request: Job) -> Result[Receiver[LaneEvent], (Job, Error)] waits {
+    let (tx, rx): (Sender[LaneEvent], Receiver[LaneEvent]) = channel.new(1)
+    admit_class(o.lanes, o.serve_reserve, opener_turn(o), Some(take tx), take request, o.clock)?
+    Ok(take rx)
+}
+
 fn ask(o: Opener, take job: Job) -> Result[Value, Error] waits {
-    let mut index = 0u64
-    for b in string.as_bytes(job.path) {
-        index = (index + int.widen(b)) % list.len(o.lanes)
-    }
     let deadline = job.deadline
-    let answer = match isolated_admit(o.lanes[index], take job, o.clock) {
+    let answer = match opener_admit(o, take job) {
         Ok(take reply) => take reply,
         Error((_, take problem)) => return Error(take problem),
     }
@@ -3135,6 +3188,10 @@ pub type LaneConfig: send {
     lane_bytes: u64
 }
 
+fn serving_reserve(lanes: u64) -> u64 noalloc {
+    order.min(SERVING_LANES, lanes - 1)
+}
+
 fn lane_count(config: LaneConfig) -> u64 noalloc {
     match config.requested_lanes {
         0 => DEFAULT_LANES,
@@ -3171,7 +3228,15 @@ fn client_charge(lanes: u64, renewal: bool) -> Option[u64] noalloc {
         charge.seq(1, BUCKET_PATH_BYTES)?,
         charge.seq(1, 16)?,
         charge.seq(1, 4096)?,
-        charge.seq(bytes[Sender[LaneMessage]], lanes)?,
+        charge.seq(bytes[LaneInbox], lanes)?,
+        int.checked_mul(
+            if lanes > 1 {
+                lanes - serving_reserve(lanes)
+            } else {
+                0u64
+            },
+            charge.channel(bytes[()], 1)?,
+        )?,
         charge.seq(bytes[Task[()]], lanes)?,
         charge.seq(bytes[Latest[LaneCounts]], lanes)?,
         charge.channel(bytes[LaneEvent], int.checked_mul(lanes, 2)?)?,
@@ -3279,6 +3344,7 @@ pub fn start(
     }
     let lanes = lane_count(config)
     let lane_bytes = config.lane_bytes
+    let serve_reserve = serving_reserve(lanes)
     let renewing = if has_source(source) {
         1u64
     } else {
@@ -3289,7 +3355,7 @@ pub fn start(
     if let Error(e) = resolve_peers(n, c, shared.server.name, deadline, mut peers) {
         return Error(Retriable(Net(e)))
     }
-    let mut inputs: List[Sender[LaneMessage]] = list.with_capacity(lanes)
+    let mut inputs: List[LaneInbox] = list.with_capacity(lanes)
     let mut workers: List[Task[()]] = list.with_capacity(lanes)
     let mut reports: List[Latest[LaneCounts]] = list.with_capacity(lanes)
     let initial = wire_request.LaneCounts(rows: [wire_request.EMPTY_REQUEST_COUNTS; 22])
@@ -3305,6 +3371,18 @@ pub fn start(
     let (tx, output): (Sender[LaneEvent], Receiver[LaneEvent]) = channel.new(lanes * 2)
     for index in 0u64 .. lanes {
         let (input, rx): (Sender[LaneMessage], Receiver[LaneMessage]) = channel.new(2)
+        let (
+            take claim,
+            take in_use,
+        ): (
+            Option[Sender[()]],
+            Option[Receiver[()]],
+        ) = if serve_reserve != 0 && index >= serve_reserve {
+            let (claim, in_use): (Sender[()], Receiver[()]) = channel.new(1)
+            (Some(take claim), Some(take in_use))
+        } else {
+            (None, None)
+        }
         let (lease_tx, lease): (Sender[PoolReply], Receiver[PoolReply]) = channel.new(1)
         list.push(mut replies, take lease_tx)
         let refresh: Option[Receiver[cred.Credentials]] = if !has_source(source) {
@@ -3341,13 +3419,14 @@ pub fn start(
             pool: channel.sender(pool_tx),
             lease: take lease,
             input: take rx,
+            in_use: take in_use,
             wake: channel.sender(input),
             output: take events,
             report: take report,
         )
         let worker = task.spawn(tasks, bytes lane_bytes, take setup, lane_loop)
         list.push(mut workers, take worker)
-        list.push(mut inputs, take input)
+        list.push(mut inputs, LaneInbox(input: take input, claim: take claim))
     }
     let mut renewal_report: Option[Latest[RequestCounts]] = None
     let renewal_task: Option[Task[()]] = if let Some((grant, policy)) = renewal {
@@ -3391,6 +3470,7 @@ pub fn start(
         proven: verified_loopback,
         lanes: take inputs,
         lane_bytes,
+        serve_reserve,
         output: take output,
         next: 0,
         serial: 0,
@@ -3487,34 +3567,31 @@ fn new_job(op: Operation, take path: String, take data: Bytes, deadline: u64) ->
         entries: list.new(),
         relay: None,
         room: 0,
+        range_wake: None,
+    )
+}
+
+fn rejected_reply(take job: Job, lane: u64, take why: Error) -> Reply noalloc {
+    let Job(ticket, path: take path, data: take data, entries: take entries, ..) = take job
+    Reply(
+        lane,
+        ticket,
+        path: take path,
+        result: Error(take why),
+        data: take data,
+        entries: take entries,
     )
 }
 
 fn submit(
-    input: Sender[LaneMessage],
+    lane: LaneInbox,
     index: u64,
     take request: Job,
+    clock: Clock,
 ) -> Option[Reply] waits noalloc {
-    match channel.send(input, Work(take request, None)) {
+    match admit_lane(lane, None, take request, clock) {
         Ok(()) => None,
-        Error(Closed(Work(take returned, _))) => {
-            let Job(
-                ticket,
-                path: take path,
-                data: take data,
-                entries: take entries,
-                ..,
-            ) = take returned
-            Some(Reply(
-                lane: index,
-                ticket,
-                path: take path,
-                result: Error(Retriable(Cancelled)),
-                data: take data,
-                entries: take entries,
-            ))
-        },
-        Error(_) => fail("object client submitted an invalid lane message"),
+        Error((take returned, take why)) => Some(rejected_reply(take returned, index, take why)),
     }
 }
 
@@ -3559,23 +3636,61 @@ fn receive_ticket(
     }
 }
 
-fn next_lane(mut c: Client) -> u64 noalloc {
-    let index = c.requests.next
-    c.requests.next = (index + 1) % list.len(c.requests.lanes)
+fn bulk_job(job: Job) -> bool noalloc {
+    match job.op {
+        S3Part | S3Upload | S3Complete => true,
+        S3FetchRange => job.hi - job.lo >= PART_SIZED,
+        S3Fetch => int.saturating_sub(list.capacity(job.data), list.len(job.data)) >= PART_SIZED,
+        _ => body_length(job) >= PART_SIZED,
+    }
+}
+
+fn next_lane(mut c: Client, job: Job) -> u64 noalloc {
+    let reserve = c.requests.serve_reserve
+    let (first, width) = if bulk_job(job) || job.op == S3FetchRange {
+        (reserve, list.len(c.requests.lanes) - reserve)
+    } else if reserve != 0 {
+        (0u64, reserve)
+    } else {
+        (0u64, list.len(c.requests.lanes))
+    }
+    let index = first + c.requests.next % width
+    c.requests.next = int.wrapping_add(c.requests.next, 1)
     index
 }
 
 fn run(mut c: Client, take request: Job) -> Reply waits {
-    let index = next_lane(mut c)
     let ticket = draw_tickets(mut c, 1)
     let mut job = take request
     job.ticket = ticket
-    let mut reply = match submit(c.requests.lanes[index], index, take job) {
-        Some(take result) => take result,
-        None => receive_ticket(c, ticket, 1, index, index + 1),
+    let mut reply = if c.requests.serve_reserve == 0 || bulk_job(job) || job.op == S3FetchRange {
+        let index = next_lane(mut c, job)
+        match submit(c.requests.lanes[index], index, take job, c.requests.clock) {
+            Some(take result) => take result,
+            None => receive_ticket(c, ticket, 1, index, index + 1),
+        }
+    } else {
+        run_serving(mut c, take job)
     }
-    c.requests.path = replace(mut reply.path, string.from(""))
+    c.requests.path = replace(mut reply.path, string.new())
     take reply
+}
+
+fn run_serving(mut c: Client, take request: Job) -> Reply waits {
+    let turn = c.requests.next
+    c.requests.next = int.wrapping_add(turn, 1)
+    let ticket = request.ticket
+    match admit_class(
+        c.requests.lanes,
+        c.requests.serve_reserve,
+        turn,
+        None,
+        take request,
+        c.requests.clock,
+    ) {
+        Ok(lane) => receive_ticket(c, ticket, 1, lane, lane + 1),
+        Error((take returned, take why)) => rejected_reply(take returned, 0, take why),
+    }
 }
 
 fn object_job(mut c: Client, op: Operation, key: String, take data: Bytes, deadline: u64) -> Job {
@@ -3846,9 +3961,7 @@ fn issue_read_range(o: Opener, lane: u64, take range: GetRange) -> RangeReply wa
     if lo >= hi {
         return Error((Precondition, take buffer))
     }
-    let mut job = new_job(S3FetchRange, request_path(o.bucket, key, false), take buffer, deadline)
-    job.lo = lo
-    job.hi = hi
+    let job = range_job(o, key, lo, hi, deadline, take buffer)
     match isolated_admit(o.lanes[lane], take job, o.clock) {
         Ok(take rx) => Ok(take rx),
         Error((Job(data: take data, ..), take problem)) => Error((take problem, take data)),
@@ -3872,10 +3985,354 @@ fn finish_read_range(
     }
 }
 
-/// Buffered range read through an opener. The object lane owns the connection.
+pub type RangeDone: send {
+    ticket: u64,
+    lane: u64,
+    result: Result[Meta, Error],
+    buffer: Bytes
+}
+
+type RangeSlot: send {
+    ticket: Option[u64],
+    lane: u64,
+    deadline: u64,
+    expired: bool,
+    done: Option[RangeDone]
+}
+
+/// A bounded set of accepted reads and replies awaiting collection.
+pub opaque type RangeBatch: send {
+    tx: Sender[LaneEvent],
+    rx: Receiver[LaneEvent],
+    wake: Option[Sender[()]],
+    clock: Clock,
+    slots: List[RangeSlot],
+    next: u64,
+    turn: u64
+}
+
+/// Charges the batch's reply channel and slot table. The caller funds the
+/// doorbell, request paths and range buffers separately.
+pub fn range_batch_bytes(slots: u64) -> Option[u64] noalloc {
+    int.checked_add(
+        charge.channel(bytes[LaneEvent], order.max(1, slots))?,
+        charge.seq(bytes[RangeSlot], slots)?,
+    )
+}
+
+pub fn range_batch(o: Opener, slots: u64, take wake: Sender[()]) -> RangeBatch {
+    new_range_batch(o, slots, Some(take wake))
+}
+
+fn new_range_batch(o: Opener, slots: u64, take wake: Option[Sender[()]]) -> RangeBatch {
+    let (tx, rx): (Sender[LaneEvent], Receiver[LaneEvent]) = channel.new(order.max(1, slots))
+    let mut pending: List[RangeSlot] = list.with_capacity(slots)
+    for _ in 0u64 .. slots {
+        list.push(mut pending, empty_range_slot())
+    }
+    RangeBatch(
+        tx: take tx,
+        rx: take rx,
+        wake: take wake,
+        clock: o.clock,
+        slots: take pending,
+        next: 0,
+        turn: opener_turn(o),
+    )
+}
+
+fn empty_range_slot() -> RangeSlot noalloc {
+    RangeSlot(ticket: None, lane: 0, deadline: 0, expired: false, done: None)
+}
+
+fn range_job(o: Opener, key: String, lo: u64, hi: u64, deadline: u64, take buffer: Bytes) -> Job {
+    let mut job = new_job(S3FetchRange, request_path(o.bucket, key, false), take buffer, deadline)
+    job.lo = lo
+    job.hi = hi
+    take job
+}
+
+// Bulk lanes grant one claim until the job finishes. The claim and work
+// publications do not wait. A claimed inbox has room for Work and its one
+// idle-timer Reap; none of its other producers can publish Work without a claim.
+fn try_lane(
+    lane: LaneInbox,
+    take answer: Option[Sender[LaneEvent]],
+    take request: Job,
+) -> Result[(), (Job, Error)] noalloc {
+    if let Some(claim) = lane.claim {
+        match channel.try_send(claim, ()) {
+            Ok(()) => (),
+            Error(Full(_)) => return Error((take request, Retriable(Lanes))),
+            Error(Closed(_)) => return Error((take request, Retriable(Cancelled))),
+        }
+    }
+    match channel.try_send(lane.input, Work(take request, take answer)) {
+        Ok(()) => Ok(()),
+        Error(Full(Work(take returned, _))) => {
+            assert(option.is_none(lane.claim))
+            Error((take returned, Retriable(Lanes)))
+        },
+        Error(Closed(Work(take returned, _))) => Error((take returned, Retriable(Cancelled))),
+        Error(_) => fail("object client submitted an invalid lane message"),
+    }
+}
+
+fn admit_lane(
+    lane: LaneInbox,
+    answer: Option[Sender[LaneEvent]],
+    take request: Job,
+    clock: Clock,
+) -> Result[(), (Job, Error)] waits noalloc {
+    let deadline = request.deadline
+    let mut job = take request
+    loop {
+        let now = host.mono_ns(clock)
+        if now >= deadline {
+            return Error((take job, Retriable(Deadline)))
+        }
+        let tx = match answer {
+            Some(shared) => Some(channel.sender(shared)),
+            None => None,
+        }
+        match try_lane(lane, take tx, take job) {
+            Error((take returned, Retriable(Lanes))) => {
+                job = take returned
+                host.sleep_until(clock, order.min(deadline, int.saturating_add(now, 1000000)))
+            },
+            take settled => return take settled,
+        }
+    }
+}
+
+// Each class rotates independently. A batch has at most one unfinished job
+// per lane, so a held reply cannot queue a wave of other reads behind it.
+fn try_lanes(
+    lanes: List[LaneInbox],
+    reserve: u64,
+    turn: u64,
+    slots: List[RangeSlot],
+    answer: Option[Sender[LaneEvent]],
+    take request: Job,
+) -> Result[u64, (Job, Error)] noalloc {
+    let bulk = bulk_job(request)
+    let n = list.len(lanes)
+    let count = if bulk {
+        n - reserve
+    } else {
+        n
+    }
+    let mut job = take request
+    let mut blocked = false
+    for i in 0u64 .. count {
+        let lane = if bulk {
+            reserve + (turn % count + i) % count
+        } else if i < reserve {
+            (turn % reserve + i) % reserve
+        } else {
+            reserve + (turn % (n - reserve) + i - reserve) % (n - reserve)
+        }
+        let mut busy = false
+        for slot in slots {
+            if !option.is_none(slot.ticket) && slot.lane == lane && option.is_none(slot.done) {
+                busy = true
+                break
+            }
+        }
+        if busy {
+            blocked = true
+            continue
+        }
+        let tx = match answer {
+            Some(shared) => Some(channel.sender(shared)),
+            None => None,
+        }
+        match try_lane(lanes[lane], take tx, take job) {
+            Ok(()) => return Ok(lane),
+            Error((take returned, Retriable(Lanes))) => {
+                job = take returned
+                blocked = true
+            },
+            Error((take returned, _)) => {
+                job = take returned
+            },
+        }
+    }
+    let why = if blocked {
+        Lanes
+    } else {
+        Cancelled
+    }
+    Error((take job, Retriable(why)))
+}
+
+fn admit_class(
+    lanes: List[LaneInbox],
+    reserve: u64,
+    turn: u64,
+    answer: Option[Sender[LaneEvent]],
+    take request: Job,
+    clock: Clock,
+) -> Result[u64, (Job, Error)] waits noalloc {
+    let deadline = request.deadline
+    let mut job = take request
+    loop {
+        let now = host.mono_ns(clock)
+        if now >= deadline {
+            return Error((take job, Retriable(Deadline)))
+        }
+        let tx = match answer {
+            Some(shared) => Some(channel.sender(shared)),
+            None => None,
+        }
+        match try_lanes(lanes, reserve, turn, list.new(), take tx, take job) {
+            Error((take returned, Retriable(Lanes))) => {
+                job = take returned
+                host.sleep_until(clock, order.min(deadline, int.saturating_add(now, 1000000)))
+            },
+            take settled => return take settled,
+        }
+    }
+}
+
+fn batch_submit(
+    o: Opener,
+    mut batch: RangeBatch,
+    ticket: u64,
+    take range: GetRange,
+) -> Result[(), (Error, GetRange)] {
+    let mut pending = take range
+    if pending.lo >= pending.hi {
+        return Error((Precondition, take pending))
+    }
+    let deadline = pending.deadline
+    if host.mono_ns(o.clock) >= deadline {
+        return Error((Retriable(Deadline), take pending))
+    }
+    let Some(i) = list.position(
+        batch.slots,
+        fn(slot: RangeSlot) -> bool {
+            option.is_none(slot.ticket)
+        },
+    ) else {
+        return Error((Retriable(Lanes), take pending))
+    }
+    let data = replace(mut pending.buffer, list.new())
+    let mut job = range_job(o, pending.key, pending.lo, pending.hi, deadline, take data)
+    job.ticket = ticket
+    if let Some(wake) = batch.wake {
+        job.range_wake = Some(channel.sender(wake))
+    }
+    match try_lanes(
+        o.lanes,
+        o.serve_reserve,
+        batch.turn,
+        batch.slots,
+        Some(channel.sender(batch.tx)),
+        take job,
+    ) {
+        Ok(lane) => {
+            let _ = list.set(
+                mut batch.slots,
+                i,
+                RangeSlot(ticket: Some(ticket), lane, deadline, expired: false, done: None),
+            )
+            batch.turn = int.wrapping_add(batch.turn, 1)
+            Ok(())
+        },
+        Error((Job(data: take returned, ..), take error)) => {
+            pending.buffer = take returned
+            Error((take error, take pending))
+        },
+    }
+}
+
+/// Tries to submit before the range's absolute deadline. An admission refusal
+/// returns the whole range, including its original buffer and deadline.
+pub fn submit_range(
+    o: Opener,
+    mut batch: RangeBatch,
+    take range: GetRange,
+) -> Result[u64, (Error, GetRange)] {
+    let ticket = batch.next
+    let Some(next) = int.checked_add(ticket, 1) else {
+        return Error((TooLarge, take range))
+    }
+    batch_submit(o, mut batch, ticket, take range)?
+    batch.next = next
+    Ok(ticket)
+}
+
+fn buffer_range_reply(mut batch: RangeBatch, take reply: Reply) noalloc {
+    let Reply(ticket, lane, result: take result, data: take data, ..) = take reply
+    for i in 0u64 .. list.len(batch.slots) {
+        if batch.slots[i].ticket == Some(ticket) {
+            if batch.slots[i].expired {
+                let _ = list.set(mut batch.slots, i, empty_range_slot())
+                return
+            }
+            batch.slots[i]
+                .done = Some(RangeDone(
+                ticket,
+                lane,
+                result: as_meta(take result),
+                buffer: take data,
+            ))
+            return
+        }
+    }
+    fail("range reply has no slot")
+}
+
+fn poll_ranges(mut batch: RangeBatch) noalloc {
+    while let Ok(Finished(take reply)) = channel.try_receive(batch.rx) {
+        buffer_range_reply(mut batch, take reply)
+    }
+}
+
+/// Collects the first uncollected submission if it has finished. Later
+/// replies free their lanes as soon as they are read from the reply channel.
+pub fn try_take_range(mut batch: RangeBatch) -> Option[RangeDone] noalloc {
+    poll_ranges(mut batch)
+    let mut first: Option[u64] = None
+    let mut first_ticket = MAX_U64
+    for i in 0u64 .. list.len(batch.slots) {
+        if let Some(ticket) = batch.slots[i].ticket {
+            if !batch.slots[i].expired && ticket < first_ticket {
+                first = Some(i)
+                first_ticket = ticket
+            }
+        }
+    }
+    let i = first?
+    if option.is_none(batch.slots[i].done) {
+        if host.mono_ns(batch.clock) < batch.slots[i].deadline {
+            return None
+        }
+        batch.slots[i].expired = true
+        return Some(RangeDone(
+            ticket: first_ticket,
+            lane: batch.slots[i].lane,
+            result: Error(Retriable(Deadline)),
+            buffer: list.new(),
+        ))
+    }
+    let RangeSlot(done: take done, ..) = list.set(mut batch.slots, i, empty_range_slot())
+    take done
+}
+
+/// Buffered range read through an opener, starting on the next serving lane.
 pub fn read_range(o: Opener, take range: GetRange) -> (Result[Meta, Error], Bytes) waits {
-    let deadline = range.deadline
-    finish_read_range(o, issue_read_range(o, 0, take range), deadline)
+    let GetRange(key: take key, lo, hi, deadline, buffer: take buffer) = take range
+    if lo >= hi {
+        return (Error(Precondition), take buffer)
+    }
+    let job = range_job(o, key, lo, hi, deadline, take buffer)
+    let pending = match opener_admit(o, take job) {
+        Ok(take rx) => Ok(take rx),
+        Error((Job(data: take returned, ..), take problem)) => Error((take problem, take returned)),
+    }
+    finish_read_range(o, take pending, deadline)
 }
 
 /// Number of lanes available for independent range streams.
@@ -3899,7 +4356,8 @@ pub fn read_range_joined(
     lane: u64,
     take range: GetRange,
 ) -> (Result[Meta, Error], Bytes) waits {
-    if lane >= range_lanes(o) {
+    if lane >= range_lanes(o)
+        || (lane < o.serve_reserve && range.hi > range.lo && range.hi - range.lo >= PART_SIZED) {
         let GetRange(buffer: take returned, ..) = take range
         return (Error(Precondition), take returned)
     }
@@ -3928,17 +4386,94 @@ pub fn read_ranges(
     take ranges: List[GetRange],
     streams: u64,
 ) -> List[(Result[Meta, Error], Bytes)] waits {
-    let width = order.min(list.len(ranges), order.min(streams, list.len(o.lanes)))
-    range_reads.read_batch(
-        take ranges,
-        width,
-        scoped fn(lane: u64, take range: GetRange) -> RangeReply waits {
-            issue_read_range(o, lane, take range)
-        },
-        scoped fn(take reply: RangeReply, until: u64) -> (Result[Meta, Error], Bytes) waits {
-            finish_read_range(o, take reply, until)
-        },
-    )
+    let mut input = take ranges
+    let count = list.len(input)
+    let width = order.min(count, order.min(streams, list.len(o.lanes)))
+    let mut results: List[(Result[Meta, Error], Bytes)] = list.with_capacity(count)
+    if width == 0 {
+        for take range in take input {
+            let GetRange(buffer: take data, ..) = take range
+            list.push(mut results, (Error(Precondition), take data))
+        }
+        return take results
+    }
+    for _ in 0u64 .. count {
+        list.push(mut results, (Error(Retriable(Deadline)), list.new()))
+    }
+    let mut batch = new_range_batch(o, width, None)
+    let mut next = 0u64
+    let mut outstanding = 0u64
+    loop {
+        poll_ranges(mut batch)
+        let now = host.mono_ns(o.clock)
+        let mut until = MAX_U64
+        for i in 0u64 .. width {
+            if let Some(ticket) = batch.slots[i].ticket {
+                let expired = batch.slots[i].expired
+                let deadline = batch.slots[i].deadline
+                if !option.is_none(batch.slots[i].done) {
+                    let RangeSlot(
+                        done: take done,
+                        ..,
+                    ) = list.set(mut batch.slots, i, empty_range_slot())
+                    if !expired {
+                        outstanding -= 1
+                        let RangeDone(
+                            result: take status,
+                            buffer: take data,
+                            ..,
+                        ) = option.unwrap(take done)
+                        let _ = list.set(mut results, ticket, (take status, take data))
+                    }
+                } else if !expired {
+                    if deadline <= now {
+                        batch.slots[i].expired = true
+                        outstanding -= 1
+                    } else {
+                        until = order.min(until, deadline)
+                    }
+                }
+            }
+        }
+        while next < count {
+            let placeholder = GetRange(
+                key: string.new(),
+                lo: 0,
+                hi: 0,
+                buffer: list.new(),
+                deadline: 0,
+            )
+            let range = list.set(mut input, next, take placeholder)
+            let deadline = range.deadline
+            match batch_submit(o, mut batch, next, take range) {
+                Ok(()) => {
+                    outstanding += 1
+                    until = order.min(until, deadline)
+                },
+                Error((Retriable(Lanes), take pending)) => {
+                    let _ = list.set(mut input, next, take pending)
+                    until = order.min(until, deadline)
+                    for slot in batch.slots {
+                        if option.is_none(slot.ticket) {
+                            until = order.min(until, int.saturating_add(now, 1000000))
+                            break
+                        }
+                    }
+                    break
+                },
+                Error((take problem, GetRange(buffer: take data, ..))) => {
+                    let _ = list.set(mut results, next, (Error(take problem), take data))
+                },
+            }
+            next += 1
+        }
+        if next == count && outstanding == 0 {
+            return take results
+        }
+        if let Ok(Finished(take reply)) = channel.receive_until(batch.rx, At(o.clock, until)) {
+            buffer_range_reply(mut batch, take reply)
+        }
+    }
 }
 
 /// Fetch ranges concurrently on up to `streams` lanes. Results and their
@@ -4074,26 +4609,12 @@ pub fn store_if_issue(
 ) -> Result[PendingStore, (Bytes, Error)] waits {
     let mut request = conditional_job(mut c, key, pre, take body, deadline_ns)?
     request.retry_uncertain = true
-    let index = next_lane(mut c)
-    match issue_with_reply(c.requests.lanes[index], take request) {
-        Ok(take output) => Ok(PendingStore(output: take output)),
-        Error(take returned) => {
-            let Job(path: take path, data: take data, ..) = take returned
+    match client_admit(mut c, take request) {
+        Ok((_, take output)) => Ok(PendingStore(output: take output)),
+        Error((Job(path: take path, data: take data, ..), take error)) => {
             c.requests.path = take path
-            Error((take data, Retriable(Cancelled)))
+            Error((take data, take error))
         },
-    }
-}
-
-fn issue_with_reply(
-    input: Sender[LaneMessage],
-    take request: Job,
-) -> Result[Receiver[LaneEvent], Job] waits {
-    let (tx, rx): (Sender[LaneEvent], Receiver[LaneEvent]) = channel.new(1)
-    match channel.send(input, Work(take request, Some(take tx))) {
-        Ok(()) => Ok(take rx),
-        Error(Closed(Work(take returned, _))) => Error(take returned),
-        Error(_) => fail("object client submitted an invalid lane message"),
     }
 }
 
@@ -4123,38 +4644,40 @@ pub fn isolated_request(c: Client, prefix: String, key: String) -> IsolatedReque
 }
 
 fn isolated_admit(
-    input: Sender[LaneMessage],
+    lane: LaneInbox,
     take pending: Job,
     c: Clock,
 ) -> Result[Receiver[LaneEvent], (Job, Error)] waits {
     let (tx, rx): (Sender[LaneEvent], Receiver[LaneEvent]) = channel.new(1)
-    let deadline = pending.deadline
-    let mut job = take pending
-    loop {
-        let now = host.mono_ns(c)
-        if now >= deadline {
-            return Error((take job, Retriable(Deadline)))
-        }
-        match channel.try_send(input, Work(take job, Some(channel.sender(tx)))) {
-            Ok(()) => return Ok(take rx),
-            Error(Full(Work(take returned, _))) => {
-                job = take returned
-                host.sleep_until(c, order.min(deadline, int.saturating_add(now, 1000000)))
-            },
-            Error(
-                Closed(Work(take returned, _)),
-            ) => return Error((take returned, Retriable(Cancelled))),
-            Error(_) => fail("object client submitted an invalid isolated lane message"),
-        }
-    }
+    admit_lane(lane, Some(take tx), take pending, c)?
+    Ok(take rx)
+}
+
+fn client_admit(
+    mut c: Client,
+    take request: Job,
+) -> Result[(u64, Receiver[LaneEvent]), (Job, Error)] waits {
+    let (tx, rx): (Sender[LaneEvent], Receiver[LaneEvent]) = channel.new(1)
+    let turn = c.requests.next
+    c.requests.next = int.wrapping_add(turn, 1)
+    let lane = admit_class(
+        c.requests.lanes,
+        c.requests.serve_reserve,
+        turn,
+        Some(take tx),
+        take request,
+        c.requests.clock,
+    )?
+    Ok((lane, take rx))
 }
 
 fn run_isolated(mut c: Client, mut isolated: IsolatedRequest, take request: Job) -> Reply waits {
-    let index = next_lane(mut c)
     let deadline = request.deadline
     let put = request.op == S3PutIf
-    let mut reply = match isolated_admit(c.requests.lanes[index], take request, c.requests.clock) {
-        Ok(take output) => match channel.receive_until(output, At(c.requests.clock, deadline)) {
+    let mut reply = match client_admit(mut c, take request) {
+        Ok(
+            (index, take output),
+        ) => match channel.receive_until(output, At(c.requests.clock, deadline)) {
             Ok(Finished(take arrived)) => take arrived,
             other => {
                 let why: Reason = match other {
@@ -4176,23 +4699,7 @@ fn run_isolated(mut c: Client, mut isolated: IsolatedRequest, take request: Job)
                 )
             },
         },
-        Error((take returned, take problem)) => {
-            let Job(
-                ticket,
-                path: take path,
-                data: take data,
-                entries: take entries,
-                ..,
-            ) = take returned
-            Reply(
-                lane: index,
-                ticket,
-                path: take path,
-                result: Error(take problem),
-                data: take data,
-                entries: take entries,
-            )
-        },
+        Error((take returned, take problem)) => rejected_reply(take returned, 0, take problem),
     }
     isolated.path = replace(mut reply.path, string.new())
     take reply
@@ -4553,7 +5060,8 @@ fn run_batch[S](
     on_reply: scoped fn(mut S, u64, take Reply),
 ) waits {
     let first = draw_tickets(mut c, count)
-    let width = order.min(streams, order.min(list.len(c.requests.lanes), count))
+    let first_lane = c.requests.serve_reserve
+    let width = order.min(streams, order.min(list.len(c.requests.lanes) - first_lane, count))
     let mut slots: List[u64] = list.with_capacity(width)
     let mut next = 0u64
     let mut issued = 0u64
@@ -4562,11 +5070,11 @@ fn run_batch[S](
         let lane_index = if list.len(slots) < width {
             let fresh = list.len(slots)
             list.push(mut slots, 0)
-            fresh
+            first_lane + fresh
         } else if active != 0 {
-            let reply = receive_ticket(c, first, count, 0, width)
+            let reply = receive_ticket(c, first, count, first_lane, first_lane + width)
             let ready = reply.lane
-            on_reply(mut state, slots[ready], take reply)
+            on_reply(mut state, slots[ready - first_lane], take reply)
             active -= 1
             ready
         } else {
@@ -4581,10 +5089,10 @@ fn run_batch[S](
             let mut request = take pending
             request.ticket = first + issued
             issued += 1
-            match submit(c.requests.lanes[lane_index], lane_index, take request) {
+            match submit(c.requests.lanes[lane_index], lane_index, take request, c.requests.clock) {
                 Some(take reply) => on_reply(mut state, i, take reply),
                 None => {
-                    let _ = list.set(mut slots, lane_index, i)
+                    let _ = list.set(mut slots, lane_index - first_lane, i)
                     active += 1
                     break
                 },

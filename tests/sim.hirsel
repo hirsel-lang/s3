@@ -107,8 +107,23 @@ fn wire_fixture(
     dialect: u16,
     take holds: List[sim.Hold],
 ) -> (Wire, sim.Endpoint, Task[sim.Report], Task[()]) waits {
+    wire_transport_fixture(tasks, seed, choices, dialect, take holds, 0, None, None)
+}
+
+fn wire_transport_fixture(
+    tasks: Tasks,
+    seed: u64,
+    choices: List[u64],
+    dialect: u16,
+    take holds: List[sim.Hold],
+    latency: u64,
+    tail: Option[sim.Tail],
+    bandwidth: Option[sim.Bandwidth],
+) -> (Wire, sim.Endpoint, Task[sim.Report], Task[()]) waits {
     let address = net.localhost(8080)
-    let mut first = std.sim.net.new(std.sim.net.defaults())
+    let mut transport = std.sim.net.defaults()
+    transport.latency_ns = latency
+    let mut first = std.sim.net.new(transport)
     let mut second = std.sim.net.new(std.sim.net.defaults())
     let mut ips: List[Ip] = list.new()
     list.push(mut ips, V4(127, 0, 0, 2))
@@ -126,6 +141,9 @@ fn wire_fixture(
     list.push(mut faults, SlowDown)
     list.push(mut faults, CompleteError)
     list.push(mut faults, Clean)
+    if list.len(choices) == 0 && (!option.is_none(tail) || !option.is_none(bandwidth)) {
+        list.clear(mut faults)
+    }
     let mut words: List[u64] = list.with_capacity(2 * list.len(choices))
     for choice in choices {
         list.push(mut words, choice << 61)
@@ -144,6 +162,8 @@ fn wire_fixture(
         cut: None,
         network: take first,
         after_resolve: Some(take second),
+        tail,
+        bandwidth,
         credential: string.from(access),
         signing_key: take verify,
         faults: take faults,
@@ -694,6 +714,32 @@ fn object_service_fixture(
     take holds: List[sim.Hold],
     max_body: u64,
 ) -> (s3.Client, Clock, sim.Endpoint, Task[sim.Report], Task[()]) waits {
+    object_service_lanes(
+        tasks,
+        seed,
+        tape,
+        dialect,
+        address,
+        take net_model,
+        cut,
+        take holds,
+        max_body,
+        0,
+    )
+}
+
+fn object_service_lanes(
+    tasks: Tasks,
+    seed: u64,
+    tape: String,
+    dialect: u16,
+    address: Addr,
+    take net_model: std.sim.net.Network,
+    cut: Option[sim.Cut],
+    take holds: List[sim.Hold],
+    max_body: u64,
+    lanes: u64,
+) -> (s3.Client, Clock, sim.Endpoint, Task[sim.Report], Task[()]) waits {
     let key = signing_key()
     let verify = result.unwrap(secret.narrow(key, "verify"))
     let mut faults: List[sim.Fault] = list.with_capacity(16)
@@ -725,6 +771,8 @@ fn object_service_fixture(
         cut,
         network: take net_model,
         after_resolve: None,
+        tail: None,
+        bandwidth: None,
         credential: string.from(access),
         signing_key: take verify,
         faults: take faults,
@@ -758,7 +806,7 @@ fn object_service_fixture(
         take credentials_set,
         time,
         provide.random(seed),
-        s3.LaneConfig(requested_lanes: 0, lane_bytes: 1048576),
+        s3.LaneConfig(requested_lanes: lanes, lane_bytes: 1048576),
         1000000000,
     ))
     (take client, time, endpoint, take server_task, take driver)
@@ -1716,6 +1764,8 @@ fn stall_does_not_block_healthy_client(tasks: Tasks) -> Result[(), ()] waits {
         cut: Some(sim.Cut(after: 100, apply: true, spare)),
         network: std.sim.net.new(std.sim.net.defaults()),
         after_resolve: None,
+        tail: None,
+        bandwidth: None,
         credential: string.from(access),
         signing_key: take verify,
         faults: take faults,
@@ -2852,4 +2902,325 @@ fn sim_versioned_put_and_delete_round_trip(clock: Clock, tasks: Tasks) -> Result
             && map.len(off.noncurrent) == 0
             && map.len(off.objects) == 1,
     )
+}
+
+@test
+fn default_seed_wire_trace(tasks: Tasks) -> Result[(), ()] waits {
+    let (w, server, driver) = fixture(tasks, 31, sequence("000"), 412)
+    let written = plain(w, "PUT", "/seed", "seed payload")
+    let read = plain(w, "GET", "/seed", "")
+    let missing = plain(w, "GET", "/absent", "")
+    let observed = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    assert(written.status == 200 && list.len(written.data) == 0)
+    assert(read.status == 200 && read.data == b"seed payload")
+    assert(missing.status == 404 && missing.data == b"<Error><Code>NoSuchKey</Code></Error>")
+    assert(list.len(observed.requests) == 3 && observed.writes == 1)
+    for row in observed.requests {
+        assert(row.at_ns == 0)
+    }
+    assert(observed.fragment_trace == 7091662305561445567)
+    Ok(())
+}
+
+fn range_hold(key: String, until: sim.Until) -> sim.Hold {
+    sim.Hold(method: "GET", key: clone(key), from: 1, count: 1, until: clone(until), then: Apply)
+}
+
+fn range_fixture(
+    tasks: Tasks,
+    lanes: u64,
+    take holds: List[sim.Hold],
+) -> (s3.Client, Clock, sim.Endpoint, Task[sim.Report], Task[()]) waits {
+    let address = net.localhost(8080)
+    let mut network = std.sim.net.new(std.sim.net.defaults())
+    let mut ips: List[Ip] = list.with_capacity(1)
+    list.push(mut ips, address.ip)
+    std.sim.net.resolve_as(mut network, string.from("bucket.s3.test"), take ips)
+    object_service_lanes(tasks, 7, "", 412, address, take network, None, take holds, 65536, lanes)
+}
+
+fn get_range(key: String, deadline: u64) -> s3.GetRange {
+    s3.GetRange(key: clone(key), lo: 0, hi: 1, buffer: list.with_capacity(1), deadline)
+}
+
+fn store_range_fixture(mut client: s3.Client, key: String, body: Bytes) waits {
+    let (got, _) = s3.store(mut client, key, clone(body), 1000)
+    assert(result.unwrap(take got).size == list.len(body))
+}
+
+fn bulk_range(take request: s3.Requests) -> (Result[s3.Meta, s3.Error], Bytes) waits {
+    let mut client = s3.attach(take request, None)
+    let mut ranges: List[s3.GetRange] = list.with_capacity(1)
+    list.push(mut ranges, get_range("bulk", 200))
+    let mut read = s3.fetch_ranges(mut client, take ranges, 1)
+    list.remove(mut read, 0)
+}
+
+@test
+fn serving_range_has_a_lane_during_bulk_saturation(tasks: Tasks) -> Result[(), ()] waits {
+    let mut holds: List[sim.Hold] = list.with_capacity(1)
+    list.push(mut holds, range_hold("bulk", At(100)))
+    let (take base, time, endpoint, take server, take driver) = range_fixture(tasks, 2, take holds)
+    let mut client = take base
+    store_range_fixture(mut client, "bulk", b"B")
+    store_range_fixture(mut client, "serve", b"S")
+    let o = s3.opener(client)
+    let (take request, take workers) = s3.split(take client)
+    let bulk = task.spawn(tasks, bytes 1048576, take request, bulk_range)
+    result.unwrap(sim.requested(endpoint, "GET", "bulk", 1))
+    let (served, data) = s3.read_range(o, get_range("serve", 50))
+    assert(host.mono_ns(time) < 50)
+    assert(result.unwrap(take served).size == 1 && data == b"S")
+    let (finished, other) = result.unwrap(task.join(take bulk))
+    assert(result.unwrap(take finished).size == 1 && other == b"B")
+    let _ = take o
+    let _ = take workers
+    let history = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    assert(list.len(history.requests) == 4)
+    assert(history.requests[2].key == "serve" && history.requests[2].at_ns < 50)
+    assert(history.requests[3].key == "bulk" && history.requests[3].at_ns == 100)
+    Ok(())
+}
+
+@test
+fn range_completions_keep_submit_order_and_absolute_deadlines(
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut holds: List[sim.Hold] = list.with_capacity(2)
+    list.push(mut holds, range_hold("first", At(100)))
+    list.push(mut holds, range_hold("late", At(200)))
+    let (take base, time, _, take server, take driver) = range_fixture(tasks, 3, take holds)
+    let mut client = take base
+    store_range_fixture(mut client, "first", b"F")
+    store_range_fixture(mut client, "fast", b"S")
+    store_range_fixture(mut client, "late", b"L")
+    let o = s3.opener(client)
+    let (wake, ready): (Sender[()], Receiver[()]) = channel.new(1)
+    let room = option.unwrap(s3.range_batch_bytes(3))
+    let mut batch = result.unwrap(
+        bound bytes room {
+            s3.range_batch(o, 3, take wake)
+        },
+    )
+    let first = result.unwrap(s3.submit_range(o, mut batch, get_range("first", 150)))
+    let fast = result.unwrap(s3.submit_range(o, mut batch, get_range("fast", 50)))
+    result.unwrap(channel.receive_until(ready, At(time, 50)))
+    assert(host.mono_ns(time) == 0 && option.is_none(s3.try_take_range(mut batch)))
+    let late = result.unwrap(s3.submit_range(o, mut batch, get_range("late", 50)))
+    // The first GET is still held when the third one's absolute deadline fires.
+    host.sleep_until(time, 50)
+    assert(option.is_none(s3.try_take_range(mut batch)))
+    host.sleep_until(time, 100)
+    // Let the first lane publish completion if its timer and ours fired together.
+    while let Ok(()) = channel.receive_until(ready, At(time, 150)) {
+        if let Some(done) = s3.try_take_range(mut batch) {
+            assert(done.ticket == first && done.buffer == b"F")
+            assert(result.unwrap(clone(done.result)).size == 1)
+            break
+        }
+    }
+    let second = option.unwrap(s3.try_take_range(mut batch))
+    assert(second.ticket == fast && second.buffer == b"S")
+    assert(result.unwrap(clone(second.result)).size == 1)
+    let timed_out = option.unwrap(s3.try_take_range(mut batch))
+    assert(timed_out.ticket == late)
+    let Error(Retriable(Deadline)) = view timed_out.result else {
+        return Error(())
+    }
+    assert(host.mono_ns(time) < 150)
+    assert(option.is_none(s3.try_take_range(mut batch)))
+    let _ = take batch
+    let _ = take o
+    let _ = take client
+    let history = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    assert(history.requests[3].key == "fast" && history.requests[3].at_ns == 0)
+    assert(history.requests[4].key == "first" && history.requests[4].at_ns == 100)
+    Ok(())
+}
+
+@test
+fn read_ranges_refills_a_lane_behind_a_held_reply(tasks: Tasks) -> Result[(), ()] waits {
+    let mut holds: List[sim.Hold] = list.with_capacity(1)
+    list.push(mut holds, range_hold("first", Requested("GET", "third", 1)))
+    let (take base, time, _, take server, take driver) = range_fixture(tasks, 3, take holds)
+    let mut client = take base
+    store_range_fixture(mut client, "first", b"1")
+    store_range_fixture(mut client, "second", b"2")
+    store_range_fixture(mut client, "third", b"3")
+    let mut ranges: List[s3.GetRange] = list.with_capacity(3)
+    list.push(mut ranges, get_range("first", 80))
+    list.push(mut ranges, get_range("second", 50))
+    list.push(mut ranges, get_range("third", 50))
+    let rows = s3.read_ranges(s3.opener(client), take ranges, 2)
+    assert(list.len(rows) == 3 && host.mono_ns(time) < 50)
+    let mut expected = b'1'
+    for (status, data) in rows {
+        assert(result.unwrap(clone(status)).size == 1 && list.len(data) == 1 && data[0] == expected)
+        expected += 1
+    }
+    let _ = take client
+    let history = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    assert(history.requests[3].key == "second" && history.requests[3].at_ns < 50)
+    assert(history.requests[4].key == "first" && history.requests[4].at_ns < 50)
+    Ok(())
+}
+
+@test
+fn tail_model_keeps_the_base_jitter_and_scripted_hold(tasks: Tasks) -> Result[(), ()] waits {
+    let mut holds: List[sim.Hold] = list.with_capacity(1)
+    list.push(mut holds, range_hold("script", At(900)))
+    let (
+        w,
+        _,
+        take server,
+        take driver,
+    ) = wire_transport_fixture(
+        tasks,
+        92,
+        list.new(),
+        412,
+        take holds,
+        17,
+        Some(sim.Tail(jitter_ns: 4, tail_ns: 500, tail_ppm: 500000)),
+        None,
+    )
+    assert(plain(w, "GET", "/script", "").status == 404 && host.mono_ns(w.time) == 900)
+    let mut tails = 0u64
+    let mut jitter: u64 = 0
+    for _ in 0u64 .. 64 {
+        let start = host.mono_ns(w.time)
+        assert(plain(w, "GET", "/tail", "").status == 404)
+        let elapsed = host.mono_ns(w.time) - start
+        let ordinary = if elapsed >= 517 {
+            tails += 1
+            elapsed - 500
+        } else {
+            elapsed
+        }
+        assert(ordinary >= 17 && ordinary <= 20)
+        jitter |= 1u64 << int.truncate(ordinary - 17)
+    }
+    let history = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    assert(tails >= 16 && tails <= 48 && jitter == 15)
+    assert(list.len(history.requests) == 65 && history.requests[0].at_ns == 900)
+    Ok(())
+}
+
+const BANDWIDTH_REQ: String = "GET /rate HTTP/1.1\r\nHost: s3.test\r\nContent-Length: 0\r\n\r\n"
+
+fn bandwidth_wire(take args: (Wire, bool)) -> (u64, u64, u64) waits {
+    let (take w, read) = take args
+    let until = At(w.time, 1000000)
+    let conn = result.unwrap(host.connect(w.network, w.address, until))
+    let (take input, take output) = net.split(take conn)
+    let mut reader = take input
+    let mut writer = take output
+    send_raw(mut writer, string.as_bytes(BANDWIDTH_REQ), until)
+    let sent = host.mono_ns(w.time)
+    let mut received: Bytes = list.with_capacity(1024)
+    if read {
+        while result.unwrap(host.recv_bounded(mut reader, mut received, 64, until)) != 0 {}
+    }
+    (sent, host.mono_ns(w.time), list.len(received))
+}
+
+@test
+fn bandwidth_paces_each_connection_and_the_shared_link(tasks: Tasks) -> Result[(), ()] waits {
+    let (
+        w,
+        _,
+        take server,
+        take driver,
+    ) = wire_transport_fixture(
+        tasks,
+        55,
+        list.new(),
+        412,
+        list.new(),
+        0,
+        None,
+        Some(sim.Bandwidth(per_conn_bytes_per_sec: 250000000, total_bytes_per_sec: 500000000)),
+    )
+    let (sent, done, received) = bandwidth_wire((take w, true))
+    assert(sent == 4 * string.byte_len(BANDWIDTH_REQ))
+    assert(received > 0 && done - sent == 4 * received)
+    let history = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    assert(list.len(history.requests) == 1 && history.requests[0].at_ns == sent)
+    let (
+        w,
+        _,
+        take server,
+        take driver,
+    ) = wire_transport_fixture(
+        tasks,
+        56,
+        list.new(),
+        412,
+        list.new(),
+        0,
+        None,
+        Some(sim.Bandwidth(per_conn_bytes_per_sec: 0, total_bytes_per_sec: 500000000)),
+    )
+    let second = Wire(
+        network: w.network,
+        time: w.time,
+        key: secret.share(w.key),
+        address: w.address,
+    )
+    let parallel = task.spawn(tasks, bytes 1048576, (take second, false), bandwidth_wire)
+    let (a, _, _) = bandwidth_wire((take w, false))
+    let (b, _, _) = result.unwrap(task.join(take parallel))
+    let history = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    assert(order.max(a, b) == 4 * string.byte_len(BANDWIDTH_REQ))
+    assert(list.len(history.requests) == 2 && history.requests[1].at_ns == order.max(a, b))
+    Ok(())
+}
+
+@test
+fn serving_overflow_waits_for_an_idle_bulk_lane(tasks: Tasks) -> Result[(), ()] waits {
+    let mut holds: List[sim.Hold] = list.with_capacity(3)
+    list.push(mut holds, range_hold("bulk", At(80)))
+    list.push(mut holds, range_hold("first", At(100)))
+    list.push(mut holds, range_hold("second", At(100)))
+    let (take base, time, endpoint, take server, take driver) = range_fixture(tasks, 3, take holds)
+    let mut client = take base
+    store_range_fixture(mut client, "bulk", b"B")
+    store_range_fixture(mut client, "first", b"1")
+    store_range_fixture(mut client, "second", b"2")
+    store_range_fixture(mut client, "overflow", b"3")
+    let o = s3.opener(client)
+    let (take request, take workers) = s3.split(take client)
+    let bulk = task.spawn(tasks, bytes 1048576, take request, bulk_range)
+    result.unwrap(sim.requested(endpoint, "GET", "bulk", 1))
+    let (wake, _ready): (Sender[()], Receiver[()]) = channel.new(1)
+    let mut batch = s3.range_batch(o, 3, take wake)
+    let _ = result.unwrap(s3.submit_range(o, mut batch, get_range("first", 150)))
+    let _ = result.unwrap(s3.submit_range(o, mut batch, get_range("second", 150)))
+    result.unwrap(sim.requested(endpoint, "GET", "first", 1))
+    result.unwrap(sim.requested(endpoint, "GET", "second", 1))
+    let Error(
+        (Retriable(Lanes), take returned),
+    ) = s3.submit_range(o, mut batch, get_range("overflow", 90)) else {
+        return Error(())
+    }
+    assert(list.capacity(returned.buffer) == 1 && returned.deadline == 90)
+    let (finished, other) = result.unwrap(task.join(take bulk))
+    assert(result.unwrap(take finished).size == 1 && other == b"B")
+    let _ = result.unwrap(s3.submit_range(o, mut batch, take returned))
+    host.sleep_until(time, 90)
+    let _ = take batch
+    let _ = take o
+    let _ = take workers
+    let history = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    assert(history.requests[4].key == "bulk" && history.requests[4].at_ns == 80)
+    assert(history.requests[5].key == "overflow" && history.requests[5].at_ns == 80)
+    Ok(())
 }

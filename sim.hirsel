@@ -59,6 +59,21 @@ pub type Request: send {
     at_ns: u64
 }
 
+/// Adds uniform jitter in [0, jitter_ns) and independently adds tail_ns
+/// with probability tail_ppm / 1,000,000. Scripted holds take precedence.
+pub type Tail: send {
+    jitter_ns: u64,
+    tail_ns: u64,
+    tail_ppm: u64
+}
+
+/// Paces each wire fragment in virtual time. Uploads and downloads have
+/// separate shared queues. A zero rate is unlimited.
+pub type Bandwidth: send {
+    per_conn_bytes_per_sec: u64,
+    total_bytes_per_sec: u64
+}
+
 pub type Config: send {
     address: Addr,
     cut: Option[Cut],
@@ -66,6 +81,8 @@ pub type Config: send {
     // Network with any is refused; sim.s3_node severs nodes instead.
     network: std.sim.net.Network,
     after_resolve: Option[std.sim.net.Network],
+    tail: Option[Tail],
+    bandwidth: Option[Bandwidth],
     credential: String,
     signing_key: Secret,
     faults: List[Fault],
@@ -1255,7 +1272,15 @@ type Schedule {
     counts: Map[RequestKey, Progress],
     pending: List[Pending],
     watches: List[Watch],
-    timers: Map[u64, Task[()]]
+    timers: Map[u64, Task[()]],
+    upload_until: u64,
+    download_until: u64
+}
+
+type Waiting {
+    op: NetOp,
+    call: Call[NetOp],
+    transfer: Option[(u64, u64)]
 }
 
 type Peer {
@@ -1267,7 +1292,8 @@ type Peer {
     cursor: std.http1.Cursor,
     incoming: Bytes,
     outgoing: Bytes,
-    waiting: Option[(NetOp, Call[NetOp])],
+    waiting: Option[Waiting],
+    uploading: Option[Waiting],
     sent: u64,
     read_closed: bool,
     write_closed: bool,
@@ -1290,6 +1316,7 @@ fn new_peer(
         incoming: list.new(),
         outgoing: list.new(),
         waiting: None,
+        uploading: None,
         sent: 0,
         read_closed: false,
         write_closed: false,
@@ -1586,6 +1613,7 @@ fn send(
     mut peer: Peer,
     prefix: u64,
     tail: u64,
+    count: Option[u64],
     mut served: Served[NetOp],
     take call: Call[NetOp],
 ) {
@@ -1605,7 +1633,7 @@ fn send(
         return
     }
     let limit = order.min(config.fragment_bytes, list.len(data))
-    let count = 1 + std.sim.world.pick(mut peer.plan, limit)
+    let count = fragment(mut peer, limit, count)
     if answer(mut served, take call, Count(count)) {
         list.append(mut peer.incoming, list.slice(data, 0, count))
     }
@@ -1615,6 +1643,7 @@ fn recv(
     config: Config,
     mut peer: Peer,
     room: u64,
+    count: Option[u64],
     mut trace: u64,
     mut served: Served[NetOp],
     take call: Call[NetOp],
@@ -1633,10 +1662,7 @@ fn recv(
         config.fragment_bytes,
         order.min(room, list.len(peer.outgoing) - peer.sent),
     )
-    let count: u64 = match limit {
-        0 => 0,
-        _ => 1 + std.sim.world.pick(mut peer.plan, limit)
-    }
+    let count = fragment(mut peer, limit, count)
     let staged = provide.fill(
         mut served,
         mut c,
@@ -1650,24 +1676,94 @@ fn recv(
     accepted
 }
 
+fn fragment(mut peer: Peer, limit: u64, chosen: Option[u64]) -> u64 noalloc {
+    match chosen {
+        Some(n) => n,
+        None if limit == 0 => 0,
+        None => 1 + std.sim.world.pick(mut peer.plan, limit),
+    }
+}
+
+fn wire_ns(count: u64, rate: u64) -> u64 noalloc {
+    if rate == 0 {
+        return 0
+    }
+    int.div_ceil(int.saturating_mul(count, 1000000000), rate)
+}
+
+fn pace(model: Bandwidth, mut shared: u64, now: u64, count: u64) -> u64 noalloc {
+    let own = int.saturating_add(now, wire_ns(count, model.per_conn_bytes_per_sec))
+    if model.total_bytes_per_sec == 0 || count == 0 {
+        return own
+    }
+    shared = int.saturating_add(order.max(now, shared), wire_ns(count, model.total_bytes_per_sec))
+    order.max(own, shared)
+}
+
+fn transfer(
+    config: Config,
+    mut schedule: Schedule,
+    mut peer: Peer,
+    now: u64,
+    op: NetOp,
+) -> Option[(u64, u64)] noalloc {
+    let model = config.bandwidth?
+    match op {
+        Send(prefix: prefix, tail: tail, ..) if !matches_closed(peer.state) => {
+            let count = fragment(mut peer, order.min(config.fragment_bytes, prefix + tail), None)
+            Some((count, pace(model, mut schedule.upload_until, now, count)))
+        },
+        Recv(room: room, max: max, ..) => {
+            if let Sending = peer.state {
+                let limit = order.min(
+                    config.fragment_bytes,
+                    order.min(order.min(room, max), list.len(peer.outgoing) - peer.sent),
+                )
+                let count = fragment(mut peer, limit, None)
+                return Some((count, pace(model, mut schedule.download_until, now, count)))
+            }
+            None
+        },
+        _ => None,
+    }
+}
+
 // A stalled peer's reads park like a held request's; its Schedule timer wakes them at the
 // stall's end, so one stalled connection never holds up the others.
 fn operate(
     config: Config,
+    mut schedule: Schedule,
     mut bucket: Bucket,
     mut peer: Peer,
     clock: Clock,
     op: NetOp,
+    paced: Option[u64],
     mut served: Served[NetOp],
     take call: Call[NetOp],
 ) -> bool {
     if is_read(op) && (is_parked(peer.state) || stalled(peer, clock)) {
-        peer.waiting = Some((op, take call))
+        peer.waiting = Some(Waiting(op, call: take call, transfer: None))
         return true
+    }
+    let mut count = paced
+    if option.is_none(count) && !option.is_none(config.bandwidth) {
+        let now = host.mono_ns(clock)
+        if let Some((size, at)) = transfer(config, mut schedule, mut peer, now, op) {
+            if at > now {
+                let pending = Waiting(op, call: take call, transfer: Some((size, at)))
+                if let Send(..) = op {
+                    peer.uploading = Some(take pending)
+                } else {
+                    peer.waiting = Some(take pending)
+                }
+                return true
+            }
+            count = Some(size)
+        }
     }
     match op {
         Send(prefix: prefix, tail: tail, ..) => {
-            send(config, mut peer, prefix, tail, mut served, take call)
+            send(config, mut peer, prefix, tail, count, mut served, take call)
             true
         },
         Recv(
@@ -1678,6 +1774,7 @@ fn operate(
             config,
             mut peer,
             order.min(room, max),
+            count,
             mut bucket.fragment_trace,
             mut served,
             take call,
@@ -1816,31 +1913,47 @@ fn arm(mut schedule: Schedule, at: u64, tasks: Tasks, network: Net, clock: Clock
 
 // A request no hold selects waits the link's propagation time before it is decided.
 fn enqueue(
-    holds: List[Hold],
-    latency_ns: u64,
+    config: Config,
     mut schedule: Schedule,
-    peer: Peer,
+    mut peer: Peer,
     take input: Incoming,
     tasks: Tasks,
     network: Net,
     clock: Clock,
 ) {
     let n = note_request(mut schedule.counts, input.target)
-    let mut until: Until = if latency_ns == 0 {
-        At(0)
-    } else {
-        At(int.saturating_add(host.mono_ns(clock), latency_ns))
-    }
-    let mut then: Then = Apply
-    for hold in holds {
+    let mut selected: Option[(Until, Then)] = None
+    for hold in config.holds {
         if hold.method == input.target.method
             && hold.key == input.target.key
             && n >= hold.from
             && n - hold.from < hold.count {
-            until = clone(hold.until)
-            then = hold.then
+            selected = Some((clone(hold.until), hold.then))
             break
         }
+    }
+    let (take until, then) = match take selected {
+        Some(take script) => take script,
+        None => {
+            let mut latency = std.sim.net.latency_ns(config.network)
+            if let Some(tail) = config.tail {
+                if tail.jitter_ns != 0 {
+                    latency = int.saturating_add(
+                        latency,
+                        std.sim.world.pick(mut peer.plan, tail.jitter_ns),
+                    )
+                }
+                if std.sim.world.pick(mut peer.plan, 1000000) < tail.tail_ppm {
+                    latency = int.saturating_add(latency, tail.tail_ns)
+                }
+            }
+            let at = if latency == 0 {
+                0u64
+            } else {
+                int.saturating_add(host.mono_ns(clock), latency)
+            }
+            (At(at), Apply)
+        },
     }
     if let At(at) = until {
         arm(mut schedule, at, tasks, network, clock)
@@ -1958,8 +2071,23 @@ fn sever(
         if let Some(take found) = map.remove(mut peers, id) {
             let mut peer = take found
             complete(mut peer, Decision(response: None, reset: true, applied: false, head: false))
-            if let Some((op, take parked)) = replace(mut peer.waiting, None) {
-                if !operate(config, mut bucket, mut peer, clock, op, mut port, take parked) {
+            if let Some(Waiting(op, call: take parked, ..)) = replace(mut peer.waiting, None) {
+                if !operate(
+                    config,
+                    mut schedule,
+                    mut bucket,
+                    mut peer,
+                    clock,
+                    op,
+                    None,
+                    mut port,
+                    take parked,
+                ) {
+                    withdrawn += 1
+                }
+            }
+            if let Some(Waiting(call: take upload, ..)) = replace(mut peer.uploading, None) {
+                if !answer(mut port, take upload, Failed(Reset)) {
                     withdrawn += 1
                 }
             }
@@ -2003,6 +2131,8 @@ fn flush(
     mut peers: Map[u64, Peer],
     mut port: Served[NetOp],
     clock: Clock,
+    tasks: Tasks,
+    network: Net,
     mut withdrawn: u64,
 ) {
     while let Some(i) = ready_pending(schedule, clock) {
@@ -2058,40 +2188,126 @@ fn flush(
         if let Some(take socket_peer) = map.remove(mut peers, id) {
             let mut peer = take socket_peer
             complete(mut peer, decision)
-            if let Some((op, take call)) = replace(mut peer.waiting, None) {
-                if !operate(config, mut bucket, mut peer, clock, op, mut port, take call) {
+            if let Some(Waiting(op, call: take call, ..)) = replace(mut peer.waiting, None) {
+                if !operate(
+                    config,
+                    mut schedule,
+                    mut bucket,
+                    mut peer,
+                    clock,
+                    op,
+                    None,
+                    mut port,
+                    take call,
+                ) {
                     withdrawn += 1
                 }
+                arm_transfer(mut schedule, peer, tasks, network, clock)
             }
             map.insert(mut peers, id, take peer)
         }
     }
 }
 
-// Re-runs each parked read whose peer is neither held nor stalled any more.
+fn arm_transfer(mut schedule: Schedule, peer: Peer, tasks: Tasks, network: Net, clock: Clock) {
+    if let Some(Waiting(transfer: Some((_, at)), ..)) = peer.waiting {
+        arm(mut schedule, at, tasks, network, clock)
+    }
+    if let Some(Waiting(transfer: Some((_, at)), ..)) = peer.uploading {
+        arm(mut schedule, at, tasks, network, clock)
+    }
+}
+
+fn advance(
+    config: Config,
+    gate: Gate,
+    mut schedule: Schedule,
+    mut bucket: Bucket,
+    mut peer: Peer,
+    tasks: Tasks,
+    network: Net,
+    clock: Clock,
+) {
+    let before = list.len(bucket.requests)
+    if let Some(take input) = received(gate, mut bucket, mut peer, clock) {
+        enqueue(config, mut schedule, mut peer, take input, tasks, network, clock)
+    } else if list.len(bucket.requests) != before {
+        let done = bucket.requests[before]
+        let target = RequestKey(method: clone(done.method), key: clone(done.key))
+        let _ = note_request(mut schedule.counts, target)
+    }
+}
+
 fn wake(
     config: Config,
+    gate: Gate,
+    mut schedule: Schedule,
     mut bucket: Bucket,
     mut peers: Map[u64, Peer],
     mut port: Served[NetOp],
     clock: Clock,
+    tasks: Tasks,
+    network: Net,
     mut withdrawn: u64,
 ) {
-    let mut due: List[u64] = list.new()
+    let mut due: List[(u64, bool)] = list.new()
     for (id, peer) in peers {
-        if let Some(_) = peer.waiting {
-            if !is_parked(peer.state) && !stalled(peer, clock) {
-                list.push(mut due, id)
+        if let Some(waiting) = peer.waiting {
+            let ready = match waiting.transfer {
+                Some((_, at)) => host.mono_ns(clock) >= at,
+                None => !is_parked(peer.state) && !stalled(peer, clock),
+            }
+            if ready {
+                list.push(mut due, (id, false))
+            }
+        }
+        if let Some(Waiting(transfer: Some((_, at)), ..)) = peer.uploading {
+            if host.mono_ns(clock) >= at {
+                list.push(mut due, (id, true))
             }
         }
     }
-    for id in due {
+    for (id, upload) in due {
         if let Some(take found) = map.remove(mut peers, id) {
             let mut peer = take found
-            if let Some((op, take call)) = replace(mut peer.waiting, None) {
-                if !operate(config, mut bucket, mut peer, clock, op, mut port, take call) {
+            let pending = if upload {
+                replace(mut peer.uploading, None)
+            } else {
+                replace(mut peer.waiting, None)
+            }
+            if let Some(Waiting(op, call: take call, transfer)) = take pending {
+                let count = match transfer {
+                    Some((size, _)) => Some(size),
+                    None => None,
+                }
+                if !operate(
+                    config,
+                    mut schedule,
+                    mut bucket,
+                    mut peer,
+                    clock,
+                    op,
+                    count,
+                    mut port,
+                    take call,
+                ) {
                     withdrawn += 1
                 }
+                if upload {
+                    if option.is_none(peer.uploading) {
+                        advance(
+                            config,
+                            gate,
+                            mut schedule,
+                            mut bucket,
+                            mut peer,
+                            tasks,
+                            network,
+                            clock,
+                        )
+                    }
+                }
+                arm_transfer(mut schedule, peer, tasks, network, clock)
             }
             map.insert(mut peers, id, take peer)
         }
@@ -2110,6 +2326,9 @@ pub fn serve(
     assert(n.fragment_bytes != 0)
     assert(n.exists_status == 412 || n.exists_status == 304)
     assert(!std.sim.net.interrupted(n.network))
+    if let Some(tail) = n.tail {
+        assert(tail.tail_ppm <= 1000000)
+    }
     let mut port = take served
     let gate = Gate(
         rules: Rules(
@@ -2131,6 +2350,8 @@ pub fn serve(
         pending: list.new(),
         watches: list.new(),
         timers: map.new(),
+        upload_until: 0,
+        download_until: 0,
     )
     let mut dns_changed = false
     let mut withdrawn = 0u64
@@ -2152,8 +2373,30 @@ pub fn serve(
             // A client registration ends with its socket; the call needs no reply.
             let _: u64 = list.swap_remove(mut clients, i)
             notify(mut schedule, mut port)
-            flush(n, gate, mut schedule, mut bucket, mut peers, mut port, clock, mut withdrawn)
-            wake(n, mut bucket, mut peers, mut port, clock, mut withdrawn)
+            flush(
+                n,
+                gate,
+                mut schedule,
+                mut bucket,
+                mut peers,
+                mut port,
+                clock,
+                tasks,
+                network,
+                mut withdrawn,
+            )
+            wake(
+                n,
+                gate,
+                mut schedule,
+                mut bucket,
+                mut peers,
+                mut port,
+                clock,
+                tasks,
+                network,
+                mut withdrawn,
+            )
             continue
         }
         match op {
@@ -2236,37 +2479,50 @@ pub fn serve(
                 if let Some(id) = socket(op) {
                     if let Some(take found) = map.remove(mut peers, id) {
                         let mut entry = take found
-                        if !operate(n, mut bucket, mut entry, clock, op, mut port, take call) {
+                        if !operate(
+                            n,
+                            mut schedule,
+                            mut bucket,
+                            mut entry,
+                            clock,
+                            op,
+                            None,
+                            mut port,
+                            take call,
+                        ) {
                             withdrawn += 1
                         }
                         if let Send(..) = op {
-                            let before = list.len(bucket.requests)
-                            if let Some(take input) = received(gate, mut bucket, mut entry, clock) {
-                                enqueue(
-                                    n.holds,
-                                    std.sim.net.latency_ns(n.network),
+                            if option.is_none(entry.uploading) {
+                                advance(
+                                    n,
+                                    gate,
                                     mut schedule,
-                                    entry,
-                                    take input,
+                                    mut bucket,
+                                    mut entry,
                                     tasks,
                                     network,
                                     clock,
                                 )
-                            } else if list.len(bucket.requests) != before {
-                                let done = bucket.requests[before]
-                                let target = RequestKey(
-                                    method: clone(done.method),
-                                    key: clone(done.key),
-                                )
-                                let _ = note_request(mut schedule.counts, target)
                             }
                         }
+                        arm_transfer(mut schedule, entry, tasks, network, clock)
                         if !entry.read_closed || !entry.write_closed {
                             map.insert(mut peers, id, take entry)
-                        } else if let Some((_, take parked)) = replace(mut entry.waiting, None) {
-                            // A released peer's parked read ends with it.
-                            if !answer(mut port, take parked, Failed(Reset)) {
-                                withdrawn += 1
+                        } else {
+                            if let Some(
+                                Waiting(call: take parked, ..),
+                            ) = replace(mut entry.waiting, None) {
+                                if !answer(mut port, take parked, Failed(Reset)) {
+                                    withdrawn += 1
+                                }
+                            }
+                            if let Some(
+                                Waiting(call: take upload, ..),
+                            ) = replace(mut entry.uploading, None) {
+                                if !answer(mut port, take upload, Failed(Reset)) {
+                                    withdrawn += 1
+                                }
                             }
                         }
                     } else {
@@ -2278,8 +2534,45 @@ pub fn serve(
             }
         }
         notify(mut schedule, mut port)
-        flush(n, gate, mut schedule, mut bucket, mut peers, mut port, clock, mut withdrawn)
-        wake(n, mut bucket, mut peers, mut port, clock, mut withdrawn)
+        flush(
+            n,
+            gate,
+            mut schedule,
+            mut bucket,
+            mut peers,
+            mut port,
+            clock,
+            tasks,
+            network,
+            mut withdrawn,
+        )
+        wake(
+            n,
+            gate,
+            mut schedule,
+            mut bucket,
+            mut peers,
+            mut port,
+            clock,
+            tasks,
+            network,
+            mut withdrawn,
+        )
+        if !option.is_none(n.bandwidth) {
+            notify(mut schedule, mut port)
+            flush(
+                n,
+                gate,
+                mut schedule,
+                mut bucket,
+                mut peers,
+                mut port,
+                clock,
+                tasks,
+                network,
+                mut withdrawn,
+            )
+        }
     }
     report(take bucket, next - 1, withdrawn, take connects, take admitted_peers)
 }

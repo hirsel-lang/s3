@@ -4,12 +4,12 @@ fn batch_test_client(
     clock: Clock,
     width: u64,
 ) -> (Requests, List[Receiver[LaneMessage]], Sender[LaneEvent]) {
-    let mut lanes: List[Sender[LaneMessage]] = list.with_capacity(width)
+    let mut lanes: List[LaneInbox] = list.with_capacity(width)
     let mut inputs: List[Receiver[LaneMessage]] = list.with_capacity(width)
     let (tx, rx): (Sender[LaneEvent], Receiver[LaneEvent]) = channel.new(width + 1)
     for _ in 0u64 .. width {
         let (lane, input): (Sender[LaneMessage], Receiver[LaneMessage]) = channel.new(2)
-        list.push(mut lanes, take lane)
+        list.push(mut lanes, LaneInbox(input: take lane, claim: None))
         list.push(mut inputs, take input)
     }
     let bucket = Bucket(endpoint: "", aws_region: "", bucket: "batch", prefix: "", style: Path)
@@ -20,6 +20,7 @@ fn batch_test_client(
         proven: true,
         lanes: take lanes,
         lane_bytes: 0,
+        serve_reserve: 0,
         output: take rx,
         next: 0,
         serial: 20,
@@ -518,10 +519,8 @@ fn opener_dispatch_scratch_is_lane_bounded_holds(tasks: Tasks) -> bool waits {
             let c = attach(take requests, None)
             let o = opener(c)
             let peer = task.spawn(tasks, bytes 65536, (take inputs, count), opener_batch_peer)
-            let scratch = option.unwrap(charge.seq(bytes[(RangeReply, u64)], width))
-            let room = batch_test_output_rows(count)
-                + scratch
-                + width * (ISOLATED_REPLY_BYTES + 128)
+            let scratch = option.unwrap(range_batch_bytes(width))
+            let room = batch_test_output_rows(count) + scratch + width * 128
             let ranges = batch_test_ranges(count, false)
             let checked = bound bytes room {
                 let rows = read_ranges(o, take ranges, width)
@@ -599,7 +598,7 @@ fn opener_ask_deadline_holds(n: Net, c: Clock, tasks: Tasks) -> bool waits {
     let lane = view o.lanes[0]
     let slow_deadline = opener_deadline_ms(o, 1000)
     let slow = new_job(S3Fetch, request_path(o.bucket, "key", false), list.new(), slow_deadline)
-    let slow_reply = result.unwrap(issue_with_reply(lane, take slow))
+    let slow_reply = result.unwrap(isolated_admit(lane, take slow, c))
     let (take socket, _) = result.unwrap(host.accept(mut listener, At(c, slow_deadline)))
     // The slow request owns the lane. Put a HEAD in the first slot and let
     // open take the second, where it should expire waiting for its reply.
@@ -609,9 +608,9 @@ fn opener_ask_deadline_holds(n: Net, c: Clock, tasks: Tasks) -> bool waits {
         list.new(),
         opener_deadline_ms(o, 25),
     )
-    let queued_reply = result.unwrap(issue_with_reply(lane, take queued))
+    let queued_reply = result.unwrap(isolated_admit(lane, take queued, c))
     assert(deadline_test_open(o, c))
-    if let Error(Full(_)) = channel.try_send(lane, Reap) {} else {
+    if let Error(Full(_)) = channel.try_send(lane.input, Reap) {} else {
         fail("the lane inbox should still contain both expired reads")
     }
     // Both calls now have to wait for admission to the same full inbox.

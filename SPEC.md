@@ -55,7 +55,23 @@ discards it, and discards anything still queued when it starts. A batch
 
 `isolated_request` pre-encodes an object path for the supplied prefix and key. Use it with the client that prepared it. `fetch_isolated` and `store_if_isolated` send each request with its own reply channel and use the pre-encoded storage instead of the client's path buffer, so cancellation cleanup can call them inside a finalizer grant. The supplied deadline covers queue admission and the reply. If it passes after the lane accepted the request, the lane owns the request storage and the prepared request expires. An isolated conditional PUT reports that outcome as uncertain. `ISOLATED_REPLY_BYTES` is the charge for one reply channel.
 
-`read_range` and `read_ranges` accept a read-only `Opener`. They send buffered GETs through the existing object lanes. Each outstanding request has a private reply channel. Batched results follow input order and dispatch uses at most the requested stream count or available lane count, whichever is smaller. A timeout after admission leaves the buffer with the worker.
+A direct client reserves up to two lanes for serving work, leaving at least
+one lane for bulk work. A one-lane client shares that lane. Multipart parts,
+upload initiation and completion, part-sized bodies (at least 5 MiB), and
+`fetch_range`, `fetch_ranges` and `fetch_parts` use the bulk lanes. Bulk
+batches use at most the lesser of the available bulk lanes, any explicit
+stream limit and the number of caller-funded bodies or range buffers.
+Small requests try serving lanes first and can claim an idle bulk lane.
+A bulk lane holds at most one accepted job at a time.
+
+`read_range` and `read_ranges` send buffered GETs through an `Opener`.
+Their lane selection rotates within the eligible class, and individual ranges
+of at least 5 MiB count as bulk. `read_ranges` refills lanes as replies
+arrive and returns results in input order. It runs at most the requested
+stream count or available lane count, whichever is smaller. At width zero
+it returns `Precondition` and the supplied buffers. The supplied deadlines
+cover both admission and completion. A timeout after admission may leave
+the buffer with the worker until it finishes.
 
 `client_wall_ms` returns wall time in milliseconds from the client's clock. `deadline_after_ms` uses its monotonic clock for request deadlines.
 
@@ -238,7 +254,7 @@ that made the write uncertain.
 
 `request_lanes(requests)` returns the active lane count and each lane's byte grant. A caller can size a consumer of a transferred `Requests` endpoint before attaching it.
 
-`range_lanes` gives the number of lanes available through an opener. `read_range_joined` reads on one of those lanes. Once the lane accepts the read, the caller waits for the lane to return the buffer, including during cancellation cleanup. The read uses the supplied request deadline.
+`range_lanes` gives the number of lanes available through an opener. `read_range_joined` reads on one of those lanes. Once the lane accepts the read, the caller waits for the lane to return the buffer, including during cancellation cleanup. The read uses the supplied request deadline. A part-sized read requires a bulk lane.
 
 ### Lifecycle inspection
 
@@ -376,7 +392,20 @@ A document over the 32 KiB control buffer answers `Unknown(TooLarge)`.
 
 `content_range` parses a response of the form `bytes first-last/size` and rejects reversed or out-of-bounds ranges. `decimal` parses an unsigned 64-bit decimal field.
 
-`read_batch` issues buffered reads in groups of up to `width` requests and collects replies in input order. It reserves one pending slot per active lane. With zero lanes it returns `Precondition` and the supplied buffer for each request.
+Use `range_batch(o, slots, wake)` with a caller-owned doorbell sender and
+the opener you will submit to. `range_batch_bytes(slots)` prices the
+reply channel and state for that batch. Fund the doorbell, paths and
+caller buffers separately. `submit_range(o, mut batch, take range)`
+returns a ticket on acceptance or the error and original range on
+refusal. It never waits and retains the range's absolute deadline.
+`Retriable(Lanes)` indicates a full batch or busy eligible lanes.
+`try_take_range(mut batch)` returns the earliest outstanding ticket
+when it has finished or expired. It buffers later replies while allowing
+their lanes to accept more work. An expired ticket may return an empty
+buffer while its worker still holds the original, in which case its slot
+becomes reusable when that worker finishes. Lanes publish replies before
+ringing the doorbell, and a full doorbell coalesces rings. Poll the batch
+on a doorbell ring or at the next caller deadline.
 
 ### S3-3: Request helpers
 
@@ -485,6 +514,19 @@ hold applies its `Then` action. `Apply` runs the request. `Drop` closes the
 connection without deciding it. `ApplyLoseReply` decides it and resets the
 connection before the reply. `DenyAccess` returns HTTP 403 with S3 code
 `AccessDenied` without applying the request.
+
+Optional `tail` and `bandwidth` models default to `None` in
+`bucket.spec(seed)`. For each request without a scripted hold, the tail
+model adds uniform jitter in `[0, jitter_ns)` to the base latency and
+independently adds `tail_ns` with probability `tail_ppm / 1,000,000`.
+The draws use the connection's seeded plan.
+
+The bandwidth model paces each wire fragment before delivering it.
+Fragment time is its byte count divided by the rate, rounded up to
+nanoseconds. Each connection is limited by its own rate and a shared
+bucket-wide rate. The bucket has separate FIFO queues for uploads and
+downloads. A rate of zero is unlimited. Scripted holds still control
+when a request is decided, and reply bytes are paced afterwards.
 
 `requested(endpoint, method, key, nth)` lets a law wait for receipt before
 it starts another actor. `Report.requests` lists the server's decisions in
