@@ -1,4 +1,4 @@
-const scope: String = "20130524/us-east-1/s3/aws4_request"
+const signed_at: u64 = 1369353600000
 
 const access: String = "AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request"
 
@@ -9,7 +9,7 @@ const host_name: String = "s3.test"
 type Wire: send {
     network: Net,
     time: Clock,
-    key: Secret,
+    signer: aws_sigv4.Signer,
     address: Addr
 }
 
@@ -29,14 +29,10 @@ fn live_clock(take input: std.sim.world.World) waits {
     std.sim.world.run(mut world)
 }
 
-fn digest_text(digest: Inline[u8, 32]) -> String {
-    let alphabet = string.as_bytes("0123456789abcdef")
-    let mut dst: Bytes = list.with_capacity(64)
-    for i in 0u64 .. 32 {
-        list.push(mut dst, alphabet[int.widen(digest[i] >> 4)])
-        list.push(mut dst, alphabet[int.widen(digest[i] & 15)])
-    }
-    result.unwrap(string.from_utf8(take dst))
+fn signer() -> aws_sigv4.Signer {
+    let root = result
+        .unwrap(secret.seal(string.into_bytes("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"), "kdf"))
+    result.unwrap(aws_sigv4.open(signed_at, take root, "us-east-1", "s3", signing_keys.key_ops()))
 }
 
 fn signing_key() -> Secret {
@@ -180,7 +176,12 @@ fn wire_transport_fixture(
         take server,
     ) = sim.start_service(tasks, take config, take plan, time, 131072, 8388608)
     (
-        Wire(network: sim.endpoint_network(endpoint), time: time, key: take key, address: address),
+        Wire(
+            network: sim.endpoint_network(endpoint),
+            time: time,
+            signer: signer(),
+            address: address,
+        ),
         endpoint,
         take server,
         take driver,
@@ -304,39 +305,53 @@ fn signed_request(
     fields: List[Field],
     payload: Bytes,
 ) -> std.http_client.Request {
-    let mut signing: String = clone(method)
-    string.push(mut signing, "\n")
-    if let Some((base, query)) = string.split_once(path, "?") {
-        string.push(mut signing, base)
-        string.push(mut signing, "\n")
-        string.push(mut signing, query)
-    } else {
-        string.push(mut signing, path)
-        string.push(mut signing, "\n")
-    }
-    string.push(mut signing, "\nhost:s3.test\nx-amz-date:20130524T000000Z\n")
-    let mut names = string.from("host;x-amz-date")
+    let mut signed_fields: List[std.http_client.Header] = list.new()
+    list.push(mut signed_fields, header("host", host_name))
+    list.push(mut signed_fields, header("x-amz-date", stamp))
     for f in fields {
         if string.starts_with(f.name, "x-amz-") {
-            string.push(mut names, ";")
-            string.push(mut names, f.name)
-            string.push(mut signing, f.name)
-            string.push(mut signing, ":")
-            string.push(mut signing, f.value)
-            string.push(mut signing, "\n")
+            list.push(mut signed_fields, header(f.name, f.value))
         }
     }
-    string.push(mut signing, "\n")
-    string.push(mut signing, names)
-    string.push(mut signing, "\nUNSIGNED-PAYLOAD")
-    let mut message = string.from("AWS4-HMAC-SHA256\n")
-    string.push(mut message, stamp)
-    string.push(mut message, "\n")
-    string.push(mut message, scope)
-    string.push(mut message, "\n")
-    string.push(mut message, digest_text(sha256.hash(string.as_bytes(signing))))
-    let tag = result.unwrap(secret.hmac_sha256(w.key, string.as_bytes(message)))
-    wire_request(method, path, list.len(payload), fields, "UNSIGNED-PAYLOAD", digest_text(tag))
+    let (uri, query) = match string.split_once(path, "?") {
+        Some((uri, query)) => (string.from(uri), string.from(query)),
+        None => (clone(path), string.new()),
+    }
+    let signing = aws_sigv4.Request(
+        method: clone(method),
+        uri: take uri,
+        query: take query,
+        headers: take signed_fields,
+        payload: Tls,
+    )
+    let mut scratch: Bytes = list.with_capacity(8192)
+    let mut auth: Bytes = list.with_capacity(1024)
+    result
+        .unwrap(aws_sigv4.authorize(
+        aws_sigv4.share_keys(w.signer),
+        mut auth,
+        mut scratch,
+        signed_at,
+        signed_at,
+        "AKIAIOSFODNN7EXAMPLE",
+        signing,
+    ))
+    let mut wire_fields: List[std.http_client.Header] = list.new()
+    list.push(
+        mut wire_fields,
+        std.http_client.Header(name: "Authorization", value: Public(take auth)),
+    )
+    list.push(mut wire_fields, header("x-amz-date", stamp))
+    list.push(mut wire_fields, header("x-amz-content-sha256", "UNSIGNED-PAYLOAD"))
+    for f in fields {
+        list.push(mut wire_fields, header(f.name, f.value))
+    }
+    std.http_client.Request(
+        method: clone(method),
+        target: clone(path),
+        headers: take wire_fields,
+        body: Fixed(list.len(payload)),
+    )
 }
 
 fn call(
@@ -1280,7 +1295,7 @@ fn held_wire(wire: Wire, path: String) -> HeldWire {
         wire: Wire(
             network: wire.network,
             time: wire.time,
-            key: secret.share(wire.key),
+            signer: aws_sigv4.share_signer(wire.signer),
             address: wire.address,
         ),
         path: string.from(path),
@@ -1390,7 +1405,7 @@ fn node_wire(wire: Wire, port: u16) -> Wire {
     Wire(
         network: wire.network,
         time: wire.time,
-        key: secret.share(wire.key),
+        signer: aws_sigv4.share_signer(wire.signer),
         address: net.localhost(port),
     )
 }
@@ -1781,13 +1796,13 @@ fn stall_does_not_block_healthy_client(tasks: Tasks) -> Result[(), ()] waits {
         endpoint,
         take server,
     ) = sim.start_service(tasks, take config, std.sim.world.plan(51), time, 131072, 8388608)
-    let primary = Wire(
+    let primary = Wire(network: sim.endpoint_network(endpoint), time, signer: signer(), address)
+    let backup = Wire(
         network: sim.endpoint_network(endpoint),
         time,
-        key: secret.share(key),
-        address,
+        signer: signer(),
+        address: spare,
     )
-    let backup = Wire(network: sim.endpoint_network(endpoint), time, key: take key, address: spare)
     let stalled = task.spawn(tasks, bytes 1048576, held_wire(primary, "/stalled"), timed_s3_put)
     result.unwrap(sim.requested(endpoint, "PUT", "stalled", 1))
     host.sleep_until(time, 10)
@@ -3170,7 +3185,7 @@ fn bandwidth_paces_each_connection_and_the_shared_link(tasks: Tasks) -> Result[(
     let second = Wire(
         network: w.network,
         time: w.time,
-        key: secret.share(w.key),
+        signer: aws_sigv4.share_signer(w.signer),
         address: w.address,
     )
     let parallel = task.spawn(tasks, bytes 1048576, (take second, false), bandwidth_wire)

@@ -151,30 +151,6 @@ fn push_words(mut out: String, digest: Inline[u8, 32], words: u64) {
     }
 }
 
-fn canonical_value(mut out: String, value: String) {
-    let octets = string.as_bytes(value)
-    let mut gap = false
-    let mut start = 0u64
-    for i in 0u64 .. list.len(octets) {
-        if octets[i] == b' ' || octets[i] == b'\t' {
-            if i > start {
-                if gap {
-                    string.push(mut out, " ")
-                }
-                string.push(mut out, string.slice(value, start, i))
-                gap = true
-            }
-            start = i + 1
-        }
-    }
-    if start < list.len(octets) {
-        if gap {
-            string.push(mut out, " ")
-        }
-        string.push(mut out, string.slice(value, start, list.len(octets)))
-    }
-}
-
 /// Appends the keys of `m` in ascending order after what `out` already holds,
 /// which it leaves in place.
 pub fn sorted_keys[V](mut out: List[String], m: Map[String, V]) {
@@ -189,64 +165,7 @@ pub fn sorted_keys[V](mut out: List[String], m: Map[String, V]) {
     }
 }
 
-fn append_query(mut out: String, query: Map[String, String]) {
-    let mut keys: List[String] = list.new()
-    sorted_keys(mut keys, query)
-    for i in 0u64 .. list.len(keys) {
-        if i != 0 {
-            string.push(mut out, "&")
-        }
-        let key = keys[i]
-        string.push(mut out, key)
-        string.push(mut out, "=")
-        if let Some(value) = map.get(query, key) {
-            string.push(mut out, value)
-        }
-    }
-}
-
-fn canonical_headers(mut out: String, fields: Map[String, String], signed: String) -> bool {
-    let octets = string.as_bytes(signed)
-    let mut last = string.from("")
-    let mut has_host = false
-    let mut has_date = false
-    let mut at = 0u64
-    while at < list.len(octets) {
-        let stop = or_else(list.find_byte(octets, at, list.len(octets), b';'), list.len(octets))
-        let mut name = string.new()
-        piece(mut name, octets, at, stop)
-        if order.compare(last, name) != Less
-            || (stop + 1 == list.len(octets) && octets[stop] == b';') {
-            return false
-        }
-        let Some(value) = map.get(fields, name) else {
-            return false
-        }
-        string.push(mut out, name)
-        string.push(mut out, ":")
-        canonical_value(mut out, value)
-        string.push(mut out, "\n")
-        has_host = has_host || name == "host"
-        has_date = has_date || name == "x-amz-date"
-        last = take name
-        at = stop + 1
-    }
-    for (name, _) in fields {
-        if string.starts_with(name, "x-amz-") && name != "x-amz-content-sha256" {
-            let mut wanted = string.from(";")
-            string.push(mut wanted, name)
-            string.push(mut wanted, ";")
-            let mut names = string.from(";")
-            string.push(mut names, signed)
-            string.push(mut names, ";")
-            if string.find(names, 0, wanted) == None {
-                return false
-            }
-        }
-    }
-    has_host && has_date
-}
-
+/// S3 requires an explicit payload digest or UNSIGNED-PAYLOAD.
 pub fn authenticated(
     credential_scope: String,
     signing_key: Secret,
@@ -254,77 +173,20 @@ pub fn authenticated(
     raw_target: String,
     body: Bytes,
 ) -> bool {
-    let fields = view req.fields
-    let Some(auth) = map.get(fields, "authorization") else {
-        return false
-    }
-    let Some(date) = map.get(fields, "x-amz-date") else {
-        return false
-    }
-    let Some(payload_digest) = map.get(fields, "x-amz-content-sha256") else {
-        return false
-    }
-    let Some((credential, rest)) = string.split_once(auth, ", SignedHeaders=") else {
-        return false
-    }
-    let Some((signed, signature)) = string.split_once(rest, ", Signature=") else {
-        return false
-    }
-    let mut prefix = string.from("AWS4-HMAC-SHA256 Credential=")
-    string.push(mut prefix, credential_scope)
-    if credential != prefix || string.byte_len(signature) != 64 {
-        return false
-    }
-    let Some((_, scope)) = string.split_once(credential_scope, "/") else {
-        return false
-    }
-    if string.byte_len(date) != 16
-        || string.byte_len(scope) < 8
-        || string.slice(date, 0, 8) != string.slice(scope, 0, 8) {
-        return false
-    }
-    let mut body_digest = string.new()
-    hex(mut body_digest, sha256.hash(body))
-    if payload_digest != "UNSIGNED-PAYLOAD" && payload_digest != body_digest {
-        return false
-    }
-    let mut canonical: String = clone(req.method)
-    string.push(mut canonical, "\n")
-    match string.split_once(raw_target, "?") {
-        Some((path, _)) => string.push(mut canonical, path),
-        None => string.push(mut canonical, raw_target)
-    }
-    string.push(mut canonical, "\n")
-    append_query(mut canonical, req.target.query)
-    string.push(mut canonical, "\n")
-    if !canonical_headers(mut canonical, fields, signed) {
-        return false
-    }
-    string.push(mut canonical, "\n")
-    string.push(mut canonical, signed)
-    string.push(mut canonical, "\n")
-    string.push(mut canonical, payload_digest)
-    let mut message = string.from("AWS4-HMAC-SHA256\n")
-    string.push(mut message, date)
-    string.push(mut message, "\n")
-    string.push(mut message, scope)
-    string.push(mut message, "\n")
-    hex(mut message, sha256.hash(string.as_bytes(canonical)))
-    let raw = string.as_bytes(signature)
-    let mut tag: Bytes = list.with_capacity(32)
-    for i in 0u64 .. 32 {
-        let Some(hi) = nibble(raw[2 * i]) else {
-            return false
-        }
-        let Some(lo) = nibble(raw[2 * i + 1]) else {
-            return false
-        }
-        list.push(mut tag, (hi << 4) | lo)
-    }
-    if let Ok(true) = secret.verify_hmac_sha256(signing_key, string.as_bytes(message), tag) {
-        return true
-    }
-    false
+    map.get(req.fields, "x-amz-content-sha256") != None
+        && aws_sigv4.verify(
+            credential_scope,
+            signing_key,
+            req.method,
+            raw_target,
+            req.fields,
+            body,
+            verify_mac,
+        )
+}
+
+fn verify_mac(key: Secret, data: Bytes, tag: Bytes) -> Result[bool, MacError] noalloc {
+    secret.verify_hmac_sha256(key, data, tag)
 }
 
 pkg fn xml_text(mut xml: String, text: String) {
