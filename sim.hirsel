@@ -439,6 +439,7 @@ pub fn requested(e: Endpoint, method: String, key: String, nth: u64) -> Result[(
 
 type Upload {
     key: String,
+    initiated: String,
     metadata: Map[String, String],
     parts: Map[u64, Object]
 }
@@ -532,6 +533,26 @@ fn text_number(n: u64) -> String {
     take out
 }
 
+fn common_prefix(
+    key: String,
+    prefix: String,
+    delimiter: String,
+) -> Option[View[String]] in key noalloc {
+    if delimiter == "" {
+        return None
+    }
+    let at = string.find(key, string.byte_len(prefix), delimiter)?
+    Some(string.slice(key, 0, at + string.byte_len(delimiter)))
+}
+
+fn write_common_prefix(mut xml: String, name: String) {
+    string.push(mut xml, "<CommonPrefixes>")
+    sim_wire.element(mut xml, "Prefix", name)
+    string.push(mut xml, "</CommonPrefixes>")
+}
+
+const LIST_TOKEN_PREFIX: String = "page+/="
+
 fn list_objects(objects: Map[String, Object], query: Map[String, String]) -> Response {
     let mut prefix = string.from("")
     if let Some(raw) = map.get(query, "prefix") {
@@ -539,13 +560,21 @@ fn list_objects(objects: Map[String, Object], query: Map[String, String]) -> Res
             return error(400, "InvalidArgument")
         }
     }
-    let mut after = string.from("")
-    let start = if map.get(query, "continuation-token") != None {
-        map.get(query, "continuation-token")
-    } else {
-        map.get(query, "start-after")
+    let mut delimiter = string.new()
+    if let Some(raw) = map.get(query, "delimiter") {
+        if !sim_wire.decode(mut delimiter, raw) {
+            return error(400, "InvalidArgument")
+        }
     }
-    if let Some(raw) = start {
+    let mut after = string.new()
+    if let Some(raw) = map.get(query, "continuation-token") {
+        let mut token = string.new()
+        if !sim_wire.decode(mut token, raw) || !string.starts_with(token, LIST_TOKEN_PREFIX) {
+            return error(400, "InvalidArgument")
+        }
+        after = string
+            .from(string.slice(token, string.byte_len(LIST_TOKEN_PREFIX), string.byte_len(token)))
+    } else if let Some(raw) = map.get(query, "start-after") {
         if !sim_wire.decode(mut after, raw) {
             return error(400, "InvalidArgument")
         }
@@ -569,20 +598,33 @@ fn list_objects(objects: Map[String, Object], query: Map[String, String]) -> Res
     let mut keys: List[String] = list.new()
     sim_wire.sorted_keys(mut keys, objects)
     for key in keys {
-        if string.starts_with(key, prefix) && order.compare(key, after) == Greater {
-            if count == limit {
-                truncated = limit != 0
-                break
-            }
+        if !string.starts_with(key, prefix) {
+            continue
+        }
+        let group = common_prefix(key, prefix, delimiter)
+        let name = match group {
+            Some(grouped) => grouped,
+            None => key,
+        }
+        if name == last || order.compare(name, after) != Greater {
+            continue
+        }
+        if count == limit {
+            truncated = limit != 0
+            break
+        }
+        if let Some(grouped) = group {
+            write_common_prefix(mut xml, grouped)
+        } else {
             let object = option.unwrap(map.get(objects, key))
             string.push(mut xml, "<Contents>")
             sim_wire.element(mut xml, "Key", key)
             sim_wire.element(mut xml, "ETag", object.etag)
             sim_wire.element(mut xml, "Size", text_number(list.len(object.data)))
             string.push(mut xml, "</Contents>")
-            last = clone(key)
-            count += 1
         }
+        last = string.from(name)
+        count += 1
     }
     sim_wire.element(mut xml, "KeyCount", text_number(count))
     sim_wire.element(
@@ -595,7 +637,9 @@ fn list_objects(objects: Map[String, Object], query: Map[String, String]) -> Res
         },
     )
     if truncated {
-        sim_wire.element(mut xml, "NextContinuationToken", last)
+        let mut token = string.from(LIST_TOKEN_PREFIX)
+        string.push(mut token, last)
+        sim_wire.element(mut xml, "NextContinuationToken", token)
     }
     string.push(mut xml, "</ListBucketResult>")
     reply(200, xml)
@@ -605,6 +649,12 @@ fn list_uploads(uploads: Map[String, Upload], query: Map[String, String]) -> Res
     let mut prefix = string.from("")
     if let Some(raw) = map.get(query, "prefix") {
         if !sim_wire.decode(mut prefix, raw) {
+            return error(400, "InvalidArgument")
+        }
+    }
+    let mut delimiter = string.new()
+    if let Some(raw) = map.get(query, "delimiter") {
+        if !sim_wire.decode(mut delimiter, raw) {
             return error(400, "InvalidArgument")
         }
     }
@@ -654,22 +704,42 @@ fn list_uploads(uploads: Map[String, Upload], query: Map[String, String]) -> Res
     let mut last_id = string.new()
     for id in all {
         let upload = option.unwrap(map.get(uploads, id))
-        let by_key = order.compare(upload.key, marker)
+        if !string.starts_with(upload.key, prefix) {
+            continue
+        }
+        let group = common_prefix(upload.key, prefix, delimiter)
+        let name = match group {
+            Some(grouped) => grouped,
+            None => upload.key,
+        }
+        let by_key = order.compare(name, marker)
         let beyond = by_key == Greater
-            || (by_key == Equal && order.compare(id, upload_marker) == Greater)
-        if string.starts_with(upload.key, prefix) && beyond {
-            if count == limit {
-                truncated = true
-                break
-            }
+            || (
+                by_key == Equal
+                    && group == None
+                    && upload_marker != ""
+                    && order.compare(id, upload_marker) == Greater
+            )
+        if !beyond || (group != None && name == last_key) {
+            continue
+        }
+        if count == limit {
+            truncated = limit != 0
+            break
+        }
+        if let Some(grouped) = group {
+            write_common_prefix(mut body, grouped)
+            string.clear(mut last_id)
+        } else {
             string.push(mut body, "<Upload>")
             sim_wire.element(mut body, "Key", upload.key)
             sim_wire.element(mut body, "UploadId", id)
+            sim_wire.element(mut body, "Initiated", upload.initiated)
             string.push(mut body, "</Upload>")
-            last_key = clone(upload.key)
             last_id = clone(id)
-            count += 1
         }
+        last_key = string.from(name)
+        count += 1
     }
     sim_wire.element(
         mut xml,
@@ -682,7 +752,9 @@ fn list_uploads(uploads: Map[String, Upload], query: Map[String, String]) -> Res
     )
     if truncated {
         sim_wire.element(mut xml, "NextKeyMarker", last_key)
-        sim_wire.element(mut xml, "NextUploadIdMarker", last_id)
+        if last_id != "" {
+            sim_wire.element(mut xml, "NextUploadIdMarker", last_id)
+        }
     }
     string.push(mut xml, body)
     string.push(mut xml, "</ListMultipartUploadsResult>")
@@ -898,14 +970,20 @@ fn inspection(rules: Rules, versioning: bool) -> Response {
     reply(200, xml)
 }
 
-fn begin(mut bucket: Bucket, req: sim_wire.WireRequest) -> Response {
-    let id = text_number(bucket.next_upload)
+fn begin(mut bucket: Bucket, req: sim_wire.WireRequest, clock: Clock) -> Response {
+    let mut initiated = string.new()
+    if let Some(now) = std.time.from_unix_ms(host.wall_ms(clock)) {
+        let _ = std.time.push_rfc3339(mut initiated, now, 0, 3)
+    }
+    let mut id = string.from("upload+/=")
+    string.push_u64(mut id, bucket.next_upload)
     bucket.next_upload += 1
     map.insert(
         mut bucket.uploads,
         clone(id),
         Upload(
             key: clone(req.target.key),
+            initiated: take initiated,
             metadata: sim_wire.metadata(req.fields),
             parts: map.new(),
         ),
@@ -1120,17 +1198,22 @@ fn dispatch(
     take body: Bytes,
     fault: Fault,
     request: u64,
+    clock: Clock,
 ) -> Response {
     match fault {
         InternalError => return error(500, "InternalError"),
         SlowDown => return error(503, "SlowDown"),
         _ => ()
     }
-    if let Some(id) = map.get(req.target.query, "uploadId") {
+    if let Some(raw) = map.get(req.target.query, "uploadId") {
+        let mut id = string.new()
+        if !sim_wire.decode(mut id, raw) {
+            return error(400, "InvalidArgument")
+        }
         return multipart(rules, mut bucket, req, request, id, take body, fault)
     }
     if req.method == "POST" && map.get(req.target.query, "uploads") != None {
-        return begin(mut bucket, req)
+        return begin(mut bucket, req, clock)
     }
     if req.method == "GET" && req.target.key == "" {
         if map.contains(req.target.query, "location") {
@@ -1567,7 +1650,7 @@ fn decide(
             }
         }
     }
-    let mut response = dispatch(gate.rules, mut bucket, req, take body, fault, request)
+    let mut response = dispatch(gate.rules, mut bucket, req, take body, fault, request, clock)
     if let Some(take text) = take proof {
         map.insert(mut response.fields, string.from(PROOF_FIELD), take text)
     }

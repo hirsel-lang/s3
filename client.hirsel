@@ -131,7 +131,26 @@ pub type Page: send {
     after: Key
 }
 
-/// Appends the key's text. Alloc: growth of `out` by the key's length.
+pub type DelimitedPage: send {
+    common_prefixes: List[String],
+    truncated: bool,
+    next_continuation_token: Option[String]
+}
+
+pub type MultipartUpload: send {
+    key: String,
+    upload_id: String,
+    initiated: Option[String]
+}
+
+pub type MultipartPage: send {
+    uploads: List[MultipartUpload],
+    common_prefixes: List[String],
+    truncated: bool,
+    next_key_marker: Option[String],
+    next_upload_id_marker: Option[String]
+}
+
 /// Appends the version ID's text. Alloc: growth of `out` by the ID's length.
 pub fn push_version(mut out: String, version: VersionId) {
     let Some(text) = string.view_utf8(bytebuf.view_inline(version.octets, 0, version.len)) else {
@@ -140,6 +159,7 @@ pub fn push_version(mut out: String, version: VersionId) {
     string.push(mut out, text)
 }
 
+/// Appends the key's text. Alloc: growth of `out` by the key's length.
 pub fn push_key(mut out: String, key: Key) {
     let Some(text) = string.view_utf8(bytebuf.view_inline(key.octets, 0, key.len)) else {
         fail("object key is not UTF-8")
@@ -384,6 +404,7 @@ type Job: send {
     retry_uncertain: bool,
     resolve_complete: bool,
     list_limit: u32,
+    list_delimited: bool,
     // The bucket prefix a listing's keys are stripped of.
     prefix: String,
     entries: List[Entry],
@@ -411,7 +432,8 @@ type Value: send =
     | BucketDocument(u16, Bytes)
     | Listed(Page)
     | Initiated(String)
-    | Pending(List[String], List[String], bool, Option[UploadCursor])
+    | Delimited(DelimitedPage)
+    | Pending(MultipartPage)
 
 type Reply: send {
     lane: u64,
@@ -731,12 +753,7 @@ fn empty_key() -> Key noalloc {
     Key(octets: [0; 1024], len: 0)
 }
 
-fn parse_listing_fields(body: String, prefix: String, mut decoded: String) -> Result[Entry, Error] {
-    let Some(raw_key) = xml_reply.xml_field(body, "Key") else {
-        return Error(Fatal(Malformed))
-    }
-    string.clear(mut decoded)
-    xml_reply.decode_xml(mut decoded, raw_key)?
+fn listing_key(decoded: String, prefix: String) -> Result[Key, Error] noalloc {
     if !string.starts_with(decoded, prefix) || string.byte_len(decoded) > 1024 {
         return Error(Fatal(Malformed))
     }
@@ -746,6 +763,16 @@ fn parse_listing_fields(body: String, prefix: String, mut decoded: String) -> Re
     for i in 0u64 .. name.len {
         name.octets[i] = string.as_bytes(decoded)[offset + i]
     }
+    Ok(name)
+}
+
+fn parse_listing_fields(body: String, prefix: String, mut decoded: String) -> Result[Entry, Error] {
+    let Some(raw_key) = xml_reply.xml_field(body, "Key") else {
+        return Error(Fatal(Malformed))
+    }
+    string.clear(mut decoded)
+    xml_reply.decode_xml(mut decoded, raw_key)?
+    let name = listing_key(decoded, prefix)?
     let Some(raw_size) = xml_reply.xml_field(body, "Size") else {
         return Error(Fatal(Malformed))
     }
@@ -851,10 +878,153 @@ fn relay_collect(
     }
 }
 
+type ListingField: key =
+    Ignore
+    | Contents
+    | CommonPrefix
+    | UploadEntry
+    | Truncated
+    | ContinuationToken
+    | KeyMarker
+    | UploadIdMarker
+
+fn listing_field(local: Bytes, multipart: bool, delimited: bool) -> ListingField noalloc {
+    if local == string.as_bytes("IsTruncated") {
+        return Truncated
+    }
+    if local == string.as_bytes("CommonPrefixes") && (multipart || delimited) {
+        return CommonPrefix
+    }
+    if multipart {
+        if local == string.as_bytes("Upload") {
+            return UploadEntry
+        }
+        if local == string.as_bytes("NextKeyMarker") {
+            return KeyMarker
+        }
+        if local == string.as_bytes("NextUploadIdMarker") {
+            return UploadIdMarker
+        }
+    } else {
+        if local == string.as_bytes("Contents") {
+            return Contents
+        }
+        if delimited && local == string.as_bytes("NextContinuationToken") {
+            return ContinuationToken
+        }
+    }
+    Ignore
+}
+
+fn listing_text(body: String) -> Result[String, Error] {
+    let mut decoded = string.new()
+    xml_reply.decode_xml(mut decoded, body)?
+    Ok(take decoded)
+}
+
+fn listing_field_text(body: String, name: String) -> Result[String, Error] {
+    let Some(raw) = xml_reply.xml_field(body, name) else {
+        return Error(Fatal(Malformed))
+    }
+    listing_text(raw)
+}
+
+fn relative_listing_key(mut key: String, prefix: String) -> Result[(), Error] {
+    if !string.starts_with(key, prefix) || string.byte_len(key) > 1024 {
+        return Error(Fatal(Malformed))
+    }
+    if prefix != "" {
+        key = string.from(string.slice(key, string.byte_len(prefix), string.byte_len(key)))
+    }
+    Ok(())
+}
+
+fn multipart_entry(body: String, prefix: String) -> Result[MultipartUpload, Error] {
+    let mut key = listing_field_text(body, "Key")?
+    relative_listing_key(mut key, prefix)?
+    let upload_id = listing_field_text(body, "UploadId")?
+    if upload_id == "" {
+        return Error(Fatal(Malformed))
+    }
+    let initiated = match xml_reply.xml_field(body, "Initiated") {
+        Some(raw) => Some(listing_text(raw)?),
+        None => None,
+    }
+    Ok(MultipartUpload(key: take key, upload_id: take upload_id, initiated: take initiated))
+}
+
+type ListingPage {
+    count: u64,
+    limit: u64,
+    truncated: Option[bool],
+    common_prefixes: List[String],
+    uploads: List[MultipartUpload],
+    token: Option[String],
+    key_marker: Option[String],
+    upload_marker: Option[String]
+}
+
+fn append_listing_field(
+    field: ListingField,
+    body: Bytes,
+    prefix: String,
+    mut page: ListingPage,
+    mut entries: List[Entry],
+    mut scratch: ListScratch,
+) -> Result[(), Error] {
+    if field == Contents || field == CommonPrefix || field == UploadEntry {
+        if page.count == page.limit {
+            return Error(TooLarge)
+        }
+        page.count += 1
+    }
+    if field == Contents {
+        list.push(mut entries, parse_entry(body, prefix, mut scratch)?)
+        return Ok(())
+    }
+    let text = xml_text(body)?
+    match field {
+        CommonPrefix => {
+            let mut key = listing_field_text(text, "Prefix")?
+            relative_listing_key(mut key, prefix)?
+            list.push(mut page.common_prefixes, take key)
+        },
+        UploadEntry => list.push(mut page.uploads, multipart_entry(text, prefix)?),
+        Truncated => {
+            page.truncated = match text {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => return Error(Fatal(Malformed)),
+            }
+        },
+        ContinuationToken => {
+            if text != "" {
+                page.token = Some(listing_text(text)?)
+            }
+        },
+        KeyMarker => {
+            if text != "" {
+                let mut key = listing_text(text)?
+                relative_listing_key(mut key, prefix)?
+                page.key_marker = Some(take key)
+            }
+        },
+        UploadIdMarker => {
+            if text != "" {
+                page.upload_marker = Some(listing_text(text)?)
+            }
+        },
+        _ => return Error(Fatal(Malformed)),
+    }
+    Ok(())
+}
+
 fn listing(
     mut c: std.http_client.Connection,
+    op: Operation,
     prefix: String,
     limit: u32,
+    delimited: bool,
     mut entries: List[Entry],
     mut buffer: Bytes,
     mut probe: Bytes,
@@ -862,7 +1032,22 @@ fn listing(
 ) -> Exchange waits {
     list.clear(mut buffer)
     let original = list.len(entries)
-    let mut truncated: Option[bool] = None
+    let multipart = op == S3ListUploads
+    let root = if multipart {
+        b"ListMultipartUploadsResult"
+    } else {
+        b"ListBucketResult"
+    }
+    let mut page = ListingPage(
+        count: 0,
+        limit: int.widen(limit),
+        truncated: None,
+        common_prefixes: list.new(),
+        uploads: list.new(),
+        token: None,
+        key_marker: None,
+        upload_marker: None,
+    )
     let mut root_qname: Bytes = list.new()
     let mut closed = false
     let mut at = 0u64
@@ -897,7 +1082,7 @@ fn listing(
                 at = next_at
             },
             Close(name_start, name_end, local_start, tag_end) => {
-                if list.slice(buffer, local_start, name_end) == b"ListBucketResult" {
+                if list.slice(buffer, local_start, name_end) == root {
                     if list.len(root_qname) != 0
                         && list.slice(buffer, name_start, name_end) != root_qname {
                         return Invalid(Fatal(Malformed))
@@ -907,26 +1092,28 @@ fn listing(
                 at = tag_end
             },
             Open(name_start, name_end, local_start, tag_end, self_closing) => {
-                let (entry, page, is_root, embedded_error) = {
+                let (field, is_root, embedded_error) = {
                     let local = list.slice(buffer, local_start, name_end)
-                    (
-                        local == b"Contents",
-                        local == b"IsTruncated",
-                        local == b"ListBucketResult",
-                        local == b"Error",
-                    )
+                    (listing_field(local, multipart, delimited), local == root, local == b"Error")
                 }
                 if embedded_error && !closed {
+                    consume(mut buffer, begin_at)
                     if let Error(e) = collect(mut c, mut buffer, mut probe) {
                         return receive_failure(e)
                     }
-                    return interpret_error(S3ListObjects, 200, buffer)
+                    return interpret_error(op, 200, buffer)
                 }
                 if is_root && !self_closing && list.len(root_qname) == 0 {
                     root_qname = copy_bytes(list.slice(buffer, name_start, name_end))
                 }
-                if entry || page {
+                if field != Ignore && !closed && list.len(root_qname) != 0 {
                     if self_closing {
+                        if field == ContinuationToken
+                            || field == KeyMarker
+                            || field == UploadIdMarker {
+                            at = tag_end
+                            continue
+                        }
                         return Invalid(Fatal(Malformed))
                     }
                     let close_result = xml_reply.find_close_tag(
@@ -950,22 +1137,17 @@ fn listing(
                         }
                     }
                     let body = list.slice(buffer, tag_end, body_end)
-                    if entry {
-                        if list.len(entries) - original == int.widen(limit) {
-                            return Invalid(TooLarge)
-                        }
-                        match parse_entry(body, prefix, mut scratch) {
-                            Ok(take parsed) => list.push(mut entries, take parsed),
-                            Error(take e) => return Invalid(take e),
-                        }
-                    } else {
-                        if body == string.as_bytes("true") {
-                            truncated = Some(true)
-                        } else if body == string.as_bytes("false") {
-                            truncated = Some(false)
-                        } else {
-                            return Invalid(Fatal(Malformed))
-                        }
+                    if let Error(
+                        take e,
+                    ) = append_listing_field(
+                        field,
+                        body,
+                        prefix,
+                        mut page,
+                        mut entries,
+                        mut scratch,
+                    ) {
+                        return Invalid(take e)
                     }
                     at = close_end
                 } else {
@@ -974,11 +1156,42 @@ fn listing(
             },
         }
     }
-    let Some(more) = truncated else {
+    let Some(more) = page.truncated else {
         return Invalid(Fatal(Malformed))
     }
-    if !closed {
+    if !closed || list.len(root_qname) == 0 {
         return Invalid(Fatal(Malformed))
+    }
+    if multipart {
+        let ListingPage(
+            uploads: take uploads,
+            common_prefixes: take common_prefixes,
+            key_marker: take next_key_marker,
+            upload_marker: take next_upload_id_marker,
+            ..,
+        ) = take page
+        return Received(Pending(MultipartPage(
+            uploads,
+            common_prefixes,
+            truncated: more,
+            next_key_marker,
+            next_upload_id_marker,
+        )))
+    }
+    if delimited {
+        let ListingPage(
+            common_prefixes: take common_prefixes,
+            token: take next_continuation_token,
+            ..,
+        ) = take page
+        if more && next_continuation_token == None {
+            return Invalid(Fatal(Malformed))
+        }
+        return Received(Delimited(DelimitedPage(
+            common_prefixes,
+            truncated: more,
+            next_continuation_token,
+        )))
     }
     let after = if list.len(entries) == original {
         empty_key()
@@ -986,96 +1199,6 @@ fn listing(
         entries[list.len(entries) - 1].key
     }
     Received(Listed(Page(truncated: more, after)))
-}
-
-// Keys come back with the bucket prefix, which the caller's handles leave out.
-fn parse_pending(body: Bytes, prefix: String) -> Exchange {
-    let Ok(text) = xml_text(body) else {
-        return Invalid(Fatal(Malformed))
-    }
-    let octets = string.as_bytes(text)
-    if !xml_reply.has_closed_element(octets, b"ListMultipartUploadsResult") {
-        return Invalid(Fatal(Malformed))
-    }
-    let more = match xml_reply.xml_field(text, "IsTruncated") {
-        Some(flag) => {
-            if flag == "true" {
-                true
-            } else if flag == "false" {
-                false
-            } else {
-                return Invalid(Fatal(Malformed))
-            }
-        },
-        None => return Invalid(Fatal(Malformed)),
-    }
-    let mut keys: List[String] = list.new()
-    let mut ids: List[String] = list.new()
-    let mut at = 0u64
-    loop {
-        match xml_reply.find_element(octets, at, b"Upload") {
-            NotFoundElement => break,
-            MalformedElement => return Invalid(Fatal(Malformed)),
-            FoundElement(body_start, body_end, close_end, self_closing) => {
-                if self_closing {
-                    return Invalid(Fatal(Malformed))
-                }
-                let entry = string.slice(text, body_start, body_end)
-                let (
-                    Some(raw_key),
-                    Some(raw_id),
-                ) = (
-                    xml_reply.xml_field(entry, "Key"),
-                    xml_reply.xml_field(entry, "UploadId"),
-                ) else {
-                    return Invalid(Fatal(Malformed))
-                }
-                let mut key = string.new()
-                if let Error(take e) = xml_reply.decode_xml(mut key, raw_key) {
-                    return Invalid(take e)
-                }
-                if !string.starts_with(key, prefix) {
-                    return Invalid(Fatal(Malformed))
-                }
-                list.push(
-                    mut keys,
-                    string.from(string.slice(key, string.byte_len(prefix), string.byte_len(key))),
-                )
-                let mut id = string.new()
-                if let Error(take e) = xml_reply.decode_xml(mut id, raw_id) {
-                    return Invalid(take e)
-                }
-                list.push(mut ids, take id)
-                at = close_end
-            },
-        }
-    }
-    let cursor: Option[
-        UploadCursor,
-    ] = match (
-        xml_reply.xml_field(text, "NextKeyMarker"),
-        xml_reply.xml_field(text, "NextUploadIdMarker"),
-    ) {
-        (Some(raw_key), Some(raw_id)) if more => {
-            let mut key = string.new()
-            let mut id = string.new()
-            let (
-                Ok(_),
-                Ok(_),
-            ) = (
-                xml_reply.decode_xml(mut key, raw_key),
-                xml_reply.decode_xml(mut id, raw_id),
-            ) else {
-                return Invalid(Fatal(Malformed))
-            }
-            if !string.starts_with(key, prefix) || id == "" {
-                return Invalid(Fatal(Malformed))
-            }
-            Some(UploadCursor(key: take key, id: take id))
-        },
-        _ => None,
-    }
-    Received(Pending(take keys, take ids, more, take cursor))
 }
 
 fn status_failure(status: u16, body: Bytes) -> Failure {
@@ -1287,13 +1410,24 @@ fn receive_control(
     status: u16,
     prefix: String,
     list_limit: u32,
+    list_delimited: bool,
     mut entries: List[Entry],
     mut buffer: Bytes,
     mut probe: Bytes,
     mut scratch: ListScratch,
 ) -> Exchange waits {
-    if op == S3ListObjects && status == 200 {
-        return listing(mut c, prefix, list_limit, mut entries, mut buffer, mut probe, mut scratch)
+    if (op == S3ListObjects || op == S3ListUploads) && status == 200 {
+        return listing(
+            mut c,
+            op,
+            prefix,
+            list_limit,
+            list_delimited,
+            mut entries,
+            mut buffer,
+            mut probe,
+            mut scratch,
+        )
     }
     list.clear(mut buffer)
     if let Error(e) = collect(mut c, mut buffer, mut probe) {
@@ -1317,9 +1451,6 @@ fn receive_control(
             Ok(take value) => Received(BucketSetting(take value)),
             Error(take problem) => Invalid(take problem),
         }
-    }
-    if op == S3ListUploads {
-        return parse_pending(buffer, prefix)
     }
     if op == S3Upload {
         let Ok(text) = xml_text(buffer) else {
@@ -2512,6 +2643,7 @@ fn transact(
         status,
         job.prefix,
         job.list_limit,
+        job.list_delimited,
         mut job.entries,
         mut control,
         mut probe,
@@ -2680,6 +2812,7 @@ fn retry_job(
                     return Error(take e)
                 },
                 Refused(take response) => {
+                    list.truncate(mut job.entries, original_entries)
                     let Failure(
                         phase,
                         reason: take reason,
@@ -2688,7 +2821,6 @@ fn retry_job(
                         server_time,
                     ) = take response
                     if let Cancelled = reason {
-                        list.truncate(mut job.entries, original_entries)
                         return if phase != BeforeRequest
                             && (
                                 op == S3PutConditional
@@ -3563,6 +3695,7 @@ fn new_job(op: Operation, take path: String, take data: Bytes, deadline: u64) ->
         retry_uncertain: false,
         resolve_complete: true,
         list_limit: 0,
+        list_delimited: false,
         prefix: string.new(),
         entries: list.new(),
         relay: None,
@@ -4829,7 +4962,7 @@ pub fn list(
     limit: u32,
     deadline_ns: u64,
 ) -> Result[Page, Error] waits {
-    list_page(mut c, mut out, prefix, after, limit, deadline_ns, MAX_ATTEMPTS)
+    flat_page(list_page(mut c, mut out, prefix, after, "", None, limit, deadline_ns, MAX_ATTEMPTS))
 }
 
 /// Appends a lexical page using at most one HTTP request. A caller that meters requests
@@ -4842,7 +4975,45 @@ pub fn list_once(
     limit: u32,
     deadline_ns: u64,
 ) -> Result[Page, Error] waits {
-    list_page(mut c, mut out, prefix, after, limit, deadline_ns, 1)
+    flat_page(list_page(mut c, mut out, prefix, after, "", None, limit, deadline_ns, 1))
+}
+
+/// Appends objects and returns the common prefixes that share their page limit.
+/// Pass the opaque continuation token back with the same prefix and delimiter.
+pub fn list_delimited(
+    mut c: Client,
+    mut out: List[Entry],
+    prefix: String,
+    delimiter: String,
+    continuation_token: Option[String],
+    limit: u32,
+    deadline_ns: u64,
+) -> Result[DelimitedPage, Error] waits {
+    if delimiter == "" {
+        return Error(Fatal(Malformed))
+    }
+    let result = list_page(
+        mut c,
+        mut out,
+        prefix,
+        "",
+        delimiter,
+        continuation_token,
+        limit,
+        deadline_ns,
+        MAX_ATTEMPTS,
+    )?
+    match take result {
+        Delimited(take page) => Ok(take page),
+        _ => Error(Fatal(Malformed)),
+    }
+}
+
+fn flat_page(take result: Result[Value, Error]) -> Result[Page, Error] noalloc {
+    let Listed(page) = result? else {
+        return Error(Fatal(Malformed))
+    }
+    Ok(page)
 }
 
 fn list_page(
@@ -4850,10 +5021,12 @@ fn list_page(
     mut out: List[Entry],
     prefix: String,
     after: String,
+    delimiter: String,
+    continuation_token: Option[String],
     limit: u32,
     deadline_ns: u64,
     attempts_max: u64,
-) -> Result[Page, Error] waits {
+) -> Result[Value, Error] waits {
     let page_limit = order.min(LIST_PAGE_MAX, limit)
     let room: u64 = int.widen(page_limit)
     if room == 0 {
@@ -4867,7 +5040,17 @@ fn list_page(
     request.attempts_max = attempts_max
     request.list_limit = page_limit
     request.prefix = clone(c.requests.bucket.prefix)
-    let mut query = string.from("list-type=2&max-keys=")
+    // Keep query names sorted for SigV4.
+    let mut query = string.new()
+    if delimiter != "" {
+        request.list_delimited = true
+        if let Some(value) = continuation_token {
+            push_param(mut query, "continuation-token", value)
+        }
+        push_param(mut query, "delimiter", delimiter)
+        string.push_char(mut query, '&')
+    }
+    string.push(mut query, "list-type=2&max-keys=")
     string.push_u64(mut query, room)
     string.push(mut query, "&prefix=")
     wire_request.percent_encode(mut query, string.as_bytes(c.requests.bucket.prefix), false)
@@ -4878,14 +5061,14 @@ fn list_page(
         wire_request.percent_encode(mut query, string.as_bytes(after), false)
     }
     request.query = take query
+    let original = list.len(out)
     request.entries = replace(mut out, list.new())
     let Reply(result: take result, entries: take entries, ..) = run(mut c, take request)
     out = take entries
-    match take result {
-        Ok(Listed(take page)) => Ok(take page),
-        Error(take e) => Error(take e),
-        _ => Error(Fatal(Malformed)),
+    if let Error(_) = result {
+        list.truncate(mut out, original)
     }
+    take result
 }
 
 pub fn upload(
@@ -4916,11 +5099,11 @@ pub fn upload(
     }
 }
 
-const PENDING_PAGE: u64 = 16
+const PENDING_PAGE: u32 = 16
 
 pub opaque type UploadCursor: send {
     key: String,
-    id: String
+    id: Option[String]
 }
 
 pub type PendingUpload: send {
@@ -4928,34 +5111,95 @@ pub type PendingUpload: send {
     handle: Upload
 }
 
+/// Lists at most `limit` uploads and common prefixes. Keys, prefixes and key
+/// markers are relative to the client's bucket prefix. Upload IDs are opaque.
+/// Pass both returned markers to continue a truncated page. A page ending at
+/// a common prefix can return a key marker alone.
+pub fn list_multipart_uploads(
+    mut c: Client,
+    prefix: String,
+    delimiter: Option[String],
+    key_marker: Option[String],
+    upload_id_marker: Option[String],
+    limit: u32,
+    deadline_ns: u64,
+) -> Result[MultipartPage, Error] waits {
+    let page = upload_listing(
+        mut c,
+        prefix,
+        delimiter,
+        key_marker,
+        upload_id_marker,
+        limit,
+        deadline_ns,
+    )?
+    check_upload_progress(page, key_marker, upload_id_marker)?
+    Ok(take page)
+}
+
+fn check_upload_progress(
+    page: MultipartPage,
+    key_marker: Option[String],
+    upload_id_marker: Option[String],
+) -> Result[(), Error] noalloc {
+    if page.truncated
+        && (
+            page.next_key_marker == None
+                || (
+                    page.next_key_marker == key_marker
+                        && page.next_upload_id_marker == upload_id_marker
+                )
+        ) {
+        return Error(Fatal(Malformed))
+    }
+    Ok(())
+}
+
 fn upload_listing(
     mut c: Client,
     prefix: String,
-    after: Option[UploadCursor],
+    delimiter: Option[String],
+    key_marker: Option[String],
+    upload_id_marker: Option[String],
+    limit: u32,
     deadline_ns: u64,
-) -> Result[Value, Error] waits {
+) -> Result[MultipartPage, Error] waits {
+    if limit == 0 {
+        return Error(TooLarge)
+    }
+    if key_marker == None && upload_id_marker != None {
+        return Error(Fatal(Malformed))
+    }
     let path = request_path(c.requests.bucket, "", true)
     let mut request = new_job(S3ListUploads, take path, list.new(), deadline_ns)
     request.prefix = clone(c.requests.bucket.prefix)
+    request.list_limit = order.min(limit, LIST_PAGE_MAX)
     let mut query = string.new()
-    if let Some(marker) = after {
+    if let Some(value) = delimiter {
+        push_param(mut query, "delimiter", value)
+        string.push_char(mut query, '&')
+    }
+    if let Some(key) = key_marker {
         string.push(mut query, "key-marker=")
-        wire_request.percent_encode(mut query, string.as_bytes(marker.key), false)
+        wire_request.percent_encode(mut query, string.as_bytes(c.requests.bucket.prefix), false)
+        wire_request.percent_encode(mut query, string.as_bytes(key), false)
         string.push_char(mut query, '&')
     }
     string.push(mut query, "max-uploads=")
-    string.push_u64(mut query, PENDING_PAGE)
+    string.push_u64(mut query, int.widen(request.list_limit))
     string.push(mut query, "&prefix=")
     wire_request.percent_encode(mut query, string.as_bytes(c.requests.bucket.prefix), false)
     wire_request.percent_encode(mut query, string.as_bytes(prefix), false)
-    if let Some(marker) = after {
-        string.push(mut query, "&upload-id-marker=")
-        wire_request.percent_encode(mut query, string.as_bytes(marker.id), false)
+    if let Some(id) = upload_id_marker {
+        push_param(mut query, "upload-id-marker", id)
     }
     string.push(mut query, "&uploads=")
     request.query = take query
     let Reply(result: take result, ..) = run(mut c, take request)
-    take result
+    let Pending(take page) = result? else {
+        return Error(Fatal(Malformed))
+    }
+    Ok(take page)
 }
 
 fn pending_handle(mut c: Client, key: String, take id: String) -> Upload {
@@ -4979,16 +5223,16 @@ pub fn pending_uploads(
     prefix: String,
     deadline_ns: u64,
 ) -> Result[bool, Error] waits {
-    let listed = upload_listing(mut c, prefix, None, deadline_ns)?
-    let Pending(take keys, take ids, more, _) = take listed else {
-        return Error(Fatal(Malformed))
+    let MultipartPage(
+        uploads: take uploads,
+        truncated,
+        ..,
+    ) = upload_listing(mut c, prefix, None, None, None, PENDING_PAGE, deadline_ns)?
+    for take row in take uploads {
+        let MultipartUpload(key: take key, upload_id: take id, ..) = take row
+        list.push(mut out, pending_handle(mut c, key, take id))
     }
-    let mut i = 0u64
-    for take id in take ids {
-        list.push(mut out, pending_handle(mut c, keys[i], take id))
-        i += 1
-    }
-    Ok(more)
+    Ok(truncated)
 }
 
 /// Lists a page of pending uploads together with their relative object keys.
@@ -5001,27 +5245,37 @@ pub fn pending_uploads_page(
     after: Option[UploadCursor],
     deadline_ns: u64,
 ) -> Result[Option[UploadCursor], Error] waits {
-    let listed = upload_listing(mut c, prefix, after, deadline_ns)?
-    let Pending(take keys, take ids, more, take cursor) = take listed else {
-        return Error(Fatal(Malformed))
+    let (key_marker, upload_id_marker) = match after {
+        Some(marker) => (Some(clone(marker.key)), clone(marker.id)),
+        None => (None, None),
     }
-    if more {
-        let Some(marker) = view cursor else {
-            return Error(Fatal(Malformed))
-        }
-        if let Some(previous) = after {
-            if marker.key == previous.key && marker.id == previous.id {
-                return Error(Fatal(Malformed))
-            }
-        }
+    let MultipartPage(
+        uploads: take uploads,
+        truncated,
+        next_key_marker: take next_key_marker,
+        next_upload_id_marker: take next_upload_id_marker,
+        ..,
+    ) = list_multipart_uploads(
+        mut c,
+        prefix,
+        None,
+        key_marker,
+        upload_id_marker,
+        PENDING_PAGE,
+        deadline_ns,
+    )?
+    for take row in take uploads {
+        let MultipartUpload(key: take key, upload_id: take id, ..) = take row
+        let handle = pending_handle(mut c, key, take id)
+        list.push(mut out, PendingUpload(key: take key, handle: take handle))
     }
-    let mut i = 0u64
-    for take id in take ids {
-        let handle = pending_handle(mut c, keys[i], take id)
-        list.push(mut out, PendingUpload(key: string.from(keys[i]), handle: take handle))
-        i += 1
+    match (truncated, take next_key_marker) {
+        (
+            true,
+            Some(take key),
+        ) => Ok(Some(UploadCursor(key: take key, id: take next_upload_id_marker))),
+        _ => Ok(None),
     }
-    Ok(take cursor)
 }
 
 fn upload_query(upload_id: String, number: u64) -> String {
@@ -5237,10 +5491,33 @@ fn complete_upload(
 }
 
 pub fn abort(mut c: Client, take u: Upload, deadline_ns: u64) -> Result[(), Error] waits {
-    let query = upload_query(u.upload_id, 0)
-    let Upload(path: take path, ..) = take u
+    let Upload(path: take path, upload_id: take upload_id, ..) = take u
+    abort_at_path(mut c, take path, upload_id, deadline_ns)
+}
+
+/// Aborts a pending upload by its relative object key and opaque upload ID.
+/// A missing upload is success, so this call can be retried after a lost reply.
+pub fn abort_multipart_upload(
+    mut c: Client,
+    key: String,
+    upload_id: String,
+    deadline_ns: u64,
+) -> Result[(), Error] waits {
+    if upload_id == "" {
+        return Error(Fatal(Malformed))
+    }
+    let path = request_path(c.requests.bucket, key, false)
+    abort_at_path(mut c, take path, upload_id, deadline_ns)
+}
+
+fn abort_at_path(
+    mut c: Client,
+    take path: String,
+    upload_id: String,
+    deadline_ns: u64,
+) -> Result[(), Error] waits {
     let mut request = new_job(S3Abort, take path, list.new(), deadline_ns)
-    request.query = take query
+    request.query = upload_query(upload_id, 0)
     let Reply(result: take result, ..) = run(mut c, take request)
     as_unit(take result)
 }

@@ -1618,6 +1618,7 @@ fn link_job(s: LinkServer, take request: LinkRequest, now: u64) -> Result[Job, E
         retry_uncertain,
         resolve_complete,
         list_limit: page,
+        list_delimited: false,
         prefix: string.new(),
         entries: list.new(),
         relay: None,

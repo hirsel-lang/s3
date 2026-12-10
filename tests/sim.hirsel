@@ -480,13 +480,13 @@ fn begin_parts(w: Wire, key: String, id: String) -> String waits {
 
 fn complete_path(key: String, upload: String) -> String {
     let mut out = join_path(key, "?uploadId=")
-    string.push(mut out, upload)
+    wire_request.percent_encode(mut out, string.as_bytes(upload), false)
     take out
 }
 
 fn first_part(w: Wire, key: String, upload: String, payload: String) -> String waits {
     let mut path = join_path(key, "?partNumber=1&uploadId=")
-    string.push(mut path, upload)
+    wire_request.percent_encode(mut path, string.as_bytes(upload), false)
     let saved = plain(w, "PUT", path, payload)
     assert(saved.status == 200)
     let mut xml = string.from("<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>")
@@ -925,6 +925,238 @@ fn exists(value: Result[s3.Created, s3.Error]) -> bool {
 }
 
 const OBJECT_END: u64 = 10000000000
+
+@test
+fn delimiter_listing_paginates_objects_and_common_prefixes(tasks: Tasks) -> Result[(), ()] waits {
+    let (
+        take client,
+        _,
+        take server,
+        take driver,
+    ) = object_fixture(tasks, 7, "0000000000000000", 412)
+    let mut c = take client
+    let _ = s3.set_prefix(mut c, string.from("tenant/"))
+    let end = s3.deadline_after_ms(c, 10000)
+    for key in ["pool/alpha", "pool/dir&/x", "pool/dir&/y", "pool/zeta", "other/skip"] {
+        let (stored, _) = s3.store(mut c, key, string.into_bytes(string.from("body")), end)
+        let _ = result.unwrap(take stored)
+    }
+
+    let mut entries: List[s3.Entry] = list.new()
+    let first = result.unwrap(s3.list_delimited(mut c, mut entries, "pool/", "/", None, 2, end))
+    assert(first.truncated && first.next_continuation_token != None)
+    assert(list.len(entries) == 1 && entries[0].size == 4)
+    assert(list.len(first.common_prefixes) == 1)
+    let mut name = string.new()
+    s3.push_key(mut name, entries[0].key)
+    assert(name == "pool/alpha")
+    assert(first.common_prefixes[0] == "pool/dir&/")
+
+    let last = result
+        .unwrap(s3.list_delimited(
+        mut c,
+        mut entries,
+        "pool/",
+        "/",
+        first.next_continuation_token,
+        2,
+        end,
+    ))
+    assert(!last.truncated && last.next_continuation_token == None)
+    assert(list.len(last.common_prefixes) == 0 && list.len(entries) == 2)
+    string.clear(mut name)
+    s3.push_key(mut name, entries[1].key)
+    assert(name == "pool/zeta")
+    let _ = take c
+    let _ = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    Ok(())
+}
+
+@test
+fn multipart_listing_paginates_using_both_marker_forms(tasks: Tasks) -> Result[(), ()] waits {
+    let (
+        take client,
+        _,
+        take server,
+        take driver,
+    ) = object_fixture(tasks, 8, "0000000000000000", 412)
+    let mut c = take client
+    let _ = s3.set_prefix(mut c, string.from("tenant/"))
+    let end = s3.deadline_after_ms(c, 10000)
+    for key in ["pool/a&", "pool/a&", "pool/group/one", "pool/group/two", "pool/z", "other/skip"] {
+        let _ = result.unwrap(s3.upload(mut c, key, Overwrite, end))
+    }
+
+    let first = result
+        .unwrap(s3.list_multipart_uploads(mut c, "pool/", Some("/"), None, None, 1, end))
+    assert(first.truncated && first.next_key_marker == Some("pool/a&"))
+    assert(list.len(first.uploads) == 1 && list.len(first.common_prefixes) == 0)
+    assert(first.uploads[0].key == "pool/a&" && first.uploads[0].upload_id == "upload+/=1")
+    assert(first.uploads[0].initiated == Some("2013-05-24T00:00:00.000Z"))
+    assert(first.next_upload_id_marker == Some("upload+/=1"))
+
+    let middle = result
+        .unwrap(s3.list_multipart_uploads(
+        mut c,
+        "pool/",
+        Some("/"),
+        first.next_key_marker,
+        first.next_upload_id_marker,
+        2,
+        end,
+    ))
+    assert(middle.truncated && middle.next_key_marker == Some("pool/group/"))
+    assert(middle.next_upload_id_marker == None)
+    assert(list.len(middle.uploads) == 1 && middle.uploads[0].upload_id == "upload+/=2")
+    assert(list.len(middle.common_prefixes) == 1 && middle.common_prefixes[0] == "pool/group/")
+
+    let last = result
+        .unwrap(s3.list_multipart_uploads(
+        mut c,
+        "pool/",
+        Some("/"),
+        middle.next_key_marker,
+        middle.next_upload_id_marker,
+        1,
+        end,
+    ))
+    assert(!last.truncated && last.next_key_marker == None && last.next_upload_id_marker == None)
+    assert(list.len(last.common_prefixes) == 0 && list.len(last.uploads) == 1)
+    assert(last.uploads[0].key == "pool/z")
+    let _ = take c
+    let _ = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    Ok(())
+}
+
+@test
+fn multipart_listing_streams_a_page_larger_than_the_control_buffer(
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    laws_support.on_network(
+        tasks,
+        scoped fn(n: Net, c: Clock, net_tasks: Tasks) -> bool waits {
+            let (take listener, addr) = result.unwrap(host.listen(n, net.localhost(0), 8))
+            let mut xml = string.from(
+                "<ListMultipartUploadsResult><IsTruncated>false</IsTruncated>",
+            )
+            for id in 0u64 .. 400 {
+                string.push(mut xml, "<Upload><Key>tenant/object</Key><UploadId>id-")
+                string.push_u64(mut xml, id)
+                string.push(
+                    mut xml,
+                    "</UploadId><Initiated>2026-01-02T03:04:05Z</Initiated></Upload>",
+                )
+            }
+            string.push(mut xml, "</ListMultipartUploadsResult>")
+            assert(string.byte_len(xml) > 32768)
+            let mut replies: List[(String, String)] = list.new()
+            list.push(mut replies, xml_response(xml))
+            let server = task.spawn(
+                net_tasks,
+                bytes 262144,
+                (take listener, c, take replies),
+                canned_server,
+            )
+            let mut client = canned_client(
+                n,
+                c,
+                net_tasks,
+                addr,
+                string.from("us-east-1"),
+                string.from("tenant/"),
+            )
+            let end = s3.deadline_after_ms(client, 5000)
+            let page = result
+                .unwrap(s3.list_multipart_uploads(mut client, "", None, None, None, 1000, end))
+            let _ = take client
+            result.unwrap(task.join(take server))
+            !page.truncated
+                && list.len(page.uploads) == 400
+                && page.uploads[0].key == "object"
+                && page.uploads[399].upload_id == "id-399"
+                && page.uploads[399].initiated == Some("2026-01-02T03:04:05Z")
+        },
+    )
+}
+
+@test
+fn abort_multipart_upload_signs_the_discovered_id_and_accepts_missing(
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let (
+        take client,
+        _,
+        take server,
+        take driver,
+    ) = object_fixture(tasks, 9, "0000000000000000", 412)
+    let mut c = take client
+    let _ = s3.set_prefix(mut c, string.from("tenant/"))
+    let end = s3.deadline_after_ms(c, 10000)
+    let _ = result.unwrap(s3.upload(mut c, "pool/a b+&", Overwrite, end))
+    let _ = result.unwrap(s3.upload(mut c, "pool/a b+&", Overwrite, end))
+    let page = result.unwrap(s3.list_multipart_uploads(mut c, "pool/", None, None, None, 5, end))
+    assert(list.len(page.uploads) == 2)
+    let target = page.uploads[0]
+    assert(target.upload_id == "upload+/=1")
+    result.unwrap(s3.abort_multipart_upload(mut c, target.key, target.upload_id, end))
+    result.unwrap(s3.abort_multipart_upload(mut c, target.key, target.upload_id, end))
+    let remaining = result
+        .unwrap(s3.list_multipart_uploads(mut c, "pool/", None, None, None, 5, end))
+    assert(list.len(remaining.uploads) == 1 && remaining.uploads[0].upload_id == "upload+/=2")
+    let _ = take c
+    let report = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    let mut statuses: List[u16] = list.new()
+    for request in report.requests {
+        if request.method == "DELETE" {
+            assert(request.key == "tenant/pool/a b+&")
+            list.push(mut statuses, request.status)
+        }
+    }
+    assert(list.len(statuses) == 2)
+    assert(statuses[0] == 204 && statuses[1] == 404)
+    Ok(())
+}
+
+@test
+fn abort_multipart_upload_propagates_access_denied(tasks: Tasks) -> Result[(), ()] waits {
+    laws_support.on_network(
+        tasks,
+        scoped fn(n: Net, c: Clock, net_tasks: Tasks) -> bool waits {
+            let (take listener, addr) = result.unwrap(host.listen(n, net.localhost(0), 8))
+            let mut replies: List[(String, String)] = list.new()
+            let body = "<Error><Code>AccessDenied</Code></Error>"
+            let mut head = string.from("HTTP/1.1 403 Forbidden\r\nContent-Length: ")
+            string.push_u64(mut head, string.byte_len(body))
+            string.push(mut head, "\r\n")
+            list.push(mut replies, (take head, string.from(body)))
+            let server = task.spawn(
+                net_tasks,
+                bytes 262144,
+                (take listener, c, take replies),
+                canned_server,
+            )
+            let mut client = canned_client(
+                n,
+                c,
+                net_tasks,
+                addr,
+                string.from("us-east-1"),
+                string.new(),
+            )
+            let end = s3.deadline_after_ms(client, 5000)
+            let denied = s3.abort_multipart_upload(mut client, "key", "upload+/=1", end)
+            let _ = take client
+            result.unwrap(task.join(take server))
+            match denied {
+                Error(Fatal(Status(403, code))) => code == b"AccessDenied",
+                _ => false,
+            }
+        },
+    )
+}
 
 fn object_l1(tasks: Tasks) -> bool waits {
     // Lose the conditional PUT reply. The first Complete returns HTTP 200

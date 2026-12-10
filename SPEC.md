@@ -106,11 +106,14 @@ the operation uses a no-clobber precondition.
 | `erase_version(key, version, deadline_ns)` | Deletes one version for good ([DeleteObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html) with `versionId`). A credential without `s3:DeleteObjectVersion` answers `Fatal(Status(403, code))`; a version the bucket does not have answers `NotFound`. |
 | `inspect_versioning(deadline_ns)` | Reads [GetBucketVersioning](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketVersioning.html). See [Protection inspection](#protection-inspection). |
 | `inspect_retention(prefix, deadline_ns)` | Reads the lifecycle configuration for one key prefix. See [Protection inspection](#protection-inspection). |
+| `list_delimited(mut out, prefix, delimiter, continuation_token, limit, deadline_ns)` | Appends objects and returns common prefixes as strings relative to the client's bucket prefix. Objects and prefixes share the page limit. Pass `next_continuation_token` back with the same prefix and delimiter when `truncated` is true. |
 | `upload(key, mode, deadline_ns)` | Begins a multipart upload and assigns the put-id. |
 | `parts(mut upload, take bodies, deadline_ns)` | Uploads a batch concurrently, numbers parts in input order across calls, and returns the buffers. If a batch fails, its part numbers can be reused by retrying it. |
 | `complete(take upload, deadline_ns)` | Publishes the multipart object. In `NoClobber` mode it sends `If-None-Match: *`. |
 | `complete_unresolved(upload, deadline_ns)` | Sends completion and returns any uncertain outcome to the caller. The caller retains the upload handle. |
 | `abort(take upload, deadline_ns)` | Stops a multipart upload. An absent upload is success. |
+| `list_multipart_uploads(prefix, delimiter, key_marker, upload_id_marker, limit, deadline_ns)` | Returns upload keys, opaque IDs, initiation timestamps when present, and common prefixes. Pass the next markers back when `truncated` is true. A common prefix can end a page with only a key marker. |
+| `abort_multipart_upload(key, upload_id, deadline_ns)` | Stops the upload identified by its key and ID. An absent upload is success. |
 | `pending_uploads(mut out, prefix, deadline_ns)` | Appends handles for up to 16 multipart uploads still pending under the prefix and returns true when more remain. Abort them and list again. |
 | `pending_uploads_page(mut out, prefix, after, deadline_ns)` | Lists pending upload handles with their relative object keys. Pass the returned cursor to continue. `None` marks the final page. |
 
@@ -184,7 +187,9 @@ ETag's field value, quotes included; each grows `out` by the key's or tag's leng
 A retried multipart initiation can leave a pending upload if the first
 reply was lost. It publishes no object. The owner of the prefix can
 abort those pending uploads during recovery: `pending_uploads` lists them and
-`abort` stops each one.
+`abort` stops each one. `list_multipart_uploads` and `abort_multipart_upload`
+provide the same recovery using keys and IDs. Both operations use keys
+relative to the prefix configured on the client.
 
 #### Deadlines and retries
 
@@ -555,7 +560,9 @@ PUT and multipart completion support `If-None-Match` and `If-Match`.
 does; only a present object with another ETag answers 412. GET
 supports a single range, optionally pinned with `If-Match`. HEAD
 returns the object's length, ETag and user metadata. A matching `If-None-Match` on GET returns 304. The bucket location fixture returns an empty self-closing `LocationConstraint` for `us-east-1` (or an empty region) and a paired `LocationConstraint` with the configured region otherwise, and its encryption fixture returns `AES256`. ListObjectsV2 orders keys
-lexically and supports prefix, start-after, max-keys and continuation tokens.
+lexically and supports prefix, delimiter, start-after, max-keys and continuation
+tokens. ListMultipartUploads groups by delimiter and paginates with a key
+marker and an optional upload ID marker.
 ETags are opaque. The mock uses the first 128 bits of SHA-256 and permits small multipart parts
 for bounded tests. The configured body limit also applies to the assembled
 object.
