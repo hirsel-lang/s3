@@ -52,7 +52,7 @@ pub type Conditional: send = Applied(Meta) | Mismatch
 
 pub type Precondition: send = Match(ETag) | Absent
 
-pub type CredentialRefreshError: shareable + cross =
+pub type CredentialRefreshError: shareable + cross + codec =
     NoSource
     | AlreadyRefreshed
     | Fetch(CredError)
