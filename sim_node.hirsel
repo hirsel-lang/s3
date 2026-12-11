@@ -1,3 +1,5 @@
+//! Simulated network node endpoints and link-cut state for S3 laws.
+
 /// The addresses through which nodes reach one s3.sim service, which of
 /// them are cut, and the connection each one opened.
 pub opaque type Nodes: send {

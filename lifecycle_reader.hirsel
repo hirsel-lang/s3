@@ -1,3 +1,5 @@
+//! S3 bucket lifecycle configuration reader and parser.
+
 const BODY_MAX: u64 = 1048576
 
 pub opaque type Reader: send {

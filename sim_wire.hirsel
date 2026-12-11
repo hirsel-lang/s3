@@ -1,3 +1,5 @@
+//! Wire request and response helpers for the simulated S3 server.
+
 pub type Target {
     key: String,
     query: Map[String, String]

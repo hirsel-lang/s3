@@ -1,3 +1,5 @@
+//! Deterministic in-memory S3 server and fault injector for simulation laws.
+
 /// One fault per connection, selected before any request octets arrive.
 /// Conflict interrupts an If-Match write. DeleteConflict interposes a delete on If-None-Match.
 /// IgnoreConditions applies every write as if it carried no If-Match or If-None-Match.

@@ -1,3 +1,5 @@
+//! Linearizability history recording for simulated S3 writes.
+
 /// An applied write to a key named head. The request id is the connection number;
 /// each connection accepts one request, even when its reply is lost.
 pub type HeadWrite: send {

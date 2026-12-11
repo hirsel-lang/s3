@@ -1,3 +1,5 @@
+//! HTTP byte-range parsing and ranged S3 object reads.
+
 pub fn decimal(b: Bytes, lo: u64, hi: u64) -> Result[u64, s3.Error] noalloc {
     match int.parse_decimal_span(b, lo, hi, 18446744073709551615u64) {
         Ok(n) => Ok(n),

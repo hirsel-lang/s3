@@ -1,3 +1,5 @@
+//! Amazon S3 client with AWS SigV4 signing, conditional writes, multipart uploads, and ranged reads.
+
 const DEFAULT_LANES: u64 = 8
 
 const SERVING_LANES: u64 = 2

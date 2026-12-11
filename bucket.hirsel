@@ -1,3 +1,5 @@
+//! Simulated S3 bucket harness with virtual clock and cuttable endpoints.
+
 // One simulated S3 bucket for laws: a virtual world, the task that drives its
 // clock, and s3.sim serving bucket.s3.test (cuttable) and bucket.spare.test
 // (never cut) at 127.0.0.1:8080 and 127.0.0.2:8080 with AWS's SigV4

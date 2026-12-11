@@ -1,3 +1,5 @@
+//! S3 HTTP wire request construction and operation metadata.
+
 /// The S3 operation of an object-client job.
 pub type Operation: key =
     S3Open

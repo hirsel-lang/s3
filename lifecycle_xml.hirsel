@@ -1,3 +1,5 @@
+//! XML codec for S3 bucket lifecycle configurations.
+
 pkg type Reason = lifecycle_reader.UnknownReason
 
 pkg type Element {

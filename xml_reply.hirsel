@@ -1,3 +1,5 @@
+//! Parsers for S3 XML responses and error payloads.
+
 type Error = s3.Error
 
 type QNameScan = QNameNeedMore | QNameMalformed | QNameOk(name_end: u64, local_start: u64)

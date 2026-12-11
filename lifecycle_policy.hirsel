@@ -1,3 +1,5 @@
+//! S3 bucket lifecycle policy evaluation and retention rules.
+
 pkg type Reason = lifecycle_reader.UnknownReason
 
 type Element = lifecycle_xml.Element

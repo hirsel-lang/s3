@@ -1,3 +1,5 @@
+//! HTTP object serving route over S3 with RFC 9110 byte-range semantics.
+
 // Serves one stored object over HTTP with RFC 9110 range semantics: the caller
 // decides access, the bucket is opened through the s3 client with the Range
 // signed into the request, and the reply owns the bucket's connection

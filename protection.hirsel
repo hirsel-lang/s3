@@ -1,3 +1,5 @@
+//! Bucket versioning and lifecycle retention inspection for object protection.
+
 // What a bucket does to keep overwritten and deleted objects: its
 // versioning state and what its lifecycle rules do to one key prefix. The
 // lifecycle rules are parsed once, by `lifecycle_policy.interpret`, which
