@@ -3471,3 +3471,527 @@ fn serving_overflow_waits_for_an_idle_bulk_lane(tasks: Tasks) -> Result[(), ()] 
     assert(history.requests[5].key == "overflow" && history.requests[5].at_ns == 80)
     Ok(())
 }
+
+// ---------------------------------------------------------------------------------------
+// One-way TCP black hole (std.sim.net.black_hole) on s3's idle HTTP connection pool per lane:
+// verifies deadline enforcement after local write acceptance, uncertain reporting without
+// silent retry corruption on mutating writes, eviction of the stalled lane connection so a
+// subsequent GET succeeds on a fresh connection, and health of other lanes.
+fn bh_serve_net(take job: (Served[NetOp], Net, Clock, Tasks)) waits {
+    let (take port, n, c, tasks) = take job
+    let mut cfg = std.sim.net.defaults()
+    cfg.queue_bytes = 65536
+    cfg.fragment_bytes = 1024
+    cfg.latency_ns = 0
+    let mut model = std.sim.net.new(cfg)
+    let mut ips: List[Ip] = list.with_capacity(1)
+    list.push(mut ips, V4(127, 0, 0, 1))
+    std.sim.net.resolve_as(mut model, string.from("s3.test"), take ips)
+    std.sim.net.set_source(mut model, V4(127, 0, 0, 1))
+    let mut plan = std.sim.world.plan(7)
+    let _ = std.sim.net.serve(tasks, n, model, mut plan, c, take port)
+}
+
+fn bh_read_http_req(mut input: ReadHalf, method: Bytes, path: Bytes, until: Until) waits {
+    let mut wire: Bytes = list.with_capacity(4096)
+    let mut head = std.http1.head()
+    loop {
+        match std.http1.request(wire, mut head) {
+            Complete => break,
+            Partial => {},
+            _ => fail("malformed HTTP request on simulated black-hole peer"),
+        }
+        let room = list.capacity(wire) - list.len(wire)
+        assert(room > 0)
+        assert(result.unwrap(host.recv_bounded(mut input, mut wire, room, until)) > 0)
+    }
+    assert(list.slice(wire, head.method.start, head.method.end) == method)
+    assert(list.slice(wire, head.target.start, head.target.end) == path)
+}
+
+fn bh_send_http(mut output: WriteHalf, wire: Bytes, until: Until) waits {
+    let mut at = 0u64
+    while at < list.len(wire) {
+        let n = result
+            .unwrap(host.send_pair(mut output, list.slice(wire, at, list.len(wire)), b"", until))
+        assert(n > 0)
+        at += n
+    }
+}
+
+fn bh_no_pending(mut listener: Listener, c: Clock) -> bool waits {
+    match host.accept(mut listener, At(c, host.mono_ns(c) + 1)) {
+        Error(TimedOut) => true,
+        _ => false,
+    }
+}
+
+type BhLane0Peer: send {
+    listener: Listener,
+    net: Net,
+    clock: Clock,
+    end: u64
+}
+
+fn bh_lane0_warm(take job: BhLane0Peer) -> (Listener, ReadHalf, WriteHalf, Addr, Addr) waits {
+    let BhLane0Peer(listener: take site, net: n, clock: c, end) = take job
+    let mut listener = take site
+    let until = At(c, end)
+    let (take sock, from) = result.unwrap(host.accept(mut listener, until))
+    let to = result.unwrap(net.local_addr(sock))
+    let (take rx, take tx) = net.split(take sock)
+    let mut input = take rx
+    let mut output = take tx
+    bh_read_http_req(mut input, b"GET", b"/bucket/warm0", until)
+    bh_send_http(
+        mut output,
+        b"HTTP/1.1 200 OK\r\nETag: \"e0\"\r\nContent-Length: 4\r\n\r\nok0a",
+        until,
+    )
+    // Second GET on the same connection proves keep-alive reuse on lane 0 before black-hole.
+    bh_read_http_req(mut input, b"GET", b"/bucket/reuse0", until)
+    result.unwrap(std.sim.net.black_hole(n, from, to))
+    bh_send_http(
+        mut output,
+        b"HTTP/1.1 200 OK\r\nETag: \"e0\"\r\nContent-Length: 4\r\n\r\nok0b",
+        until,
+    )
+    (take listener, take input, take output, from, to)
+}
+
+type BhLane1Peer: send {
+    listener: Listener,
+    clock: Clock,
+    end: u64,
+    serve_concurrent: Receiver[()],
+    serve_after: Receiver[()]
+}
+
+fn bh_lane1_peer(take job: BhLane1Peer) -> (Listener, ReadHalf, WriteHalf) waits {
+    let BhLane1Peer(
+        listener: take site,
+        clock: c,
+        end,
+        serve_concurrent: take concurrent_rx,
+        serve_after: take after_rx,
+    ) = take job
+    let mut listener = take site
+    let until = At(c, end)
+    let (take sock, _) = result.unwrap(host.accept(mut listener, until))
+    let (take rx, take tx) = net.split(take sock)
+    let mut input = take rx
+    let mut output = take tx
+    bh_read_http_req(mut input, b"GET", b"/bucket/warm1", until)
+    bh_send_http(
+        mut output,
+        b"HTTP/1.1 206 Partial Content\r\nETag: \"e1\"\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\n\r\nok1a",
+        until,
+    )
+    bh_read_http_req(mut input, b"GET", b"/bucket/reuse1", until)
+    bh_send_http(
+        mut output,
+        b"HTTP/1.1 206 Partial Content\r\nETag: \"e1\"\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\n\r\nok1b",
+        until,
+    )
+    result.unwrap(channel.receive_until(concurrent_rx, until))
+    bh_read_http_req(mut input, b"GET", b"/bucket/healthy", until)
+    bh_send_http(
+        mut output,
+        b"HTTP/1.1 206 Partial Content\r\nETag: \"e1\"\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\n\r\nhlth",
+        until,
+    )
+    result.unwrap(channel.receive_until(after_rx, until))
+    bh_read_http_req(mut input, b"GET", b"/bucket/still_ok", until)
+    bh_send_http(
+        mut output,
+        b"HTTP/1.1 206 Partial Content\r\nETag: \"e1\"\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\n\r\nkeep",
+        until,
+    )
+    (take listener, take input, take output)
+}
+
+fn bh_lane1_concurrent_get(take job: (s3.Opener, Clock, u64, u64)) -> (Bytes, u64) waits {
+    let (take opener, c, run_at, deadline) = take job
+    host.sleep_until(c, run_at)
+    let (
+        res,
+        data,
+    ) = s3.read_range_joined(
+        opener,
+        1,
+        s3.GetRange(key: "healthy", lo: 0, hi: 4, buffer: list.with_capacity(4), deadline),
+    )
+    let meta = result.unwrap(take res)
+    assert(meta.size == 4)
+    (take data, host.mono_ns(c))
+}
+
+fn bh_abort_at(take job: (Net, Clock, Addr, Addr, u64)) waits {
+    let (n, c, from, to, at) = job
+    host.sleep_until(c, at)
+    result.unwrap(std.sim.net.abort(n, from, to))
+}
+
+fn bh_replacement_peer(take job: (Listener, Clock, u64)) -> Listener waits {
+    let (take site, c, end) = take job
+    let mut listener = take site
+    let until = At(c, end)
+    let (take sock, _) = result.unwrap(host.accept(mut listener, until))
+    let (take rx, take tx) = net.split(take sock)
+    let mut input = take rx
+    let mut output = take tx
+    bh_read_http_req(mut input, b"GET", b"/bucket/after", until)
+    bh_send_http(
+        mut output,
+        b"HTTP/1.1 200 OK\r\nETag: \"e2\"\r\nContent-Length: 5\r\n\r\nafter",
+        until,
+    )
+    let _ = (take input, take output)
+    take listener
+}
+
+fn run_s3_black_hole_case(tasks: Tasks, use_no_clobber: bool, abort_early: bool) waits {
+    let (take world, c) = std.sim.world.new(1, 0, signed_at)
+    let (n, take port) = provide.net(bytes 65536)
+    let driver = task.spawn(tasks, bytes 65536, take world, live_clock)
+    let link = task.spawn(tasks, bytes 4194304, (take port, n, c, tasks), bh_serve_net)
+    let (take site, addr) = result.unwrap(host.listen(n, net.localhost(0), 8))
+    let end = host.mono_ns(c) + 5000000000
+    let mut endpoint = string.from("http://s3.test:")
+    string.push_u64(mut endpoint, int.widen(addr.port))
+    let bucket_cfg = s3.Bucket(
+        endpoint: take endpoint,
+        aws_region: string.from("us-east-1"),
+        bucket: string.from("bucket"),
+        prefix: string.from(""),
+        style: Path,
+    )
+    let root = result
+        .unwrap(secret.seal(string.into_bytes("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"), "kdf"))
+    let mut client = result
+        .unwrap(s3.start(
+        n,
+        tasks,
+        take bucket_cfg,
+        cred.from_secret("AKIAIOSFODNN7EXAMPLE", take root, ""),
+        None,
+        System,
+        c,
+        provide.random(13),
+        s3.LaneConfig(requested_lanes: 2, lane_bytes: 1048576),
+        end,
+    ))
+    let opener = s3.opener(client)
+    let monitor = s3.request_monitor(client)
+
+    // Warm lane 0 and verify keep-alive reuse, then black-hole lane 0 (client -> server).
+    let lane0_peer = task.spawn(
+        tasks,
+        bytes 65536,
+        BhLane0Peer(listener: take site, net: n, clock: c, end),
+        bh_lane0_warm,
+    )
+    let (w0, d0) = s3.fetch(mut client, "warm0", list.with_capacity(8), end)
+    assert(result.unwrap(take w0).size == 4 && d0 == b"ok0a")
+    let (r0, d0b) = s3.fetch(mut client, "reuse0", list.with_capacity(8), end)
+    assert(result.unwrap(take r0).size == 4 && d0b == b"ok0b")
+    let (
+        take listener_after_0,
+        take old_rx0,
+        take old_tx0,
+        from0,
+        to0,
+    ) = result.unwrap(task.join(take lane0_peer))
+    let mut old_input0 = take old_rx0
+
+    // Warm lane 1 and verify keep-alive reuse on its separate connection.
+    let (take conc_tx, take conc_rx): (Sender[()], Receiver[()]) = channel.new(1)
+    let (take after1_tx, take after1_rx): (Sender[()], Receiver[()]) = channel.new(1)
+    let lane1_peer = task.spawn(
+        tasks,
+        bytes 65536,
+        BhLane1Peer(
+            listener: take listener_after_0,
+            clock: c,
+            end,
+            serve_concurrent: take conc_rx,
+            serve_after: take after1_rx,
+        ),
+        bh_lane1_peer,
+    )
+    let (
+        w1,
+        d1,
+    ) = s3.read_range_joined(
+        opener,
+        1,
+        s3.GetRange(key: "warm1", lo: 0, hi: 4, buffer: list.with_capacity(4), deadline: end),
+    )
+    assert(result.unwrap(take w1).size == 4 && d1 == b"ok1a")
+    let (
+        r1,
+        d1b,
+    ) = s3.read_range_joined(
+        opener,
+        1,
+        s3.GetRange(key: "reuse1", lo: 0, hi: 4, buffer: list.with_capacity(4), deadline: end),
+    )
+    assert(result.unwrap(take r1).size == 4 && d1b == b"ok1b")
+
+    // Run a mutating request on black-holed lane 0 while lane 1 serves a concurrent GET.
+    let now = host.mono_ns(c)
+    let deadline = now + 200000000
+    let abort_at = now + 40000000
+    let concurrent_at = now + 10000000
+    let _ = channel.send(conc_tx, ())
+    let healthy_lane1 = task.spawn(
+        tasks,
+        bytes 262144,
+        (s3.share_opener(opener), c, concurrent_at, deadline),
+        bh_lane1_concurrent_get,
+    )
+    let aborter = if abort_early {
+        Some(task.spawn(tasks, bytes 65536, (n, c, from0, to0, abort_at), bh_abort_at))
+    } else {
+        None
+    }
+
+    if use_no_clobber {
+        let (put_res, returned) = s3.store_no_clobber(mut client, "noclobber", b"nc-body", deadline)
+        assert(returned == b"nc-body")
+        match take put_res {
+            Error(Uncertain(Deadline)) => assert(!abort_early && host.mono_ns(c) == deadline),
+            _ => fail("expected Uncertain(Deadline) for black-holed store_no_clobber"),
+        }
+        let put_counts = s3.request_counts(monitor, ObjectRequest(S3PutConditional))
+        assert(
+            put_counts.jobs == 1
+                && put_counts.attempts == 1
+                && put_counts.retries == 0
+                && put_counts.starts == 1
+                && put_counts.responses == 0
+                && put_counts.successes == 0,
+        )
+        let head_counts = s3.request_counts(monitor, ReconcileWrite)
+        assert(head_counts.attempts == 0)
+    } else {
+        let (put_res, returned) = s3.store_if(mut client, "mut", Absent, b"mut-body", deadline)
+        assert(returned == b"mut-body")
+        match take put_res {
+            Error(Uncertain(Deadline)) => assert(!abort_early && host.mono_ns(c) == deadline),
+            Error(
+                Uncertain(Http(Receive(Reset))),
+            ) => assert(abort_early && host.mono_ns(c) == abort_at),
+            _ => fail("expected Uncertain for black-holed store_if"),
+        }
+        let put_counts = s3.request_counts(monitor, ObjectRequest(S3PutIf))
+        assert(
+            put_counts.jobs == 1
+                && put_counts.attempts == 1
+                && put_counts.retries == 0
+                && put_counts.starts == 1
+                && put_counts.responses == 0
+                && put_counts.successes == 0,
+        )
+    }
+
+    if let Some(take aborter_task) = take aborter {
+        result.unwrap(task.join(take aborter_task))
+    }
+    let (lane1_bytes, lane1_done_at) = result.unwrap(task.join(take healthy_lane1))
+    assert(lane1_bytes == b"hlth" && lane1_done_at == concurrent_at)
+
+    // Verify neither request bytes nor FIN reached the black-holed old peer on lane 0.
+    let mut sink: Bytes = list.with_capacity(1)
+    match host.recv_bounded(mut old_input0, mut sink, 1, At(c, host.mono_ns(c) + 1)) {
+        Error(TimedOut) => assert(!abort_early),
+        Error(Reset) => assert(abort_early),
+        _ => fail("mutating write bytes or FIN reached the black-holed peer"),
+    }
+
+    // Lane 1 still serves on its original idle connection without opening a new socket.
+    let _ = channel.send(after1_tx, ())
+    let (
+        still_ok,
+        still_bytes,
+    ) = s3.read_range_joined(
+        opener,
+        1,
+        s3.GetRange(key: "still_ok", lo: 0, hi: 4, buffer: list.with_capacity(4), deadline: end),
+    )
+    assert(result.unwrap(take still_ok).size == 4 && still_bytes == b"keep")
+    let (take listener_after_1, take rx1, take tx1) = result.unwrap(task.join(take lane1_peer))
+    let mut listener = take listener_after_1
+    assert(bh_no_pending(mut listener, c))
+
+    // Lane 0 evicted the stalled connection, so a subsequent GET succeeds on a fresh connection.
+    let fresh = task.spawn(tasks, bytes 65536, (take listener, c, end), bh_replacement_peer)
+    let (after_res, after_bytes) = s3.fetch(mut client, "after", list.with_capacity(8), end)
+    assert(result.unwrap(take after_res).size == 5 && after_bytes == b"after")
+    let mut listener = result.unwrap(task.join(take fresh))
+    assert(bh_no_pending(mut listener, c))
+
+    let _ = take old_input0
+    let _ = take old_tx0
+    let _ = take rx1
+    let _ = take tx1
+    let _ = take listener
+    let _ = take opener
+    let _ = take client
+    result.unwrap(task.join(take link))
+    result.unwrap(task.join(take driver))
+}
+
+fn bh_read_http_req_body(
+    mut input: ReadHalf,
+    method: Bytes,
+    path: Bytes,
+    expected_body: Bytes,
+    until: Until,
+) waits {
+    let mut wire: Bytes = list.with_capacity(4096)
+    let mut head = std.http1.head()
+    loop {
+        match std.http1.request(wire, mut head) {
+            Complete => break,
+            Partial => {},
+            _ => fail("malformed HTTP request on simulated black-hole peer"),
+        }
+        let room = list.capacity(wire) - list.len(wire)
+        assert(room > 0)
+        assert(result.unwrap(host.recv_bounded(mut input, mut wire, room, until)) > 0)
+    }
+    assert(list.slice(wire, head.method.start, head.method.end) == method)
+    assert(list.slice(wire, head.target.start, head.target.end) == path)
+    let want_total = head.end + list.len(expected_body)
+    while list.len(wire) < want_total {
+        let room = want_total - list.len(wire)
+        assert(result.unwrap(host.recv_bounded(mut input, mut wire, room, until)) > 0)
+    }
+    assert(list.slice(wire, head.end, want_total) == expected_body)
+}
+
+fn bh_reverse_drop_peer(take job: (ReadHalf, WriteHalf, Clock, u64)) waits {
+    let (take rx, take tx, c, end) = take job
+    let mut input = take rx
+    let mut output = take tx
+    let until = At(c, end)
+    // Server receives and applies the PUT, then its 200 OK is dropped by server -> client black hole.
+    bh_read_http_req_body(mut input, b"PUT", b"/bucket/rev", b"rev-body", until)
+    bh_send_http(
+        mut output,
+        b"HTTP/1.1 200 OK\r\nETag: \"rev1\"\r\nContent-Length: 0\r\n\r\n",
+        until,
+    )
+    let _ = (take input, take output)
+}
+
+fn run_s3_reverse_black_hole_case(tasks: Tasks) waits {
+    let (take world, c) = std.sim.world.new(1, 0, signed_at)
+    let (n, take port) = provide.net(bytes 65536)
+    let driver = task.spawn(tasks, bytes 65536, take world, live_clock)
+    let link = task.spawn(tasks, bytes 4194304, (take port, n, c, tasks), bh_serve_net)
+    let (take site, addr) = result.unwrap(host.listen(n, net.localhost(0), 8))
+    let end = host.mono_ns(c) + 5000000000
+    let mut endpoint = string.from("http://s3.test:")
+    string.push_u64(mut endpoint, int.widen(addr.port))
+    let bucket_cfg = s3.Bucket(
+        endpoint: take endpoint,
+        aws_region: string.from("us-east-1"),
+        bucket: string.from("bucket"),
+        prefix: string.from(""),
+        style: Path,
+    )
+    let root = result
+        .unwrap(secret.seal(string.into_bytes("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"), "kdf"))
+    let mut client = result
+        .unwrap(s3.start(
+        n,
+        tasks,
+        take bucket_cfg,
+        cred.from_secret("AKIAIOSFODNN7EXAMPLE", take root, ""),
+        None,
+        System,
+        c,
+        provide.random(17),
+        s3.LaneConfig(requested_lanes: 2, lane_bytes: 1048576),
+        end,
+    ))
+    let monitor = s3.request_monitor(client)
+    let mut listener = take site
+    let warm_peer = task.spawn(
+        tasks,
+        bytes 65536,
+        (take listener, c, end),
+        fn(take j: (Listener, Clock, u64)) -> (Listener, ReadHalf, WriteHalf, Addr, Addr) waits {
+            let (take l, clk, lim) = take j
+            let mut ls = take l
+            let until = At(clk, lim)
+            let (take sock, from) = result.unwrap(host.accept(mut ls, until))
+            let to = result.unwrap(net.local_addr(sock))
+            let (take rx, take tx) = net.split(take sock)
+            let mut input = take rx
+            let mut output = take tx
+            bh_read_http_req(mut input, b"GET", b"/bucket/warm0", until)
+            bh_send_http(
+                mut output,
+                b"HTTP/1.1 200 OK\r\nETag: \"e0\"\r\nContent-Length: 4\r\n\r\nok0a",
+                until,
+            )
+            (take ls, take input, take output, from, to)
+        },
+    )
+    let (w0, d0) = s3.fetch(mut client, "warm0", list.with_capacity(8), end)
+    assert(result.unwrap(take w0).size == 4 && d0 == b"ok0a")
+    let (
+        take listener_after_0,
+        take rx0,
+        take tx0,
+        from0,
+        to0,
+    ) = result.unwrap(task.join(take warm_peer))
+    let mut listener = take listener_after_0
+    // Black-hole server -> client so PUT reaches server and applies, while 200 OK is dropped.
+    result.unwrap(std.sim.net.black_hole(n, to0, from0))
+    let rev_peer = task.spawn(
+        tasks,
+        bytes 65536,
+        (take rx0, take tx0, c, end),
+        bh_reverse_drop_peer,
+    )
+    let deadline = host.mono_ns(c) + 200000000
+    let (put_res, returned) = s3.store_if(mut client, "rev", Absent, b"rev-body", deadline)
+    assert(returned == b"rev-body")
+    match take put_res {
+        Error(Uncertain(Deadline)) => assert(host.mono_ns(c) == deadline),
+        _ => fail("expected Uncertain(Deadline) when server -> client response is black-holed"),
+    }
+    result.unwrap(task.join(take rev_peer))
+    let put_counts = s3.request_counts(monitor, ObjectRequest(S3PutIf))
+    assert(put_counts.jobs == 1 && put_counts.attempts == 1 && put_counts.retries == 0)
+    assert(bh_no_pending(mut listener, c))
+    // Stalled connection was evicted; subsequent GET succeeds on a fresh connection.
+    let fresh = task.spawn(tasks, bytes 65536, (take listener, c, end), bh_replacement_peer)
+    let (after_res, after_bytes) = s3.fetch(mut client, "after", list.with_capacity(8), end)
+    assert(result.unwrap(take after_res).size == 5 && after_bytes == b"after")
+    let mut listener = result.unwrap(task.join(take fresh))
+    assert(bh_no_pending(mut listener, c))
+    let _ = take listener
+    let _ = take client
+    result.unwrap(task.join(take link))
+    result.unwrap(task.join(take driver))
+}
+
+@test
+fn idle_lane_black_hole_mutating_write_is_uncertain_evicts_and_keeps_other_lanes_healthy(
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    run_s3_black_hole_case(tasks, false, false)
+    // Early reset before deadline: store_if must stay Uncertain with zero silent retries.
+    run_s3_black_hole_case(tasks, false, true)
+    // store_no_clobber black-holed to deadline: must return Uncertain(Deadline) without HEAD past deadline.
+    run_s3_black_hole_case(tasks, true, false)
+    // Reverse (server -> client) black hole: PUT applies on server, response drops, client reports Uncertain and evicts.
+    run_s3_reverse_black_hole_case(tasks)
+    Ok(())
+}
