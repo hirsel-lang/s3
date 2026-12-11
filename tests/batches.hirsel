@@ -48,7 +48,7 @@ fn batch_test_answer(job: Job, count: u64, faults: bool, download: bool) -> Resu
             let number = job.data[0]
             let mut expected_query = string.from("partNumber=")
             let part_number: u64 = int.widen(number)
-            string.push_u64(mut expected_query, part_number + 1)
+            string.push(mut expected_query, "\(part_number + 1)")
             string.push(mut expected_query, "&uploadId=one%2Ftwo%2Bthree")
             assert(job.path == "/batch/object")
             assert(job.query == expected_query)
@@ -572,7 +572,7 @@ fn opener_ask_deadline_holds(n: Net, c: Clock, tasks: Tasks) -> bool waits {
     let (take input, addr) = result.unwrap(host.listen(n, net.localhost(0), 8))
     let mut listener = take input
     let mut url = string.from("http://127.0.0.1:")
-    string.push_u64(mut url, int.widen(addr.port))
+    string.push(mut url, "\(addr.port)")
     let bucket = Bucket(
         endpoint: take url,
         aws_region: "us-east-1",

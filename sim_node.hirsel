@@ -122,19 +122,19 @@ fn send(n: Net, verb: String, address: Addr) -> Result[(), NetError] waits {
     match net.v4_bits(address.ip) {
         Some(bits) => {
             string.push(mut text, " 4 ")
-            string.push_u64(mut text, int.widen(bits))
+            string.push(mut text, "\(bits)")
             string.push(mut text, " 0 ")
         },
         None => {
             let (hi, lo) = option.unwrap(net.v6_bits(address.ip))
             string.push(mut text, " 6 ")
-            string.push_u64(mut text, hi)
+            string.push(mut text, "\(hi)")
             string.push(mut text, " ")
-            string.push_u64(mut text, lo)
+            string.push(mut text, "\(lo)")
             string.push(mut text, " ")
         },
     }
-    string.push_u64(mut text, int.widen(address.port))
+    string.push(mut text, "\(address.port)")
     match host.connect_unix(n, text, NODE_PATH, Never) {
         Error(Refused) => Ok(()),
         Error(e) => Error(e),

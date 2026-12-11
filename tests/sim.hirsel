@@ -504,13 +504,13 @@ type Progress {
 
 fn manifest_key(gen: u64) -> String {
     let mut out = string.from("/MANIFEST-0000000000000000000")
-    string.push_u64(mut out, gen)
+    string.push(mut out, "\(gen)")
     take out
 }
 
 fn pack_key(gen: u64) -> String {
     let mut out = string.from("/p-")
-    string.push_u64(mut out, gen)
+    string.push(mut out, "\(gen)")
     take out
 }
 
@@ -1043,7 +1043,7 @@ fn multipart_listing_streams_a_page_larger_than_the_control_buffer(
             )
             for id in 0u64 .. 400 {
                 string.push(mut xml, "<Upload><Key>tenant/object</Key><UploadId>id-")
-                string.push_u64(mut xml, id)
+                string.push(mut xml, "\(id)")
                 string.push(
                     mut xml,
                     "</UploadId><Initiated>2026-01-02T03:04:05Z</Initiated></Upload>",
@@ -1129,7 +1129,7 @@ fn abort_multipart_upload_propagates_access_denied(tasks: Tasks) -> Result[(), (
             let mut replies: List[(String, String)] = list.new()
             let body = "<Error><Code>AccessDenied</Code></Error>"
             let mut head = string.from("HTTP/1.1 403 Forbidden\r\nContent-Length: ")
-            string.push_u64(mut head, string.byte_len(body))
+            string.push(mut head, "\(string.byte_len(body))")
             string.push(mut head, "\r\n")
             list.push(mut replies, (take head, string.from(body)))
             let server = task.spawn(
@@ -2142,7 +2142,7 @@ fn canned_client_with_expiry(
     expires_ns: u64,
 ) -> s3.Client waits {
     let mut endpoint = string.from("http://127.0.0.1:")
-    string.push_u64(mut endpoint, int.widen(at.port))
+    string.push(mut endpoint, "\(at.port)")
     let b = s3.Bucket(
         endpoint: take endpoint,
         aws_region: take aws_region,
@@ -2334,7 +2334,7 @@ fn xml_response(body: String) -> (String, String) {
     let mut fields = string.from(
         "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: ",
     )
-    string.push_u64(mut fields, string.byte_len(body))
+    string.push(mut fields, "\(string.byte_len(body))")
     string.push(mut fields, "\r\n")
     (take fields, string.from(body))
 }
@@ -3658,7 +3658,7 @@ fn run_s3_black_hole_case(tasks: Tasks, use_no_clobber: bool, abort_early: bool)
     let (take site, addr) = result.unwrap(host.listen(n, net.localhost(0), 8))
     let end = host.mono_ns(c) + 5000000000
     let mut endpoint = string.from("http://s3.test:")
-    string.push_u64(mut endpoint, int.widen(addr.port))
+    string.push(mut endpoint, "\(addr.port)")
     let bucket_cfg = s3.Bucket(
         endpoint: take endpoint,
         aws_region: string.from("us-east-1"),
@@ -3894,7 +3894,7 @@ fn run_s3_reverse_black_hole_case(tasks: Tasks) waits {
     let (take site, addr) = result.unwrap(host.listen(n, net.localhost(0), 8))
     let end = host.mono_ns(c) + 5000000000
     let mut endpoint = string.from("http://s3.test:")
-    string.push_u64(mut endpoint, int.widen(addr.port))
+    string.push(mut endpoint, "\(addr.port)")
     let bucket_cfg = s3.Bucket(
         endpoint: take endpoint,
         aws_region: string.from("us-east-1"),

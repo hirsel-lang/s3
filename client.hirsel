@@ -363,7 +363,7 @@ pkg fn endpoint(bucket: Bucket, take trust: Trust) -> Result[Endpoint, Error] {
     let mut authority = string.from(name)
     let port = if let Some(p) = std.uri.port_number(bucket.endpoint, parsed) {
         string.push_char(mut authority, ':')
-        string.push_u64(mut authority, int.widen(p))
+        string.push(mut authority, "\(p)")
         p
     } else if secure {
         443
@@ -592,10 +592,10 @@ fn signed_request(
     if wire_request.payload_read(op) && (op == S3FetchRange || from != 0) {
         string.clear(mut w.range_text)
         string.push(mut w.range_text, "bytes=")
-        string.push_u64(mut w.range_text, from)
+        string.push(mut w.range_text, "\(from)")
         string.push_char(mut w.range_text, '-')
         if to != MAX_U64 {
-            string.push_u64(mut w.range_text, to - 1)
+            string.push(mut w.range_text, "\(to - 1)")
         }
         copy_header(mut headers, mut w.values, RANGE_FIELD, string.as_bytes(w.range_text))
     } else if op == S3Open && job.want != Whole {
@@ -603,17 +603,17 @@ fn signed_request(
         string.push(mut w.range_text, "bytes=")
         match job.want {
             From(first) => {
-                string.push_u64(mut w.range_text, first)
+                string.push(mut w.range_text, "\(first)")
                 string.push_char(mut w.range_text, '-')
             },
             Span(first, last) => {
-                string.push_u64(mut w.range_text, first)
+                string.push(mut w.range_text, "\(first)")
                 string.push_char(mut w.range_text, '-')
-                string.push_u64(mut w.range_text, last)
+                string.push(mut w.range_text, "\(last)")
             },
             Last(n) => {
                 string.push_char(mut w.range_text, '-')
-                string.push_u64(mut w.range_text, n)
+                string.push(mut w.range_text, "\(n)")
             },
             Whole => {},
         }
@@ -5051,7 +5051,7 @@ fn list_page(
         string.push_char(mut query, '&')
     }
     string.push(mut query, "list-type=2&max-keys=")
-    string.push_u64(mut query, room)
+    string.push(mut query, "\(room)")
     string.push(mut query, "&prefix=")
     wire_request.percent_encode(mut query, string.as_bytes(c.requests.bucket.prefix), false)
     wire_request.percent_encode(mut query, string.as_bytes(prefix), false)
@@ -5186,7 +5186,7 @@ fn upload_listing(
         string.push_char(mut query, '&')
     }
     string.push(mut query, "max-uploads=")
-    string.push_u64(mut query, int.widen(request.list_limit))
+    string.push(mut query, "\(request.list_limit)")
     string.push(mut query, "&prefix=")
     wire_request.percent_encode(mut query, string.as_bytes(c.requests.bucket.prefix), false)
     wire_request.percent_encode(mut query, string.as_bytes(prefix), false)
@@ -5282,7 +5282,7 @@ fn upload_query(upload_id: String, number: u64) -> String {
     let mut query = string.from("")
     if number != 0 {
         string.push(mut query, "partNumber=")
-        string.push_u64(mut query, number)
+        string.push(mut query, "\(number)")
         string.push_char(mut query, '&')
     }
     string.push(mut query, "uploadId=")
@@ -5462,7 +5462,7 @@ fn complete_upload(
     for i in 0u64 .. u.committed {
         let p = u.parts[i]
         string.push(mut xml, "<Part><PartNumber>")
-        string.push_u64(mut xml, i + 1)
+        string.push(mut xml, "\(i + 1)")
         string.push(mut xml, "</PartNumber><ETag>")
         xml_reply.encode_etag(mut xml, bytebuf.view_inline(p.tag.octets, 0, p.tag.len))
         string.push(mut xml, "</ETag></Part>")

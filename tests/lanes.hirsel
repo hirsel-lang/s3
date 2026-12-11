@@ -238,7 +238,7 @@ fn start_admits_its_reservation(tasks: Tasks, credential: Cred) -> Result[(), St
         )
         if !admits(p, reserved) || admits(p, reserved - 1) {
             let mut out = string.from("start does not admit exactly its reservation at lanes=")
-            string.push_u64(mut out, lanes)
+            string.push(mut out, "\(lanes)")
             string.push(
                 mut out,
                 if renewal {
@@ -248,9 +248,9 @@ fn start_admits_its_reservation(tasks: Tasks, credential: Cred) -> Result[(), St
                 },
             )
             string.push(mut out, ": admitted from ")
-            string.push_u64(mut out, least(p))
+            string.push(mut out, "\(least(p))")
             string.push(mut out, ", reserved ")
-            string.push_u64(mut out, reserved)
+            string.push(mut out, "\(reserved)")
             let _ = take server
             let _ = take driver
             return Error(take out)

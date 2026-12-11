@@ -1504,7 +1504,7 @@ fn link_query(op: Operation, query: String, page: u32, mut names: List[String]) 
         if name == "max-keys" {
             let asked = parse_count(value)?
             let mut capped = string.with_capacity(10)
-            string.push_u64(mut capped, order.min(asked, int.widen(page)))
+            string.push(mut capped, "\(order.min(asked, int.widen(page)))")
             push_param(mut out, name, capped)
         } else if name == "list-type" && value != "2" {
             return None

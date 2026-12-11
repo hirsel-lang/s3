@@ -137,7 +137,7 @@ fn loopback_server(take input: (Listener, sim.Loopback, Clock)) waits {
 // must carry the simulator's proof for the request (STORE §12.2).
 fn object_client(n: Net, c: Clock, tasks: Tasks, at: Addr) -> s3.Client waits {
     let mut endpoint = string.from("http://127.0.0.1:")
-    string.push_u64(mut endpoint, int.widen(at.port))
+    string.push(mut endpoint, "\(at.port)")
     let bucket = s3.Bucket(
         endpoint: take endpoint,
         aws_region: string.from("us-east-1"),

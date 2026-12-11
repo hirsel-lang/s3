@@ -529,7 +529,7 @@ fn conditional_failure(
 
 fn text_number(n: u64) -> String {
     let mut out = string.from("")
-    string.push_u64(mut out, n)
+    string.push(mut out, "\(n)")
     take out
 }
 
@@ -770,7 +770,7 @@ fn keeps_versions(rules: Rules) -> bool noalloc {
 
 fn new_version(mut bucket: Bucket) -> String {
     let mut id = string.from("v")
-    string.push_u64(mut id, bucket.next_version)
+    string.push(mut id, "\(bucket.next_version)")
     bucket.next_version += 1
     take id
 }
@@ -895,11 +895,11 @@ fn noncurrent_xml(mut xml: String, days: u32, newer: Option[u32]) {
     string.push(mut xml, "<NoncurrentVersionExpiration>")
     if let Some(n) = newer {
         string.push(mut xml, "<NewerNoncurrentVersions>")
-        string.push_u64(mut xml, int.widen(n))
+        string.push(mut xml, "\(n)")
         string.push(mut xml, "</NewerNoncurrentVersions>")
     }
     string.push(mut xml, "<NoncurrentDays>")
-    string.push_u64(mut xml, int.widen(days))
+    string.push(mut xml, "\(days)")
     string.push(mut xml, "</NoncurrentDays></NoncurrentVersionExpiration>")
 }
 
@@ -976,7 +976,7 @@ fn begin(mut bucket: Bucket, req: sim_wire.WireRequest, clock: Clock) -> Respons
         let _ = std.time.push_rfc3339(mut initiated, now, 0, 3)
     }
     let mut id = string.from("upload+/=")
-    string.push_u64(mut id, bucket.next_upload)
+    string.push(mut id, "\(bucket.next_upload)")
     bucket.next_upload += 1
     map.insert(
         mut bucket.uploads,
@@ -1178,11 +1178,11 @@ fn ranged(object: Object, value: String) -> Response {
         return error(416, "InvalidRange")
     }
     let mut content = string.from("bytes ")
-    string.push_u64(mut content, lo)
+    string.push(mut content, "\(lo)")
     string.push_char(mut content, '-')
-    string.push_u64(mut content, last)
+    string.push(mut content, "\(last)")
     string.push_char(mut content, '/')
-    string.push_u64(mut content, size)
+    string.push(mut content, "\(size)")
     let data: Bytes = clone(list.slice(object.data, lo, last + 1))
     let mut response = Response(status: 206, fields: clone(object.metadata), body: take data)
     map.insert(mut response.fields, string.from("Content-Range"), take content)
@@ -1288,7 +1288,7 @@ fn dispatch(
             let byte_range = map.get(req.fields, "range")
             if let RequireResume(expected) = fault {
                 let mut range = string.from("bytes=")
-                string.push_u64(mut range, expected)
+                string.push(mut range, "\(expected)")
                 string.push_char(mut range, '-')
                 let expected_tag = map.get(req.fields, "if-match")
                 if let (Some(value), Some(tag)) = (byte_range, expected_tag) {
@@ -1409,17 +1409,14 @@ fn new_peer(
 
 fn respond(mut peer: Peer, response: Response, head: bool) {
     let mut line = string.from("HTTP/1.1 ")
-    string.push_u64(mut line, int.widen(response.status))
+    string.push(mut line, "\(response.status)")
     string.push(mut line, " \r\nConnection: close\r\nContent-Length: ")
-    string.push_u64(
-        mut line,
-        if response.status == 304 || (head && response.status != 200) {
-            0
-        } else {
-            list.len(response.body)
-        },
-    )
-    string.push(mut line, "\r\n")
+    let content_length = if response.status == 304 || (head && response.status != 200) {
+        0u64
+    } else {
+        list.len(response.body)
+    }
+    string.push(mut line, "\(content_length)\r\n")
     let mut names: List[String] = list.new()
     sim_wire.sorted_keys(mut names, response.fields)
     for name in names {

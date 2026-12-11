@@ -49,7 +49,7 @@ fn push_reason(mut out: String, r: Reason) {
     match r {
         Status(code, body) => {
             ctor_open(mut out, "Status")
-            string.push_u64(mut out, int.widen(code))
+            string.push(mut out, "\(code)")
             push_s3_code(mut out, body)
             ctor_close(mut out)
         },
@@ -158,7 +158,7 @@ fn push_net(mut out: String, n: NetError) {
         Aborted => string.push(mut out, "Aborted"),
         Other(code) => {
             ctor_open(mut out, "Other")
-            string.push_u64(mut out, int.widen(code))
+            string.push(mut out, "\(code)")
             ctor_close(mut out)
         },
         Tls(t) => {
@@ -168,13 +168,13 @@ fn push_net(mut out: String, n: NetError) {
         },
         BoundNotListening(port) => {
             ctor_open(mut out, "BoundNotListening")
-            string.push_u64(mut out, int.widen(port))
+            string.push(mut out, "\(port)")
             ctor_close(mut out)
         },
         Oversize(max) => {
             ctor_open(mut out, "Oversize")
             string.push(mut out, "max: ")
-            string.push_u64(mut out, int.widen(max))
+            string.push(mut out, "\(max)")
             ctor_close(mut out)
         },
         Exhausted => string.push(mut out, "Exhausted"),
@@ -193,7 +193,7 @@ fn push_tls(mut out: String, t: TlsFailure) {
         Roots => string.push(mut out, "Roots"),
         Protocol(alert) => {
             ctor_open(mut out, "Protocol")
-            string.push_u64(mut out, int.widen(alert))
+            string.push(mut out, "\(alert)")
             ctor_close(mut out)
         },
         Closed => string.push(mut out, "Closed"),
@@ -266,9 +266,9 @@ fn push_cred(mut out: String, c: CredError) {
         Room(key_id, token) => {
             ctor_open(mut out, "Room")
             string.push(mut out, "key_id: ")
-            string.push_u64(mut out, key_id)
+            string.push(mut out, "\(key_id)")
             string.push(mut out, ", token: ")
-            string.push_u64(mut out, token)
+            string.push(mut out, "\(token)")
             ctor_close(mut out)
         },
         Net(n) => {
@@ -283,7 +283,7 @@ fn push_cred(mut out: String, c: CredError) {
         },
         Status(code) => {
             ctor_open(mut out, "Status")
-            string.push_u64(mut out, int.widen(code))
+            string.push(mut out, "\(code)")
             ctor_close(mut out)
         },
         Malformed => string.push(mut out, "Malformed"),
@@ -299,7 +299,7 @@ fn push_io(mut out: String, io: IoError) {
         Closed => string.push(mut out, "Closed"),
         Other(code) => {
             ctor_open(mut out, "Other")
-            string.push_u64(mut out, int.widen(code))
+            string.push(mut out, "\(code)")
             ctor_close(mut out)
         },
     }
@@ -338,7 +338,7 @@ fn push_signer(mut out: String, s: aws_sigv4.Error) {
 
 fn push_capacity(mut out: String, c: Capacity) {
     string.push(mut out, "requested: ")
-    string.push_u64(mut out, c.requested)
+    string.push(mut out, "\(c.requested)")
     string.push(mut out, ", available: ")
-    string.push_u64(mut out, c.available)
+    string.push(mut out, "\(c.available)")
 }

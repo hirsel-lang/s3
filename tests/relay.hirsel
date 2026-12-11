@@ -324,7 +324,7 @@ fn matrix_call(code: u8, root: String) -> LinkRequest {
     let op = option.unwrap(link_operation(code))
     let mut key = string.from(root)
     string.push(mut key, "m")
-    string.push_u64(mut key, int.widen(code))
+    string.push(mut key, "\(code)")
     let mut path = string.from("/")
     let mut query = string.new()
     if op == S3ListObjects || op == S3ListUploads {
@@ -369,7 +369,7 @@ fn table_admits(code: u8, root: String) -> bool noalloc {
 
 fn refusal(mut out: String, what: String, i: u64) {
     string.push(mut out, what)
-    string.push_u64(mut out, i)
+    string.push(mut out, "\(i)")
     string.push(mut out, "; ")
 }
 
@@ -509,7 +509,7 @@ fn relayed_link_reaches_only_its_root(tasks: Tasks) -> Result[(), String] waits 
             }
             let mut key = string.from(root)
             string.push(mut key, "m")
-            string.push_u64(mut key, int.widen(code))
+            string.push(mut key, "\(code)")
             let mut seen = 0u64
             for r in report.requests {
                 if r.key == key {
@@ -659,7 +659,7 @@ fn numbered_keys(n: u64) -> List[String] {
         let mut k = string.from("k")
         let mut width = 1000u64
         while width != 0 {
-            string.push_u64(mut k, i / width % 10)
+            string.push(mut k, "\(i / width % 10)")
             width = width / 10
         }
         list.push(mut out, take k)
@@ -913,9 +913,9 @@ fn relayed_admits_its_reservation(tasks: Tasks) -> Result[(), String] waits {
     let _ = take driver
     if low != reserved {
         let mut out = string.from("a relayed client admits from ")
-        string.push_u64(mut out, low)
+        string.push(mut out, "\(low)")
         string.push(mut out, ", reserved ")
-        string.push_u64(mut out, reserved)
+        string.push(mut out, "\(reserved)")
         return Error(take out)
     }
     Ok(())
@@ -1208,7 +1208,7 @@ fn relayed_stream_admits_its_reservation(tasks: Tasks) -> Result[(), String] wai
     }
     if string.byte_len(problems) != 0 {
         let mut out = string.from("reserved ")
-        string.push_u64(mut out, reserved)
+        string.push(mut out, "\(reserved)")
         string.push(mut out, ": ")
         string.push(mut out, problems)
         return Error(take out)

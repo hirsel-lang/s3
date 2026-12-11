@@ -242,7 +242,7 @@ fn reply(status: String, body: String, header: String, missing: u64) -> String {
     string.push(mut wire, "\r\nConnection: close\r\n")
     string.push(mut wire, header)
     string.push(mut wire, "Content-Length: ")
-    string.push_u64(mut wire, string.byte_len(body) + missing)
+    string.push(mut wire, "\(string.byte_len(body) + missing)")
     string.push(mut wire, "\r\n\r\n")
     string.push(mut wire, body)
     take wire

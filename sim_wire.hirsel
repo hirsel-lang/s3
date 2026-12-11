@@ -147,7 +147,7 @@ fn push_words(mut out: String, digest: Inline[u8, 32], words: u64) {
         for j in 0u64 .. 8 {
             n = (n << 8) | int.widen(digest[8 * w + j])
         }
-        std.hex.push_u64(mut out, n)
+        string.push(mut out, "\(n:016x)")
     }
 }
 
