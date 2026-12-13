@@ -350,3 +350,47 @@ fn error_text_status_shows_only_a_plain_s3_code() -> Result[(), ()] {
     )
     laws_support.holds(holds_all(cases))
 }
+
+fn round_trip_refresh_error(err: s3.CredentialRefreshError) {
+    let c: std.codec.Codec[s3.CredentialRefreshError] = std.codec.of()
+    let mut encoded: Bytes = list.new()
+    result.unwrap(std.codec.encode(c, mut encoded, err))
+    let decoded = result.unwrap(std.codec.decode(c, encoded))
+    let mut reencoded: Bytes = list.new()
+    result.unwrap(std.codec.encode(c, mut reencoded, decoded))
+    assert(reencoded == encoded)
+    assert(
+        s3.error_text(Fatal(CredentialRefresh(take decoded)))
+            == s3.error_text(Fatal(CredentialRefresh(clone(err)))),
+    )
+}
+
+@test
+fn credential_refresh_error_codec_round_trips() -> Result[(), ()] {
+    let mut samples: List[s3.CredentialRefreshError] = list.new()
+    list.push(mut samples, NoSource)
+    list.push(mut samples, AlreadyRefreshed)
+    list.push(mut samples, Fetch(Room(key_id: 128, token: 4096)))
+    list.push(mut samples, Fetch(Net(TimedOut)))
+    list.push(mut samples, Fetch(Token(Other(13))))
+    list.push(mut samples, Fetch(Status(401)))
+    list.push(mut samples, Fetch(Malformed))
+    list.push(mut samples, Fetch(Invalid))
+    list.push(mut samples, InvalidSigner(Derive(Invalid)))
+    list.push(mut samples, InvalidSigner(Derive(Capacity(Capacity(requested: 96, available: 64)))))
+    list.push(mut samples, InvalidSigner(Mac(Denied())))
+    list.push(mut samples, InvalidSigner(InvalidScope))
+    list.push(mut samples, InvalidSigner(InvalidDate))
+    list.push(mut samples, InvalidSigner(KeyUnavailable))
+    list.push(mut samples, InvalidSigner(InvalidRequest))
+    list.push(mut samples, InvalidSigner(MissingChecksum))
+    list.push(mut samples, InvalidSigner(InvalidExpiry))
+    list.push(mut samples, InvalidSigner(NoSpace))
+    list.push(mut samples, ReplacementExpired)
+    list.push(mut samples, ProofRefused(string.from("403")))
+    list.push(mut samples, ProofTimedOut)
+    for sample in samples {
+        round_trip_refresh_error(sample)
+    }
+    Ok(())
+}
