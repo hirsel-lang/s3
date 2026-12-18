@@ -2223,7 +2223,7 @@ pkg fn connect_to(
             Some(cert) => Roots(copy_bytes(cert)),
             None => System,
         }
-        std.http_client.open_tls(n, address, server.authority, server.name, trust, clock, end)
+        std.http_client.open_tls(n, address, server.authority, server.name, trust, PublicWeb1, clock, end)
     } else {
         std.http_client.open(n, address, server.authority, clock, end)
     }

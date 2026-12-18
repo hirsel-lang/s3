@@ -392,6 +392,7 @@ fn wire_semantics(tasks: Tasks) -> bool waits {
         host_name,
         host_name,
         System,
+        PublicWeb1,
         w.time,
         req,
         1000,

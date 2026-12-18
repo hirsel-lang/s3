@@ -178,6 +178,7 @@ fn push_net(mut out: String, n: NetError) {
             ctor_close(mut out)
         },
         Exhausted => string.push(mut out, "Exhausted"),
+        NoSpace => string.push(mut out, "NoSpace"),
     }
 }
 
@@ -302,6 +303,7 @@ fn push_io(mut out: String, io: IoError) {
             string.push(mut out, "\(code)")
             ctor_close(mut out)
         },
+        NoSpace => string.push(mut out, "NoSpace"),
     }
 }
 
