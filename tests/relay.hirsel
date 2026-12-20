@@ -897,9 +897,8 @@ fn relayed_admits(tasks: Tasks, clock: Clock, take end: Option[LinkEnd], limit: 
     }
 }
 
-// What a relayed client's unit reserves on a local link: `link_replies` and
-// `relayed` admit exactly `relayed_reservation(false)`. The oracle is the
-// engine's admission, as for `start_admits_its_reservation`.
+// Measure local admission including the reply queue and probe both sides
+// of the socket boundary with the same relay worker.
 @test
 fn relayed_admits_its_reservation(tasks: Tasks) -> Result[(), String] waits {
     let (world, clock) = std.sim.world.new(23, 0, 1369353600000)
@@ -915,15 +914,42 @@ fn relayed_admits_its_reservation(tasks: Tasks) -> Result[(), String] waits {
             low = mid + 1
         }
     }
+    let (network, net_task) = relay_network(tasks, clock)
+    let remote = option.unwrap(relayed_reservation(true))
+    let mut problems = string.new()
+    let ((r1, w1), _far1) = socket_pair(network)
+    if !relayed_admits(tasks, clock, Some(Remote(take r1, take w1)), remote) {
+        refusal(mut problems, "a relayed client over a socket refused at its reservation ", remote)
+    }
+    let ((r2, w2), _far2) = socket_pair(network)
+    if relayed_admits(tasks, clock, Some(Remote(take r2, take w2)), remote - 1) {
+        refusal(
+            mut problems,
+            "a relayed client over a socket started below its reservation ",
+            remote - 1,
+        )
+    }
+    let _ = take network
+    let _ = task.cancel_join(take net_task)
     let _ = take driver
     if low != reserved {
-        let mut out = string.from("a relayed client admits from ")
-        string.push(mut out, "\(low)")
-        string.push(mut out, ", reserved ")
-        string.push(mut out, "\(reserved)")
-        return Error(take out)
+        string.push(mut problems, "a local relay admits from \(low), reserved \(reserved)")
+    }
+    if string.byte_len(problems) != 0 {
+        return Error(take problems)
     }
     Ok(())
+}
+
+fn relay_network(tasks: Tasks, clock: Clock) -> (Net, Task[()]) {
+    let (network, port) = provide.net(bytes 65536)
+    let net_task = task.spawn(
+        tasks,
+        bytes 4194304,
+        NetServe(port: take port, clock, tasks, network),
+        serve_net,
+    )
+    (network, take net_task)
 }
 
 type NetServe: send {
@@ -1163,41 +1189,12 @@ fn run_kinds(take k: Kinds) -> String waits {
     take problems
 }
 
-// A1 §4 and §5 (amended 30469): over a socket, `relayed` starts under a limit
-// of exactly `relayed_reservation(true)` and not one byte less, and its lane,
-// at that grant, completes one request of each kind the two grants admit,
-// bodies and read data crossing raw. The halves are paired in one process
-// over the simulated network's listener. The oracle is the engine's admission
-// and the bucket's record of each request. Red when the reservation leaves
-// out a part `relayed` admits, or a versioned DELETE loses its `versionId`.
 @test
 fn relayed_stream_admits_its_reservation(tasks: Tasks) -> Result[(), String] waits {
     let mut f = pooled(tasks, None, 1, 0, 2, Clean)
-    let (network, port) = provide.net(bytes 65536)
-    let net_task = task.spawn(
-        tasks,
-        bytes 4194304,
-        NetServe(port: take port, clock: f.clock, tasks, network),
-        serve_net,
-    )
+    let (network, net_task) = relay_network(tasks, f.clock)
     let reserved = option.unwrap(relayed_reservation(true))
     let mut problems = string.new()
-    let ((r1, w1), _far1) = socket_pair(network)
-    if !relayed_admits(tasks, f.clock, Some(Remote(take r1, take w1)), reserved) {
-        refusal(
-            mut problems,
-            "a relayed client over a socket refused at its reservation ",
-            reserved,
-        )
-    }
-    let ((r2, w2), _far2) = socket_pair(network)
-    if relayed_admits(tasks, f.clock, Some(Remote(take r2, take w2)), reserved - 1) {
-        refusal(
-            mut problems,
-            "a relayed client over a socket started below its reservation ",
-            reserved - 1,
-        )
-    }
     let ((near_r, near_w), (far_r, far_w)) = socket_pair(network)
     let _ = result.unwrap(serve_link_stream(mut f.pool, slot_terms(0), take far_r, take far_w))
     let kinds = Kinds(
