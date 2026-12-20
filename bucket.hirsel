@@ -218,7 +218,7 @@ fn drive(take input: Driver) waits {
     }
 }
 
-fn signing_key() -> Secret {
+fn signing_key() -> Secret[Bytes] {
     // AWS's documentation example key, derived for 20130524/us-east-1/s3.
     let raw: Inline[
         u8,

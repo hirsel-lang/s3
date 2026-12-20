@@ -12,7 +12,7 @@ type Fixture {
 }
 
 // AWS's example key, derived for 20130524/us-east-1/s3/aws4_request.
-fn example_key() -> Secret {
+fn example_key() -> Secret[Bytes] {
     let digest: Inline[
         u8,
         32,
@@ -247,6 +247,11 @@ fn crafted(op: Operation, path: String, query: String, body: bool) -> LinkReques
         op: link_op(op),
         path: string.from(path),
         query: string.from(query),
+        expected_size: if op == S3FetchRange || op == S3Head {
+            Some(1)
+        } else {
+            None
+        },
         tag: result.unwrap(wire_request.etag(b"\"0123\"")),
         id: list.new(),
         lo: 0,
@@ -1032,7 +1037,20 @@ fn run_kinds(take k: Kinds) -> String waits {
     let _ = task.cancel_join(take source_task)
     let (fetched, data) = fetch(mut c, "big", list.with_capacity(8192), deadline)
     note(mut problems, result.is_ok((fetched)) && data == big, "GET")
-    let (ranged, part) = fetch_range(mut c, "big", 10, 20, list.with_capacity(16), deadline)
+    let (
+        ranged,
+        part,
+    ) = fetch_range(
+        mut c,
+        GetRange(
+            key: "big",
+            lo: 10,
+            hi: 20,
+            revision: IfMatch(tag, 6000),
+            buffer: list.with_capacity(16),
+            deadline,
+        ),
+    )
     note(mut problems, result.is_ok((ranged)) && part == list.slice(big, 10, 20), "range GET")
     let (changed, _) = fetch_if_changed(mut c, "big", tag, list.with_capacity(8192), deadline)
     note(
@@ -1043,7 +1061,7 @@ fn run_kinds(take k: Kinds) -> String waits {
         },
         "conditional GET",
     )
-    note(mut problems, result.is_ok((stat(opener(c), "big", deadline))), "HEAD")
+    note(mut problems, result.is_ok((stat(opener(c), "big", IfMatch(tag, 6000), deadline))), "HEAD")
     let mut entries: List[Entry] = list.with_capacity(32)
     let listed = list(mut c, mut entries, "", "", 32, deadline)
     let mut names = string.new()
@@ -1061,6 +1079,25 @@ fn run_kinds(take k: Kinds) -> String waits {
         },
         "If-Match PUT",
     )
+    let (
+        stale,
+        rejected,
+    ) = fetch_range(
+        mut c,
+        GetRange(
+            key: "big",
+            lo: 0,
+            hi: 4,
+            revision: IfMatch(tag, 6000),
+            buffer: list.with_capacity(4),
+            deadline,
+        ),
+    )
+    let changed = match stale {
+        Error(Precondition) => list.len(rejected) == 0,
+        _ => false,
+    }
+    note(mut problems, changed, "stale range")
     note(mut problems, result.is_ok((erase(mut c, "src", deadline))), "DELETE")
     let mut version = VersionId(octets: [0; 256], len: 4)
     version.octets[0] = b'n'
@@ -1098,7 +1135,20 @@ fn run_kinds(take k: Kinds) -> String waits {
     }
     let (got, _) = fetch(mut c, "reg", list.with_capacity(128), deadline)
     note(mut problems, result.is_ok((got)), "stream GET")
-    let (span, _) = fetch_range(mut c, "reg", 0, 8, list.with_capacity(8), deadline)
+    let (
+        span,
+        _,
+    ) = fetch_range(
+        mut c,
+        GetRange(
+            key: "reg",
+            lo: 0,
+            hi: 8,
+            revision: IfMatch(reg_tag, 100),
+            buffer: list.with_capacity(8),
+            deadline,
+        ),
+    )
     note(mut problems, result.is_ok((span)), "stream range GET")
     let (swapped, _) = store_if(mut c, "reg", Match(reg_tag), filled(100, 6), deadline)
     note(
@@ -1198,11 +1248,19 @@ fn relayed_stream_admits_its_reservation(tasks: Tasks) -> Result[(), String] wai
     // The versioned DELETE kept its `versionId`: the Protected bucket denies a
     // purge (403) where a plain DELETE would answer 204.
     let mut purges = 0u64
+    let mut stale = false
     for r in report.requests {
+        if r.key == "place/big" && (r.method == "HEAD" || r.range != "") {
+            note(mut problems, r.if_match != "", "relayed condition")
+            if r.range == "bytes=0-3" && r.status == 412 {
+                stale = true
+            }
+        }
         if r.method == "DELETE" && r.key == "place/big" && r.status == 403 {
             purges += 1
         }
     }
+    note(mut problems, stale, "relayed 412")
     if purges != 1 {
         refusal(mut problems, "denied purges of the versioned key: ", purges)
     }

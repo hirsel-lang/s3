@@ -1,6 +1,6 @@
 # hirsel.ai/s3
 
-An Amazon S3 client for Hirsel. The package is `hirsel.ai/s3@1`. It depends on `std@1` only and declares `authority: []`.
+An Amazon S3 client for Hirsel. The package is `hirsel.ai/s3@2`. It uses `std@1` and `hirsel.ai/aws_sigv4@1`.
 
 It provides:
 
@@ -25,15 +25,36 @@ let (meta, body) = s3.fetch(mut client, "reports/2026.csv", take into,
 ```
 
 Open the client with a Net grant that covers the endpoint's DNS name, connect addresses and TLS name.
-The access key secret stays in a `Secret` with the `kdf` use.
+The access key secret stays in a `Secret[Bytes]` with the `kdf` use.
+
+## Reading several ranges of one object
+
+Open once and bind the strong ETag and object size. Give each request the
+same revision and absolute deadline. An independent request can use `Latest`.
+
+```hirsel
+let o = s3.opener(client)
+let meta = s3.stat(o, key, Latest, deadline)?
+let pin = s3.revision(meta)?
+let request = s3.GetRange(
+    key: clone(key), lo, hi, revision: pin, buffer: list.with_capacity(hi - lo), deadline,
+)
+let (status, data) = s3.read_range(o, take request)
+let _ = status?
+```
+
+On `Precondition`, discard the entire read, including earlier results. Start
+again from the opening request only if the caller's remaining budget and
+deadline allow it. The client never switches to a historical version.
 
 ## Laws
 
 ```sh
-hirsel test . --locked
+hirsel test . --all --filter revision_range --grant Tasks --frozen --package-store "$HIRSEL_VENDOR" -j 2
 ```
 
-The laws run against the simulated S3 service on a simulated network. They need no host network access.
+Set `HIRSEL_VENDOR` to the Hirsel 0.6 package store containing the locked
+`aws_sigv4` 1.0.5 root. The laws run against the simulated S3 service on a simulated network. They need no host network access.
 
 ## Specification
 

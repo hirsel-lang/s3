@@ -46,6 +46,17 @@ pub type Meta: send + codec {
     version: Option[VersionId]
 }
 
+/// A current representation, independent of the upload's version ID.
+pub type Revision: key = Latest | IfMatch(ETag, u64)
+
+/// Bind the strong validator and total size from the opening HEAD or GET.
+pub fn revision(meta: Meta) -> Result[Revision, Error] noalloc {
+    if !wire_request.strong_tag(meta.etag) {
+        return Error(Precondition)
+    }
+    Ok(IfMatch(meta.etag, meta.size))
+}
+
 pub type Created: send = Created(Meta) | Exists
 
 pub type Conditional: send = Applied(Meta) | Mismatch
@@ -284,7 +295,11 @@ fn shared_site(
     )))
 }
 
-fn site_credentials(site: Arc[Site], take root: Secret, expires_ns: u64) -> cred.Credentials {
+fn site_credentials(
+    site: Arc[Site],
+    take root: Secret[Bytes],
+    expires_ns: u64,
+) -> cred.Credentials {
     cred.Credentials(
         access_key_id: clone(site.access_key_id),
         secret: take root,
@@ -397,6 +412,7 @@ type Job: send {
     data: Bytes,
     source: Option[PutSource],
     tag: ETag,
+    expected_size: Option[u64],
     id: Option[Inline[u8, 16]],
     lo: u64,
     hi: u64,
@@ -578,7 +594,13 @@ fn signed_request(
         return Error(Fatal(Malformed))
     }
     copy_header(mut headers, mut w.values, HOST_FIELD, string.as_bytes(server.authority))
-    if (wire_request.payload_read(op) || op == S3PutIf) && tag.len != 0 {
+    if (
+        wire_request.payload_read(op)
+            || op == S3PutIf
+            || op == S3Open
+            || (op == S3Head && job.op == S3Head)
+    )
+        && tag.len != 0 {
         let mut field = value_buffer(mut w.values, MATCH_FIELD)
         let _ = bytebuf.append_inline(mut field, tag.octets, 0, tag.len)
         set_header(mut headers, MATCH_FIELD, take field)
@@ -1309,7 +1331,7 @@ fn receive_object(
         if progress.tag != received.etag {
             return Invalid(Precondition)
         }
-    } else if received.etag.len != 0 {
+    } else if wire_request.strong_tag(received.etag) {
         progress.tag = received.etag
     }
     if status == 206 || expected != None {
@@ -1357,18 +1379,27 @@ fn open_part(
     head: std.http_client.ResponseHead,
     want: std.http_range.Want,
     status: u16,
+    progress: ReadProgress,
 ) -> Exchange noalloc {
-    let tag = match wire_request.header(head, "etag") {
-        Some(value) => match wire_request.etag(value) {
-            Ok(found) => found,
-            Error(take e) => return Invalid(take e),
-        },
-        None => wire_request.empty_tag(),
+    let tag = match wire_request.response_tag(head) {
+        Ok(found) => found,
+        Error(take e) => return Invalid(take e),
+    }
+    if progress.tag.len != 0 && progress.tag != tag {
+        return Invalid(Precondition)
     }
     let length = std.http_client.advertised_length(head)
     if status == 200 {
         let Some(size) = length else {
             return Invalid(Fatal(Malformed))
+        }
+        if let Some(expected) = progress.size {
+            if size != expected {
+                return Invalid(Precondition)
+            }
+            if want != Whole {
+                return Invalid(Fatal(Malformed))
+            }
         }
         return Received(Headed(Part(status, first: 0, end: size, size, etag: tag)))
     }
@@ -1381,6 +1412,11 @@ fn open_part(
     let range = match range_reads.content_range(field) {
         Ok(value) => value,
         Error(take e) => return Invalid(take e),
+    }
+    if let Some(expected) = progress.size {
+        if range.size != expected {
+            return Invalid(Precondition)
+        }
     }
     let Some((first, end)) = std.http_range.range_span(want, range.size) else {
         return Invalid(Fatal(Malformed))
@@ -2052,7 +2088,7 @@ type RenewalStart: send {
     clock: Clock,
     network: Net,
     site: Arc[Site],
-    secret: Secret,
+    secret: Secret[Bytes],
     expires_ns: u64,
     pool: Sender[PoolMessage],
     lease: Receiver[PoolReply],
@@ -2194,7 +2230,7 @@ type Lane: send {
     random: Random,
     site: Arc[Site],
     auth: AuthState,
-    proof: Option[Secret],
+    proof: Option[Secret[Bytes]],
     source: Option[Cred],
     refresh: Option[Receiver[cred.Credentials]],
     pool: Sender[PoolMessage],
@@ -2225,7 +2261,16 @@ pkg fn connect_to(
             Some(cert) => Roots(copy_bytes(cert)),
             None => System,
         }
-        std.http_client.open_tls(n, address, server.authority, server.name, trust, clock, end)
+        std.http_client.open_tls(
+            n,
+            address,
+            server.authority,
+            server.name,
+            trust,
+            PublicWeb1,
+            clock,
+            end,
+        )
     } else {
         std.http_client.open(n, address, server.authority, clock, end)
     }
@@ -2446,7 +2491,7 @@ fn exchange_once(
 fn proven_answer(
     head: std.http_client.ResponseHead,
     wire: std.http_client.Request,
-    key: Secret,
+    key: Secret[Bytes],
 ) -> bool {
     let Some(text) = wire_request.header(head, sim.PROOF_FIELD) else {
         return false
@@ -2562,7 +2607,7 @@ fn write_source(
 fn transact(
     mut c: std.http_client.Connection,
     wire: std.http_client.Request,
-    proof: Option[Secret],
+    proof: Option[Secret[Bytes]],
     secure: bool,
     clock: Clock,
     mut job: Job,
@@ -2622,9 +2667,26 @@ fn transact(
     seen.answered = true
     let status = std.http_client.status(std.http_client.head(c))
     if op == S3Open && status >= 200 && status < 300 {
-        return open_part(std.http_client.head(c), job.want, status)
+        return open_part(std.http_client.head(c), job.want, status, progress)
+    }
+    if op == S3Head && job.op == S3Head && status >= 200 && status < 300 {
+        if let Some(size) = progress.size {
+            let head = std.http_client.head(c)
+            if status != 200 || std.http_client.advertised_length(head) != Some(size) {
+                return Invalid(Precondition)
+            }
+            let Ok(tag) = wire_request.response_tag(head) else {
+                return Invalid(Fatal(Malformed))
+            }
+            if tag != progress.tag {
+                return Invalid(Precondition)
+            }
+        }
     }
     if wire_request.payload_read(op) && status >= 200 && status < 300 {
+        if op == S3FetchRange && status != 206 {
+            return Invalid(Fatal(Malformed))
+        }
         return receive_object(
             mut c,
             mut job.data,
@@ -2744,7 +2806,7 @@ fn retry_job(
     }
     let mut progress = ReadProgress(
         initial: list.len(job.data),
-        size: None,
+        size: job.expected_size,
         tag: initial_tag,
         relayed: 0,
     )
@@ -2972,9 +3034,9 @@ type LaneStart: send {
     clock: Clock,
     random: Random,
     site: Arc[Site],
-    secret: Secret,
+    secret: Secret[Bytes],
     expires_ns: u64,
-    proof: Option[Secret],
+    proof: Option[Secret[Bytes]],
     source: Option[Cred],
     refresh: Option[Receiver[cred.Credentials]],
     pool: Sender[PoolMessage],
@@ -3050,7 +3112,9 @@ fn lane_loop(take setup: LaneStart) waits {
         match take next {
             Work(take pending, take answer) => {
                 let mut job = take pending
+                let original = list.len(job.data)
                 let result = retry(mut lane, mut job)
+                discard_failed_range(mut job, original, result)
                 arm_idle(lane, arm, mut armed)
                 let Job(
                     ticket,
@@ -3271,6 +3335,7 @@ pub fn open(
     o: Opener,
     key: String,
     want: std.http_range.Want,
+    revision: Revision,
     deadline_ns: u64,
 ) -> Result[Opened, Error] waits {
     if let Span(first, last) = want {
@@ -3279,6 +3344,7 @@ pub fn open(
         }
     }
     let mut job = new_job(S3Open, request_path(o.bucket, key, false), list.new(), deadline_ns)
+    bind_revision(mut job, revision)?
     job.want = want
     match ask(o, take job) {
         Ok(Handed(part, take upstream)) => Ok(Ready(part, take upstream)),
@@ -3289,8 +3355,26 @@ pub fn open(
 }
 
 /// The object's metadata from a HEAD, through the opener's lanes.
-pub fn stat(o: Opener, key: String, deadline_ns: u64) -> Result[Meta, Error] waits {
-    as_meta(ask(o, new_job(S3Head, request_path(o.bucket, key, false), list.new(), deadline_ns)))
+pub fn stat(
+    o: Opener,
+    key: String,
+    revision: Revision,
+    deadline_ns: u64,
+) -> Result[Meta, Error] waits {
+    let mut job = new_job(S3Head, request_path(o.bucket, key, false), list.new(), deadline_ns)
+    bind_revision(mut job, revision)?
+    as_meta(ask(o, take job))
+}
+
+fn bind_revision(mut job: Job, revision: Revision) -> Result[(), Error] noalloc {
+    if let IfMatch(tag, size) = revision {
+        if !wire_request.strong_tag(tag) {
+            return Error(Precondition)
+        }
+        job.tag = tag
+        job.expected_size = Some(size)
+    }
+    Ok(())
 }
 
 pub fn split(take c: Client) -> (Requests, Option[Workers]) noalloc {
@@ -3471,7 +3555,7 @@ pub fn start(
         return Error(Fatal(Malformed))
     }
     let verified_loopback = server.proven
-    let proof: Option[Secret] = if verified_loopback {
+    let proof: Option[Secret[Bytes]] = if verified_loopback {
         Some(sim.proof_key(root) ?=> |_| Fatal(Malformed))
     } else {
         None
@@ -3688,6 +3772,7 @@ fn new_job(op: Operation, take path: String, take data: Bytes, deadline: u64) ->
         data: take data,
         source: None,
         tag: wire_request.empty_tag(),
+        expected_size: None,
         id: None,
         lo: 0,
         hi: MAX_U64,
@@ -4063,40 +4148,71 @@ pub fn inspect_lifecycle(
 }
 
 /// A nonempty byte interval, inclusive at lo and exclusive at hi.
-pub fn fetch_range(
-    mut c: Client,
-    key: String,
-    lo: u64,
-    hi: u64,
-    take into: Bytes,
-    deadline_ns: u64,
-) -> (Result[Meta, Error], Bytes) waits {
-    if lo >= hi {
-        return (Error(Precondition), take into)
-    }
-    let mut request = object_job(mut c, S3FetchRange, key, take into, deadline_ns)
-    request.lo = lo
-    request.hi = hi
-    let Reply(result: take result, data: take data, ..) = run(mut c, take request)
-    (as_meta(take result), take data)
-}
-
 pub type GetRange: send {
     key: String,
     lo: u64,
     hi: u64,
+    revision: Revision,
     buffer: Bytes,
     deadline: u64
+}
+
+fn valid_range(range: GetRange) -> bool noalloc {
+    range.lo < range.hi
+        && match range.revision {
+            Latest => true,
+            IfMatch(tag, size) => range.hi <= size && wire_request.strong_tag(tag),
+        }
+}
+
+fn discard_failed_range(mut job: Job, original: u64, outcome: Result[Value, Error]) noalloc {
+    if job.op == S3FetchRange && result.is_err(outcome) {
+        list.truncate(mut job.data, original)
+    }
+}
+
+fn range_job(take base: Job, range: GetRange) -> Job noalloc {
+    let mut job = take base
+    job.lo = range.lo
+    job.hi = range.hi
+    result.unwrap(bind_revision(mut job, range.revision))
+    take job
+}
+
+fn opener_range(o: Opener, mut range: GetRange) -> Job {
+    let data = replace(mut range.buffer, list.new())
+    let job = new_job(
+        S3FetchRange,
+        request_path(o.bucket, range.key, false),
+        take data,
+        range.deadline,
+    )
+    range_job(take job, range)
+}
+
+fn client_range(mut c: Client, range: GetRange, take data: Bytes) -> Job {
+    range_job(object_job(mut c, S3FetchRange, range.key, take data, range.deadline), range)
+}
+
+pub fn fetch_range(mut c: Client, take range: GetRange) -> (Result[Meta, Error], Bytes) waits {
+    let mut item = take range
+    let data = replace(mut item.buffer, list.new())
+    if !valid_range(item) {
+        return (Error(Precondition), take data)
+    }
+    let request = client_range(mut c, item, take data)
+    let Reply(result: take result, data: take body, ..) = run(mut c, take request)
+    (as_meta(take result), take body)
 }
 
 type RangeReply = Result[Receiver[LaneEvent], (Error, Bytes)]
 
 fn issue_read_range(o: Opener, lane: u64, take range: GetRange) -> RangeReply waits {
-    let GetRange(key: take key, lo, hi, buffer: take buffer, deadline) = take range
-    if lo >= hi {
-        return Error((Precondition, take buffer))
+    let mut item = take range
+    if !valid_range(item) {
+        return Error((Precondition, replace(mut item.buffer, list.new())))
     }
-    let job = range_job(o, key, lo, hi, deadline, take buffer)
+    let job = opener_range(o, mut item)
     match isolated_admit(o.lanes[lane], take job, o.clock) {
         Ok(take rx) => Ok(take rx),
         Error((Job(data: take data, ..), take problem)) => Error((take problem, take data)),
@@ -4178,13 +4294,6 @@ fn new_range_batch(o: Opener, slots: u64, take wake: Option[Sender[()]]) -> Rang
 
 fn empty_range_slot() -> RangeSlot noalloc {
     RangeSlot(ticket: None, lane: 0, deadline: 0, expired: false, done: None)
-}
-
-fn range_job(o: Opener, key: String, lo: u64, hi: u64, deadline: u64, take buffer: Bytes) -> Job {
-    let mut job = new_job(S3FetchRange, request_path(o.bucket, key, false), take buffer, deadline)
-    job.lo = lo
-    job.hi = hi
-    take job
 }
 
 // Bulk lanes grant one claim until the job finishes. The claim and work
@@ -4334,15 +4443,14 @@ fn batch_submit(
     o: Opener,
     mut batch: RangeBatch,
     ticket: u64,
-    take range: GetRange,
-) -> Result[(), (Error, GetRange)] {
-    let mut pending = take range
-    if pending.lo >= pending.hi {
-        return Error((Precondition, take pending))
+    mut pending: GetRange,
+) -> Result[(), Error] {
+    if !valid_range(pending) {
+        return Error(Precondition)
     }
     let deadline = pending.deadline
     if host.mono_ns(o.clock) >= deadline {
-        return Error((Retriable(Deadline), take pending))
+        return Error(Retriable(Deadline))
     }
     let Some(i) = list.position(
         batch.slots,
@@ -4350,10 +4458,9 @@ fn batch_submit(
             option.is_none(slot.ticket)
         },
     ) else {
-        return Error((Retriable(Lanes), take pending))
+        return Error(Retriable(Lanes))
     }
-    let data = replace(mut pending.buffer, list.new())
-    let mut job = range_job(o, pending.key, pending.lo, pending.hi, deadline, take data)
+    let mut job = opener_range(o, mut pending)
     job.ticket = ticket
     if let Some(wake) = batch.wake {
         job.range_wake = Some(channel.sender(wake))
@@ -4377,7 +4484,7 @@ fn batch_submit(
         },
         Error((Job(data: take returned, ..), take error)) => {
             pending.buffer = take returned
-            Error((take error, take pending))
+            Error(take error)
         },
     }
 }
@@ -4393,7 +4500,10 @@ pub fn submit_range(
     let Some(next) = int.checked_add(ticket, 1) else {
         return Error((TooLarge, take range))
     }
-    batch_submit(o, mut batch, ticket, take range)?
+    let mut pending = take range
+    if let Error(take issue) = batch_submit(o, mut batch, ticket, mut pending) {
+        return Error((take issue, take pending))
+    }
     batch.next = next
     Ok(ticket)
 }
@@ -4458,11 +4568,12 @@ pub fn try_take_range(mut batch: RangeBatch) -> Option[RangeDone] noalloc {
 
 /// Buffered range read through an opener, starting on the next serving lane.
 pub fn read_range(o: Opener, take range: GetRange) -> (Result[Meta, Error], Bytes) waits {
-    let GetRange(key: take key, lo, hi, deadline, buffer: take buffer) = take range
-    if lo >= hi {
-        return (Error(Precondition), take buffer)
+    let mut item = take range
+    if !valid_range(item) {
+        return (Error(Precondition), replace(mut item.buffer, list.new()))
     }
-    let job = range_job(o, key, lo, hi, deadline, take buffer)
+    let deadline = item.deadline
+    let job = opener_range(o, mut item)
     let pending = match opener_admit(o, take job) {
         Ok(take rx) => Ok(take rx),
         Error((Job(data: take returned, ..), take problem)) => Error((take problem, take returned)),
@@ -4513,6 +4624,34 @@ pub fn read_range_joined(
                 _ => (Error(Retriable(Cancelled)), list.new()),
             }
         },
+    }
+}
+
+fn finish_ranges(input: List[GetRange], mut rows: List[(Result[Meta, Error], Bytes)]) noalloc {
+    let mut changed = false
+    for i in 0u64 .. list.len(input) {
+        if let (Error(Precondition), _) = rows[i] {
+            if input[i].revision != Latest {
+                changed = true
+                break
+            }
+        }
+    }
+    if !changed {
+        return
+    }
+    for i in 0u64 .. list.len(input) {
+        let success = match rows[i] {
+            (Ok(_), _) => true,
+            _ => false,
+        }
+        if success && input[i].revision != Latest {
+            let (_, take data) = list.set(mut rows, i, (Error(Precondition), list.new()))
+            let mut body = take data
+            let prefix = list.len(body) - (input[i].hi - input[i].lo)
+            list.truncate(mut body, prefix)
+            let _ = list.set(mut rows, i, (Error(Precondition), take body))
+        }
     }
 }
 
@@ -4571,22 +4710,13 @@ pub fn read_ranges(
             }
         }
         while next < count {
-            let placeholder = GetRange(
-                key: string.new(),
-                lo: 0,
-                hi: 0,
-                buffer: list.new(),
-                deadline: 0,
-            )
-            let range = list.set(mut input, next, take placeholder)
-            let deadline = range.deadline
-            match batch_submit(o, mut batch, next, take range) {
+            let deadline = input[next].deadline
+            match batch_submit(o, mut batch, next, mut input[next]) {
                 Ok(()) => {
                     outstanding += 1
                     until = order.min(until, deadline)
                 },
-                Error((Retriable(Lanes), take pending)) => {
-                    let _ = list.set(mut input, next, take pending)
+                Error(Retriable(Lanes)) => {
                     until = order.min(until, deadline)
                     for slot in batch.slots {
                         if option.is_none(slot.ticket) {
@@ -4596,13 +4726,15 @@ pub fn read_ranges(
                     }
                     break
                 },
-                Error((take problem, GetRange(buffer: take data, ..))) => {
+                Error(take problem) => {
+                    let data = replace(mut input[next].buffer, list.new())
                     let _ = list.set(mut results, next, (Error(take problem), take data))
                 },
             }
             next += 1
         }
         if next == count && outstanding == 0 {
+            finish_ranges(input, mut results)
             return take results
         }
         if let Ok(Finished(take reply)) = channel.receive_until(batch.rx, At(o.clock, until)) {
@@ -4623,7 +4755,7 @@ pub fn fetch_ranges(
     let mut count = 0u64
     let mut ordered: List[(Result[Meta, Error], Bytes)] = list.with_capacity(n)
     for i in 0u64 .. n {
-        if streams != 0 && input[i].lo < input[i].hi {
+        if streams != 0 && valid_range(input[i]) {
             count += 1
         }
         list.push(mut ordered, (Error(Precondition), replace(mut input[i].buffer, list.new())))
@@ -4640,26 +4772,18 @@ pub fn fetch_ranges(
             i: u64,
         ) -> Option[Job] {
             let item = view input[i]
-            if item.lo >= item.hi {
+            if !valid_range(item) {
                 return None
             }
             let (_, take data) = list.set(mut rows, i, (Error(Precondition), list.new()))
-            let mut request = object_job(
-                mut client,
-                S3FetchRange,
-                item.key,
-                take data,
-                item.deadline,
-            )
-            request.lo = item.lo
-            request.hi = item.hi
-            Some(take request)
+            Some(client_range(mut client, item, take data))
         },
         scoped fn(mut rows: List[(Result[Meta, Error], Bytes)], i: u64, take reply: Reply) {
             let Reply(result: take outcome, data: take data, ..) = take reply
             let _ = list.set(mut rows, i, (as_meta(take outcome), take data))
         },
     )
+    finish_ranges(input, mut ordered)
     take ordered
 }
 
@@ -5281,10 +5405,15 @@ pub fn pending_uploads_page(
 }
 
 fn upload_query(upload_id: String, number: u64) -> String {
-    let mut query = string.from("")
+    let prefix = if number == 0 {
+        "uploadId="
+    } else {
+        "partNumber=10000&uploadId="
+    }
+    let mut query = string.with_capacity(string.byte_len(prefix) + 3 * string.byte_len(upload_id))
     if number != 0 {
         string.push(mut query, "partNumber=")
-        string.push(mut query, "\(number)")
+        string.push_uint(mut query, number, 10, 0, '0')
         string.push_char(mut query, '&')
     }
     string.push(mut query, "uploadId=")
@@ -5554,8 +5683,12 @@ pub fn fetch_parts(
     if remaining != 0 {
         return (Error(TooLarge), take buffers)
     }
-    if count > 0 && info.etag.len == 0 {
-        return (Error(Fatal(Malformed)), take buffers)
+    if !wire_request.strong_tag(info.etag) {
+        return (Error(Precondition), take buffers)
+    }
+    let mut original: List[u64] = list.with_capacity(prefix)
+    for i in 0u64 .. prefix {
+        list.push(mut original, list.len(buffers[i]))
     }
     let mut offset = 0u64
     let mut first = BatchError(ordinal: MAX_U64, status: Ok(()))
@@ -5576,6 +5709,7 @@ pub fn fetch_parts(
             offset += order.min(spare, info.size - offset)
             request.hi = offset
             request.tag = info.etag
+            request.expected_size = Some(info.size)
             Some(take request)
         },
         scoped fn(mut pending: List[Bytes], i: u64, take reply: Reply) {
@@ -5591,6 +5725,12 @@ pub fn fetch_parts(
     let BatchError(status: take status, ..) = take first
     match take status {
         Ok(()) => (Ok(take info), take buffers),
+        Error(Precondition) => {
+            for i in 0u64 .. prefix {
+                list.truncate(mut buffers[i], original[i])
+            }
+            (Error(Precondition), take buffers)
+        },
         Error(take e) => (Error(take e), take buffers),
     }
 }

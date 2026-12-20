@@ -409,12 +409,24 @@ pub fn strong_tag(tag: s3.ETag) -> bool noalloc {
     true
 }
 
+pub fn response_tag(head: std.http_client.ResponseHead) -> Result[s3.ETag, s3.Error] noalloc {
+    let mut found: Option[s3.ETag] = None
+    for i in 0u64 .. std.http_client.field_count(head) {
+        let (field, value) = option.unwrap(std.http_client.field_at(head, i))
+        if std.http1.equal_ascii(field, b"etag") {
+            if found != None {
+                return Error(Fatal(Malformed))
+            }
+            found = Some(etag(value)?)
+        }
+    }
+    Ok(option.unwrap_or(found, empty_tag()))
+}
+
 pub fn read_meta(head: std.http_client.ResponseHead, size: u64) -> Result[s3.Meta, s3.Error] {
     let mut out = new_meta()
     out.size = size
-    if let Some(value) = header(head, "etag") {
-        out.etag = etag(value)?
-    }
+    out.etag = response_tag(head)?
     if let Some(value) = header(head, "x-amz-meta-hirsel-put-id") {
         out.put_id = decode_id(value)
     }

@@ -91,7 +91,7 @@ the operation uses a no-clobber precondition.
 | `fetch(key, take into, deadline_ns)` | Appends the object and returns metadata plus the original buffer. A known body that exceeds spare capacity gives `TooLarge` before reading it. |
 | `fetch_if_changed(key, unchanged, take into, deadline_ns)` | Uses `If-None-Match`. Returns `None` on HTTP 304, or the new metadata and body on success. |
 | `bucket_location(deadline_ns)` | Reads the location constraint of the configured bucket. |
-| `fetch_range(key, lo, hi, take into, deadline_ns)` | Appends the requested half-open interval. Metadata includes the full object's size. |
+| `fetch_range(take range)` | Appends the requested half-open interval. Metadata includes the full object's size. |
 | `pause_retry(attempt, deadline_ns)` | Waits with bounded transport backoff and jitter between attempts of a multi-request operation. Attempt 0 is the first retry. |
 | `fetch_parts(key, take buffers, deadline_ns)` | Reads contiguous ranges sized by each buffer’s spare capacity, with a single ETag pinned across the lanes. Appends bytes to the original buffers in order and leaves unused buffers as supplied. |
 | `store(key, take body, deadline_ns)` | Overwrites a key and returns metadata and the caller's buffer. `Meta.version` is the `x-amz-version-id` the bucket answered, or `None` on a bucket without versioning (S3 answers `null` there). Every read and write that returns `Meta` fills it the same way. |
@@ -167,7 +167,7 @@ reply wait. If admission times out, the caller keeps the request. Once the
 lane accepts a request, it owns cleanup and skips a read that has expired
 while queued. An admission or reply timeout returns `Error(Retriable(Deadline))`.
 
-`open(opener, key, want, deadline_ns)` sends a signed GET and returns at the
+`open(opener, key, want, revision, deadline_ns)` sends a signed GET and returns at the
 store's head, with the body unread on the connection it hands back:
 `Ready(part, connection)` or `Unsatisfiable` for the store's 416. `Want` is `std.http_range.Want`, 
 RFC 9110 §14.1.2's byte range: `Whole`, `From(first)`, `Span(first, last)`
@@ -175,7 +175,7 @@ with `last` inclusive, or the suffix `Last(n)`; its Range field is signed
 with the request. `Part` holds the status, the half-open span
 [first, end), the whole object's size and its ETag. A 206 whose
 Content-Range is not the span `std.http_range.range_span(want, size)` gives, or a 200 without
-Content-Length, is `Fatal(Malformed)`. `stat(opener, key, deadline_ns)`
+Content-Length, is `Fatal(Malformed)`. `stat(opener, key, revision, deadline_ns)`
 returns the object's `Meta` from a HEAD. `std.http_range.range_span(want, size)` is the span a
 range selects, or `None` when it is unsatisfiable.
 [`s3.serve`](#s3-6-serving-an-object-over-http) serves an object by range with these.
@@ -204,7 +204,7 @@ backoff and draw jitter from the supplied Random capability.
 `Retriable` reports the cause when the attempt or time budget runs out.
 `Uncertain` means a conditional write or completion may have committed.
 `TooLarge` covers caller capacity and response bounds. `NotFound` is a
-missing object and `Precondition` means a pinned version changed.
+missing object. `Precondition` includes an invalid interval or an unsatisfied representation condition.
 
 `error_text(e)` renders an `Error` as its constructors with their payloads,
 every nested cause included, for example `Retriable(Http(Connect(Denied)))`
@@ -222,11 +222,12 @@ the reply's S3 error code when that is 1 to 64 ASCII letters and digits, as
 | HTTP 400 `RequestTimeTooSkewed` | Correct the signing time and retry once. |
 | HTTP 403 `ExpiredToken` | Refresh and validate new credentials, then retry once. If refresh fails, return the server status as `Fatal`. |
 | HTTP 304 or 412 on a no-clobber request | Return `Exists`. Use HEAD when an earlier attempt was uncertain. |
-| HTTP 409 on a pinned range | Retry. |
+| HTTP 409 on a pinned range | Retry with the original condition. |
+| HTTP 412 on a pinned read | Return `Precondition` immediately. |
 | HTTP 404 | Return `NotFound`. Erase and abort succeed. |
 | Other 4xx | Return `Fatal`. |
 | HTTP 200 with an S3 XML error body, except GET object data | Classify by its error code. |
-| GET interrupted after bytes arrive | Preserve the bytes and resume with `Range` and `If-Match` using the original ETag. |
+| GET interrupted after bytes arrive | Resume at the first unread byte with `Range` and the original strong ETag in `If-Match`. Without a strong tag, stop and return the error. |
 
 `store_if` retries before request delivery, on HTTP 409 and on HTTP 400
 `RequestTimeout`. HTTP 412 returns `Mismatch`. A lost reply after delivery
@@ -397,6 +398,42 @@ A document over the 32 KiB control buffer answers `Unknown(TooLarge)`.
 
 `content_range` parses a response of the form `bytes first-last/size` and rejects reversed or out-of-bounds ranges. `decimal` parses an unsigned 64-bit decimal field.
 
+`GetRange` holds the object key, half-open interval `[lo, hi)`, `revision`,
+destination `buffer` and absolute `deadline`. Use it for `fetch_range`,
+`read_range`, `read_range_joined`, `submit_range`, `fetch_ranges` and
+`read_ranges`. A successful buffered range appends bytes to the supplied
+prefix and reports the total object size. An error discards bytes appended
+by that request. A timeout after admission may return an empty buffer.
+
+`Latest` selects the current representation for an independent read. To
+compose a read, obtain `Meta` from `stat` or the first buffered GET, then
+call `revision(meta)`. This requires a strong ETag and returns
+`IfMatch(meta.etag, meta.size)`. An opened streaming response supplies the
+same fields in `Part`. Use that selector on every subsequent request for
+the object, including any HEAD or streaming `open`. The client signs
+`If-Match` on each attempt and checks the ETag and object size before
+delivering data. A new upload with the same validator and length satisfies
+the condition, even if its version ID differs. No version ID is requested.
+
+Empty or reversed intervals, invalid selectors and pinned intervals past
+the known end return `Precondition` before dispatch. An independent range
+may end at the actual end of the object. A missing, weak or different
+validator on a pinned response, or a different total size, fails the
+precondition. Duplicate ETag fields, wrong offsets and inconsistent
+response lengths are malformed. A transport cut may resume under the
+same condition within the operation's retry budget.
+
+Within one `read_ranges` or `fetch_ranges` call the pinned entries form
+one conditional set. A precondition failure on any pinned entry rolls
+back successful pinned entries to their original buffer prefixes and
+returns `Precondition` for them. Independent `Latest` entries retain their
+own outcomes. `fetch_parts` binds its initial HEAD and keeps one original
+length per used buffer for rollback. Separately submitted tickets complete
+individually. A caller composing several operations must discard all its
+staged results after a failed condition. The client never reopens on
+failure. Limit any restart from the first range by both the original
+deadline and a finite caller budget.
+
 Use `range_batch(o, slots, wake)` with a caller-owned doorbell sender and
 the opener you will submit to. `range_batch_bytes(slots)` prices the
 reply channel and state for that batch. Fund the doorbell, paths and
@@ -492,7 +529,11 @@ fn blob(req: std.http.Request, scratch: Region, mut out: std.http.Responder, s: 
 at one simulated address. Pass the `Net` paired with the port and run
 `std.sim.world.run` alongside the server. The returned report describes the
 final object map, successful object writes, accepted connections and withdrawn
-replies. `fragment_trace` hashes the lengths of accepted response fragments in
+replies. For each dispatched request, `range` and `if_match` record the
+request headers and `content_range` records the response header. An empty
+string means the field was absent. Compare these with the bytes returned
+to the caller because a cut can interrupt the advertised response.
+`fragment_trace` hashes the lengths of accepted response fragments in
 the order the server delivered them. `head_writes` records each applied write
 to `head` or a key ending in `/head`, in application order. Each record has
 the request's connection number, preconditions, resulting ETag and exact
@@ -576,7 +617,12 @@ Stall delays delivery until an absolute virtual time; the stalled
 connection's reads wait on a server timer while other connections proceed.
 The caller's deadline can withdraw the reply first. `CutResponse(n)` returns the response head
 and at most `n` body bytes before a reset. `RequireResume(n)` checks the
-next GET starts at byte `n` and pins the stored ETag. An optional second network script takes
+next open-ended GET starts at byte `n` and pins the stored ETag.
+`IgnoreConditions` ignores conditional headers on reads and writes.
+`MissingTag`, `WeakTag` and `WrongTag` alter the validator on an otherwise
+successful read. `WrongRange` changes the first offset in Content-Range
+and `ShortRange` removes the last response byte before framing.
+An optional second network script takes
 effect after the first resolve. The network scripts supply names, TLS outcomes and
 latency only: `serve` refuses a `Config.network` that scripts a partition.
 

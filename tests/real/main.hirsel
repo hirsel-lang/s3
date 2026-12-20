@@ -195,7 +195,20 @@ fn read_case(mut r: Run, lo: u64, hi: u64) waits {
     let (whole, small) = s3.fetch(mut r.client, "obj/small", spare(FILE_MAX), until(r))
     meta_line(mut r, "get-small", whole)
     output(r, "small.got", small)
-    let (part, range) = s3.fetch_range(mut r.client, "obj/multi", lo, hi, spare(hi - lo), until(r))
+    let (
+        part,
+        range,
+    ) = s3.fetch_range(
+        mut r.client,
+        s3.GetRange(
+            key: "obj/multi",
+            lo,
+            hi,
+            revision: Latest,
+            buffer: spare(hi - lo),
+            deadline: until(r),
+        ),
+    )
     meta_line(mut r, "get-range", part)
     output(r, "range.got", range)
 }
@@ -323,7 +336,7 @@ pub fn main(
     c: Clock,
     tasks: Tasks,
     random: Random,
-    root: Secret,
+    root: Secret[Bytes],
     a: Args,
     inputs: Dir,
     outputs: Dir,

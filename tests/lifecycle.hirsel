@@ -184,7 +184,7 @@ fn authenticated_owner(
     mut input: ReadHalf,
     until: Until,
     site: Site,
-    verifier: Secret,
+    verifier: Secret[Bytes],
 ) -> Option[String] waits {
     let mut wire: Bytes = list.with_capacity(4096)
     let mut head = std.http1.head()

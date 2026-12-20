@@ -170,7 +170,7 @@ pub fn sorted_keys[V](mut out: List[String], m: Map[String, V]) {
 /// S3 requires an explicit payload digest or UNSIGNED-PAYLOAD.
 pub fn authenticated(
     credential_scope: String,
-    signing_key: Secret,
+    signing_key: Secret[Bytes],
     req: WireRequest,
     raw_target: String,
     body: Bytes,
@@ -187,7 +187,7 @@ pub fn authenticated(
         )
 }
 
-fn verify_mac(key: Secret, data: Bytes, tag: Bytes) -> Result[bool, MacError] noalloc {
+fn verify_mac(key: Secret[Bytes], data: Bytes, tag: Bytes) -> Result[bool, MacError] noalloc {
     secret.verify_hmac_sha256(key, data, tag)
 }
 

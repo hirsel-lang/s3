@@ -61,12 +61,16 @@ fn batch_test_answer(job: Job, count: u64, faults: bool, download: bool) -> Resu
             }
         },
         S3Head => {
+            meta.etag = result.unwrap(wire_request.etag(b"\"A\""))
             meta.size = count
         },
         S3FetchRange => {
             meta.size = count
             if download {
-                assert(job.tag == batch_test_tag(65))
+                assert(
+                    job.tag == result.unwrap(wire_request.etag(b"\"A\""))
+                        && job.expected_size == Some(count),
+                )
                 assert(job.hi == job.lo + 1)
                 if job.lo == 0 {
                     return Error(NotFound)
@@ -178,14 +182,28 @@ fn batch_test_ranges(count: u64, invalid: bool) -> List[GetRange] {
         list.push(mut b, int.truncate(i))
         list.push(
             mut ranges,
-            GetRange(key: "object", lo: i, hi: i + 1, buffer: take b, deadline: 100),
+            GetRange(
+                revision: Latest,
+                key: "object",
+                lo: i,
+                hi: i + 1,
+                buffer: take b,
+                deadline: 100,
+            ),
         )
         if invalid && i == 0 {
             let mut rejected: Bytes = list.with_capacity(16)
             list.push(mut rejected, 255u8)
             list.push(
                 mut ranges,
-                GetRange(key: "object", lo: 9, hi: 8, buffer: take rejected, deadline: 100),
+                GetRange(
+                    revision: Latest,
+                    key: "object",
+                    lo: 9,
+                    hi: 8,
+                    buffer: take rejected,
+                    deadline: 100,
+                ),
             )
         }
     }
@@ -550,7 +568,7 @@ fn deadline_test_elapsed(c: Clock, deadline: u64) -> bool {
 
 fn deadline_test_open(o: Opener, c: Clock) -> bool waits {
     let deadline = opener_deadline_ms(o, 25)
-    let result = open(o, "key", Whole, deadline)
+    let result = open(o, "key", Whole, Latest, deadline)
     if let Error(Retriable(Deadline)) = result {
         return deadline_test_elapsed(c, deadline)
     }
@@ -615,7 +633,7 @@ fn opener_ask_deadline_holds(n: Net, c: Clock, tasks: Tasks) -> bool waits {
     }
     // Both calls now have to wait for admission to the same full inbox.
     let stat_deadline = opener_deadline_ms(o, 25)
-    if let Error(Retriable(Deadline)) = stat(o, "key", stat_deadline) {} else {
+    if let Error(Retriable(Deadline)) = stat(o, "key", Latest, stat_deadline) {} else {
         fail("stat did not report its admission deadline")
     }
     assert(deadline_test_elapsed(c, stat_deadline))
@@ -637,7 +655,7 @@ fn opener_ask_deadline_holds(n: Net, c: Clock, tasks: Tasks) -> bool waits {
         (take listener, take service, c),
         deadline_test_peer,
     )
-    let live = stat(o, "key", opener_deadline_ms(o, 1000))
+    let live = stat(o, "key", Latest, opener_deadline_ms(o, 1000))
     let monitor = request_monitor(c1)
     let heads = request_counts(monitor, ObjectRequest(S3Head))
     let opens = request_counts(monitor, ObjectRequest(S3Open))

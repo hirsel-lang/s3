@@ -13,7 +13,7 @@ fn after_ms(at: u64, ms: u64) -> u64 {
     at + ms * 1000000
 }
 
-fn root() -> Secret {
+fn root() -> Secret[Bytes] {
     result.unwrap(secret.seal(string.into_bytes(string.from(SECRET_KEY)), "kdf"))
 }
 

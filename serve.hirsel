@@ -128,7 +128,7 @@ pub fn serve(
     )
     let mut want = wanted(req)
     loop {
-        match s3.open(objects, key, want, deadline) {
+        match s3.open(objects, key, want, Latest, deadline) {
             Ok(Ready(part, take upstream)) => {
                 if want == Whole || current(req, part.etag) {
                     return relay(part, take upstream, limits)
@@ -138,7 +138,7 @@ pub fn serve(
                 if want == Whole {
                     return std.http.empty_reply(502, false)
                 }
-                let meta = match s3.stat(objects, key, deadline) {
+                let meta = match s3.stat(objects, key, Latest, deadline) {
                     Ok(meta) => meta,
                     Error(e) => return std.http.empty_reply(failure(e), false),
                 }

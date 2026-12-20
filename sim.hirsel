@@ -2,7 +2,7 @@
 
 /// One fault per connection, selected before any request octets arrive.
 /// Conflict interrupts an If-Match write. DeleteConflict interposes a delete on If-None-Match.
-/// IgnoreConditions applies every write as if it carried no If-Match or If-None-Match.
+/// IgnoreConditions applies reads and writes without their conditional headers.
 /// CompleteExpired reports an embedded error and ends the upload without publishing it.
 pub type Fault: send =
     Clean
@@ -19,6 +19,11 @@ pub type Fault: send =
     | Conflict
     | DeleteConflict
     | IgnoreConditions
+    | MissingTag
+    | WeakTag
+    | WrongTag
+    | WrongRange
+    | ShortRange
 
 /// Kills the writer's connections at a wire cut. Requests to `address` are
 /// numbered from 1. The first `after` are served. Request `after + 1` is
@@ -58,7 +63,10 @@ pub type Request: send {
     key: String,
     status: u16,
     applied: bool,
-    at_ns: u64
+    at_ns: u64,
+    range: String,
+    if_match: String,
+    content_range: String
 }
 
 /// Adds uniform jitter in [0, jitter_ns) and independently adds tail_ns
@@ -86,7 +94,7 @@ pub type Config: send {
     tail: Option[Tail],
     bandwidth: Option[Bandwidth],
     credential: String,
-    signing_key: Secret,
+    signing_key: Secret[Bytes],
     faults: List[Fault],
     holds: List[Hold],
     exists_status: u16,
@@ -197,7 +205,7 @@ fn scope_region(credential: String) -> String {
 /// How a served bucket checks SigV4. `Scoped` takes one fixed credential
 /// scope and its day key. `Rooted` derives the day key from the credential
 /// root for the date each request names, and proves each answer.
-type Signing: send = Scoped(String, Secret) | Rooted(Loopback)
+type Signing: send = Scoped(String, Secret[Bytes]) | Rooted(Loopback)
 
 type Gate: send {
     rules: Rules,
@@ -214,7 +222,7 @@ pub type Loopback: send {
     bucket: String,
     access_key: String,
     aws_region: String,
-    root: Secret,
+    root: Secret[Bytes],
     exists_status: u16,
     max_body: u64
 }
@@ -228,7 +236,7 @@ const PROOF_CONTEXT: String = "hirsel.sim.v1\n"
 
 /// The key that proves answers for requests signed with `root`. Sealed for
 /// MAC use only; it reveals nothing about the signing keys.
-pub fn proof_key(root: Secret) -> Result[Secret, SecretError] {
+pub fn proof_key(root: Secret[Bytes]) -> Result[Secret[Bytes], SecretError] {
     secret.derive_hmac_sha256(root, string.as_bytes(PROOF_DOMAIN), string.as_bytes(""), "mac")
 }
 
@@ -500,7 +508,7 @@ fn conditional_failure(
             let _ = remove_current(rules, mut bucket, req.target.key)
             return Some(error(409, "ConditionalRequestConflict"))
         },
-        (IgnoreConditions, true) => return None,
+        (IgnoreConditions, _) => return None,
         _ => (),
     }
     let old = map.get(bucket.objects, req.target.key)
@@ -1142,7 +1150,7 @@ fn multipart(
     take response
 }
 
-fn ranged(object: Object, value: String) -> Response {
+fn ranged(object: Object, value: String, fault: Fault) -> Response {
     if !string.starts_with(value, "bytes=") {
         return error(416, "InvalidRange")
     }
@@ -1179,8 +1187,17 @@ fn ranged(object: Object, value: String) -> Response {
     if last < lo {
         return error(416, "InvalidRange")
     }
+    let first = if let WrongRange = fault {
+        if lo > 0 {
+            lo - 1
+        } else {
+            lo + 1
+        }
+    } else {
+        lo
+    }
     let mut content = string.from("bytes ")
-    string.push(mut content, "\(lo)")
+    string.push(mut content, "\(first)")
     string.push_char(mut content, '-')
     string.push(mut content, "\(last)")
     string.push_char(mut content, '/')
@@ -1302,7 +1319,7 @@ fn dispatch(
                 }
             }
             if let Some(value) = byte_range {
-                return ranged(object, value)
+                return ranged(object, value, fault)
             }
         }
         let mut out = Response(
@@ -1600,6 +1617,9 @@ fn record(
             status,
             applied,
             at_ns: host.mono_ns(clock),
+            range: string.new(),
+            if_match: string.new(),
+            content_range: string.new(),
         ),
     )
 }
@@ -1653,12 +1673,43 @@ fn decide(
     if let Some(take text) = take proof {
         map.insert(mut response.fields, string.from(PROOF_FIELD), take text)
     }
+    if (head || req.method == "GET") && (response.status == 200 || response.status == 206) {
+        match fault {
+            MissingTag => {
+                let _ = map.remove(mut response.fields, "ETag")
+            },
+            WeakTag => map.insert(
+                mut response.fields,
+                string.from("ETag"),
+                string.from("W/\"weak\""),
+            ),
+            WrongTag => map.insert(
+                mut response.fields,
+                string.from("ETag"),
+                string.from("\"other\""),
+            ),
+            ShortRange => {
+                let _ = list.pop(mut response.body)
+            },
+            _ => (),
+        }
+    }
     let status = response.status
     let embedded_error = req.method == "POST"
         && map.contains(req.target.query, "uploadId")
         && bytes_prefix(response.body, string.as_bytes("<Error"))
     let applied = status >= 200 && status < 300 && !embedded_error
+    let i = list.len(bucket.requests)
     record(mut bucket, request, target, status, applied, clock)
+    if let Some(value) = map.get(req.fields, "range") {
+        bucket.requests[i].range = clone(value)
+    }
+    if let Some(value) = map.get(req.fields, "if-match") {
+        bucket.requests[i].if_match = clone(value)
+    }
+    if let Some(value) = map.get(response.fields, "Content-Range") {
+        bucket.requests[i].content_range = clone(value)
+    }
     Decision(response: Some(take response), reset, applied, head)
 }
 

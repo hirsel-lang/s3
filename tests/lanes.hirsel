@@ -141,7 +141,7 @@ fn least(p: Probe) -> u64 waits {
     low
 }
 
-fn lanes_mac() -> Secret {
+fn lanes_mac() -> Secret[Bytes] {
     let mut owned: Bytes = list.with_capacity(32)
     list.fill(mut owned, 32, 7u8)
     result.unwrap(secret.seal(take owned, "mac"))

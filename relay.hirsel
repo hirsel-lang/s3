@@ -58,6 +58,7 @@ pub type LinkRequest: codec + cross {
     path: String,
     query: String,
     tag: ETag,
+    expected_size: Option[u64],
     id: Bytes,
     lo: u64,
     hi: u64,
@@ -1528,6 +1529,7 @@ fn link_job(s: LinkServer, take request: LinkRequest, now: u64) -> Result[Job, E
         path: take asked,
         query: take query,
         tag,
+        expected_size,
         id: take raw_id,
         lo,
         hi,
@@ -1542,6 +1544,16 @@ fn link_job(s: LinkServer, take request: LinkRequest, now: u64) -> Result[Job, E
     ) = take request
     let Some(op) = link_operation(code) else {
         return Error(Fatal(Malformed))
+    }
+    if (op == S3Head || op == S3FetchRange) && tag.len != 0 && expected_size == None {
+        return Error(Precondition)
+    }
+    if let Some(size) = expected_size {
+        if (op != S3Head && op != S3FetchRange)
+            || !wire_request.strong_tag(tag)
+            || (op == S3FetchRange && (lo >= hi || hi > size)) {
+            return Error(Precondition)
+        }
     }
     // No link lists pending uploads.
     if op == S3ListUploads {
@@ -1605,6 +1617,7 @@ fn link_job(s: LinkServer, take request: LinkRequest, now: u64) -> Result[Job, E
         data: take data,
         source: take source,
         tag,
+        expected_size,
         id,
         lo,
         hi,
@@ -1757,7 +1770,9 @@ fn relay_loop(take setup: RelayLane) waits {
         match take next {
             Work(take pending, take answer) => {
                 let mut job = take pending
+                let original = list.len(job.data)
                 let result = relay_job(mut wire, clock, mut job)
+                discard_failed_range(mut job, original, result)
                 let Job(
                     ticket,
                     path: take path,
@@ -1904,8 +1919,9 @@ fn relay_job(mut wire: RelayWire, clock: Clock, mut job: Job) -> Result[Value, E
         None if body => (list.len(job.data), crc32c.update(0, job.data)),
         None => (0u64, 0u32),
     }
+    let initial = list.len(job.data)
     let room = if wire_request.payload_read(job.op) {
-        list.capacity(job.data) - list.len(job.data)
+        list.capacity(job.data) - initial
     } else {
         0
     }
@@ -1919,6 +1935,7 @@ fn relay_job(mut wire: RelayWire, clock: Clock, mut job: Job) -> Result[Value, E
         path: string.from(job.path),
         query: string.from(job.query),
         tag: job.tag,
+        expected_size: job.expected_size,
         id: take id,
         lo: job.lo,
         hi: job.hi,
@@ -2006,7 +2023,18 @@ fn relay_job(mut wire: RelayWire, clock: Clock, mut job: Job) -> Result[Value, E
                     return Error(take problem)
                 }
                 return match take outcome {
-                    Stored(meta) => Ok(Object(meta)),
+                    Stored(meta) => {
+                        if let Some(size) = job.expected_size {
+                            if meta.etag != job.tag || meta.size != size {
+                                return Error(Precondition)
+                            }
+                            if job.op == S3FetchRange
+                                && list.len(job.data) - initial != job.hi - job.lo {
+                                return Error(Fatal(Malformed))
+                            }
+                        }
+                        Ok(Object(meta))
+                    },
                     Kept => Ok(Existing),
                     Unchanged => Ok(NotModified),
                     Paged(truncated) => {

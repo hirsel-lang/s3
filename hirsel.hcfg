@@ -2,8 +2,8 @@ pkg_v1.Workspace(
     members: ["tests/real"],
     root_package: Some(Package(
         name: "hirsel.ai/s3",
-        version: "1.7.3",
-        min_hirsel: "0.5.2",
+        version: "2.0.0",
+        min_hirsel: "0.6.0",
         description: Some(
             "Amazon S3 client with AWS Signature Version 4, conditional writes, multipart uploads, ranged reads, an object route over HTTP, and a simulated S3 bucket for laws.",
         ),
@@ -34,8 +34,8 @@ pkg_v1.Workspace(
                 Published(
                     package: "hirsel.ai/aws_sigv4",
                     major: 1,
-                    root: "sha256:602fb920f3ec6ef576b091b075cef4ce0baae01c71d9798ba27db1c949a826c9",
-                    locator: Registry("https://pkg.hirsel.ai"),
+                    root: "sha256:8d73dc17e3960daa161782080e92dcfec28ae64ee912c328b5818ea433734118",
+                    locator: Store,
                     authority: [],
                 ),
             ),
@@ -54,7 +54,7 @@ pkg_v1.Workspace(
                 ("tests/error_text.hirsel", "laws_error_text"),
             ],
             root_limit: Some(536870912),
-            grants: [Clock, Tasks, Cred(parameter: "credential", source: "imds", policy: "mac")],
+            grants: [Clock, Tasks, Cred(parameter: "credential", source: "sealed:reservation", policy: "kdf")],
             runs: [],
         )),
     )),

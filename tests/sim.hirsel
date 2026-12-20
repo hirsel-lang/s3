@@ -35,7 +35,7 @@ fn signer() -> aws_sigv4.Signer {
     result.unwrap(aws_sigv4.open(signed_at, take root, "us-east-1", "s3", signing_keys.key_ops()))
 }
 
-fn signing_key() -> Secret {
+fn signing_key() -> Secret[Bytes] {
     // AWS's documentation example key, derived for scope with Python hmac.
     let raw: Inline[
         u8,
@@ -256,7 +256,12 @@ fn sequence(tape: String) -> List[u64] {
     let raw = string.as_bytes(tape)
     let mut out: List[u64] = list.with_capacity(list.len(raw))
     for i in 0u64 .. list.len(raw) {
-        list.push(mut out, int.widen(raw[i] - b'0'))
+        let digit = if raw[i] >= b'a' {
+            raw[i] - b'a' + 10
+        } else {
+            raw[i] - b'0'
+        }
+        list.push(mut out, int.widen(digit))
     }
     take out
 }
@@ -392,6 +397,7 @@ fn wire_semantics(tasks: Tasks) -> bool waits {
         host_name,
         host_name,
         System,
+        PublicWeb1,
         w.time,
         req,
         1000,
@@ -767,6 +773,14 @@ fn object_service_lanes(
     list.push(mut faults, CutResponse(2))
     list.push(mut faults, RequireResume(2))
     list.push(mut faults, MalformedComplete)
+    if tape != "" {
+        list.push(mut faults, IgnoreConditions)
+        list.push(mut faults, MissingTag)
+        list.push(mut faults, WeakTag)
+        list.push(mut faults, WrongTag)
+        list.push(mut faults, WrongRange)
+        list.push(mut faults, ShortRange)
+    }
     while list.len(faults) < 16 {
         list.push(mut faults, Clean)
     }
@@ -803,6 +817,17 @@ fn object_service_lanes(
         endpoint,
         server_task,
     ) = sim.start_service(tasks, take config, take plan, time, 131072, 8388608)
+    let client = object_client(endpoint, tasks, time, seed, lanes)
+    (take client, time, endpoint, take server_task, take driver)
+}
+
+fn object_client(
+    endpoint: sim.Endpoint,
+    tasks: Tasks,
+    time: Clock,
+    seed: u64,
+    lanes: u64,
+) -> s3.Client waits {
     let secret_bytes = string.into_bytes(string.from("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"))
     let root = result.unwrap(secret.seal(take secret_bytes, "kdf"))
     let bucket = s3.Bucket(
@@ -824,7 +849,7 @@ fn object_service_lanes(
         s3.LaneConfig(requested_lanes: lanes, lane_bytes: 1048576),
         1000000000,
     ))
-    (take client, time, endpoint, take server_task, take driver)
+    take client
 }
 
 @test
@@ -2294,32 +2319,66 @@ fn object_response_lengths(tasks: Tasks) -> Result[(), ()] waits {
             )
             let opener = s3.opener(client)
             let deadline = s3.opener_deadline_ms(opener, 5000)
-            assert(result.unwrap(s3.stat(opener, "key", deadline)).size == 4096)
-            assert(result.unwrap(s3.stat(opener, "key", deadline)).size == 0)
+            assert(result.unwrap(s3.stat(opener, "key", Latest, deadline)).size == 4096)
+            assert(result.unwrap(s3.stat(opener, "key", Latest, deadline)).size == 0)
             let (fetched, body) = s3.fetch(mut client, "key", list.with_capacity(8), deadline)
             assert(result.unwrap(take fetched).size == 7 && body == b"payload")
-            if let Error(Fatal(Malformed)) = s3.open(opener, "key", Whole, deadline) {} else {
+            if let Error(
+                Fatal(Malformed),
+            ) = s3.open(opener, "key", Whole, Latest, deadline) {} else {
                 fail("streaming GET accepted a whole object without Content-Length")
             }
-            if let Error(Fatal(Malformed)) = s3.open(opener, "key", Span(1, 3), deadline) {} else {
+            if let Error(
+                Fatal(Malformed),
+            ) = s3.open(opener, "key", Span(1, 3), Latest, deadline) {} else {
                 fail("streaming GET accepted Content-Length inconsistent with Content-Range")
             }
             let (
                 mismatch,
                 _,
-            ) = s3.fetch_range(mut client, "key", 1, 4, list.with_capacity(8), deadline)
+            ) = s3.fetch_range(
+                mut client,
+                s3.GetRange(
+                    key: "key",
+                    lo: 1,
+                    hi: 4,
+                    revision: Latest,
+                    buffer: list.with_capacity(8),
+                    deadline,
+                ),
+            )
             if let Error(Fatal(Malformed)) = mismatch {} else {
                 fail("buffered GET accepted Content-Length inconsistent with Content-Range")
             }
             let (
                 partial,
                 range_body,
-            ) = s3.fetch_range(mut client, "key", 1, 4, list.with_capacity(8), deadline)
+            ) = s3.fetch_range(
+                mut client,
+                s3.GetRange(
+                    key: "key",
+                    lo: 1,
+                    hi: 4,
+                    revision: Latest,
+                    buffer: list.with_capacity(8),
+                    deadline,
+                ),
+            )
             assert(result.unwrap(take partial).size == 7 && range_body == b"ayl")
             let (
                 truncated,
                 _,
-            ) = s3.fetch_range(mut client, "key", 1, 4, list.with_capacity(8), deadline)
+            ) = s3.fetch_range(
+                mut client,
+                s3.GetRange(
+                    key: "key",
+                    lo: 1,
+                    hi: 4,
+                    revision: Latest,
+                    buffer: list.with_capacity(8),
+                    deadline,
+                ),
+            )
             if let Error(Fatal(Malformed)) = truncated {} else {
                 fail("buffered GET accepted fewer bytes than Content-Range declared")
             }
@@ -3179,16 +3238,32 @@ fn range_fixture(
     lanes: u64,
     take holds: List[sim.Hold],
 ) -> (s3.Client, Clock, sim.Endpoint, Task[sim.Report], Task[()]) waits {
+    range_script(tasks, lanes, take holds, "")
+}
+
+fn range_script(
+    tasks: Tasks,
+    lanes: u64,
+    take holds: List[sim.Hold],
+    tape: String,
+) -> (s3.Client, Clock, sim.Endpoint, Task[sim.Report], Task[()]) waits {
     let address = net.localhost(8080)
     let mut network = std.sim.net.new(std.sim.net.defaults())
     let mut ips: List[Ip] = list.with_capacity(1)
     list.push(mut ips, address.ip)
     std.sim.net.resolve_as(mut network, string.from("bucket.s3.test"), take ips)
-    object_service_lanes(tasks, 7, "", 412, address, take network, None, take holds, 65536, lanes)
+    object_service_lanes(tasks, 7, tape, 412, address, take network, None, take holds, 65536, lanes)
 }
 
 fn get_range(key: String, deadline: u64) -> s3.GetRange {
-    s3.GetRange(key: clone(key), lo: 0, hi: 1, buffer: list.with_capacity(1), deadline)
+    s3.GetRange(
+        revision: Latest,
+        key: clone(key),
+        lo: 0,
+        hi: 1,
+        buffer: list.with_capacity(1),
+        deadline,
+    )
 }
 
 fn store_range_fixture(mut client: s3.Client, key: String, body: Bytes) waits {
@@ -3619,7 +3694,14 @@ fn bh_lane1_concurrent_get(take job: (s3.Opener, Clock, u64, u64)) -> (Bytes, u6
     ) = s3.read_range_joined(
         opener,
         1,
-        s3.GetRange(key: "healthy", lo: 0, hi: 4, buffer: list.with_capacity(4), deadline),
+        s3.GetRange(
+            revision: Latest,
+            key: "healthy",
+            lo: 0,
+            hi: 4,
+            buffer: list.with_capacity(4),
+            deadline,
+        ),
     )
     let meta = result.unwrap(take res)
     assert(meta.size == 4)
@@ -3725,7 +3807,14 @@ fn run_s3_black_hole_case(tasks: Tasks, use_no_clobber: bool, abort_early: bool)
     ) = s3.read_range_joined(
         opener,
         1,
-        s3.GetRange(key: "warm1", lo: 0, hi: 4, buffer: list.with_capacity(4), deadline: end),
+        s3.GetRange(
+            revision: Latest,
+            key: "warm1",
+            lo: 0,
+            hi: 4,
+            buffer: list.with_capacity(4),
+            deadline: end,
+        ),
     )
     assert(result.unwrap(take w1).size == 4 && d1 == b"ok1a")
     let (
@@ -3734,7 +3823,14 @@ fn run_s3_black_hole_case(tasks: Tasks, use_no_clobber: bool, abort_early: bool)
     ) = s3.read_range_joined(
         opener,
         1,
-        s3.GetRange(key: "reuse1", lo: 0, hi: 4, buffer: list.with_capacity(4), deadline: end),
+        s3.GetRange(
+            revision: Latest,
+            key: "reuse1",
+            lo: 0,
+            hi: 4,
+            buffer: list.with_capacity(4),
+            deadline: end,
+        ),
     )
     assert(result.unwrap(take r1).size == 4 && d1b == b"ok1b")
 
@@ -3817,7 +3913,14 @@ fn run_s3_black_hole_case(tasks: Tasks, use_no_clobber: bool, abort_early: bool)
     ) = s3.read_range_joined(
         opener,
         1,
-        s3.GetRange(key: "still_ok", lo: 0, hi: 4, buffer: list.with_capacity(4), deadline: end),
+        s3.GetRange(
+            revision: Latest,
+            key: "still_ok",
+            lo: 0,
+            hi: 4,
+            buffer: list.with_capacity(4),
+            deadline: end,
+        ),
     )
     assert(result.unwrap(take still_ok).size == 4 && still_bytes == b"keep")
     let (take listener_after_1, take rx1, take tx1) = result.unwrap(task.join(take lane1_peer))
@@ -3993,5 +4096,421 @@ fn idle_lane_black_hole_mutating_write_is_uncertain_evicts_and_keeps_other_lanes
     run_s3_black_hole_case(tasks, true, false)
     // Reverse (server -> client) black hole: PUT applies on server, response drops, client reports Uncertain and evicts.
     run_s3_reverse_black_hole_case(tasks)
+    Ok(())
+}
+
+fn revision_range(revision: s3.Revision, lo: u64, hi: u64) -> s3.GetRange {
+    let mut buffer: Bytes = list.with_capacity(9)
+    list.push(mut buffer, b'!')
+    s3.GetRange(key: "data", lo, hi, revision, buffer: take buffer, deadline: OBJECT_END)
+}
+
+fn revision_pair(pin: s3.Revision) -> List[s3.GetRange] {
+    let mut pair: List[s3.GetRange] = list.with_capacity(2)
+    list.push(mut pair, revision_range(pin, 0, 4))
+    list.push(mut pair, revision_range(pin, 4, 8))
+    take pair
+}
+
+fn changed_range(row: (Result[s3.Meta, s3.Error], Bytes)) -> bool {
+    let (Error(Precondition), data) = row else {
+        return false
+    }
+    data == b"!" && list.capacity(data) == 9
+}
+
+fn matches_wire(r: sim.Request, tag: s3.ETag) -> bool {
+    s3.strong_match(tag, string.as_bytes(r.if_match))
+}
+
+@test
+fn revision_range_restarts_only_within_the_callers_budget(tasks: Tasks) -> Result[(), ()] waits {
+    let (base, time, _, server, driver) = range_script(tasks, 4, list.new(), "000000000000000000")
+    let mut client = take base
+    let o = s3.opener(client)
+    store_range_fixture(mut client, "data", b"abcdefgh")
+    let mut expected = b"!gh"
+    let mut tags: List[s3.ETag] = list.with_capacity(3)
+    for i in 0u64 .. 3 {
+        let (opened, tail) = s3.read_range(o, revision_range(Latest, 6, 8))
+        let meta = result.unwrap(take opened)
+        assert(meta.size == 8 && tail == expected)
+        let pin = result.unwrap(s3.revision(meta))
+        list.push(mut tags, meta.etag)
+        if i == 1 {
+            store_range_fixture(mut client, "data", b"abcdefgh")
+            expected = b"!gh"
+        } else {
+            store_range_fixture(mut client, "data", b"ABCDEFGH")
+            expected = b"!GH"
+        }
+        assert(changed_range(s3.fetch_range(mut client, revision_range(pin, 0, 4))))
+        if let Error(Precondition) = s3.stat(o, "data", pin, OBJECT_END) {} else {
+            return Error(())
+        }
+        if let Error(Precondition) = s3.open(o, "data", Last(2), pin, OBJECT_END) {} else {
+            return Error(())
+        }
+    }
+    assert(host.mono_ns(time) < OBJECT_END)
+    let _ = take o
+    let _ = take client
+    let seen = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    assert(list.len(seen.requests) == 16)
+    for i in 0u64 .. 3 {
+        let first = i * 5 + 1
+        assert(seen.requests[first].range == "bytes=6-7" && seen.requests[first].if_match == "")
+        for j in first + 2 .. first + 5 {
+            assert(seen.requests[j].status == 412 && matches_wire(seen.requests[j], tags[i]))
+        }
+    }
+    Ok(())
+}
+
+@test
+fn revision_range_accepts_a_new_version_of_the_same_bytes(tasks: Tasks) -> Result[(), ()] waits {
+    let (base, _, _, server, driver) = range_script(tasks, 4, list.new(), "0000000000000")
+    let mut c = take base
+    let o = s3.opener(c)
+    store_range_fixture(mut c, "data", b"abcdefgh")
+    let first = result.unwrap(s3.stat(o, "data", Latest, OBJECT_END))
+    let pin = result.unwrap(s3.revision(first))
+    store_range_fixture(mut c, "data", b"abcdefgh")
+    let second = result.unwrap(s3.stat(o, "data", pin, OBJECT_END))
+    assert(first.version != None && first.version != second.version && first.etag == second.etag)
+    let (status, data) = s3.read_range_joined(o, 0, revision_range(pin, 2, 6))
+    assert(result.unwrap(take status).version == second.version && data == b"!cdef")
+    for opener in [true, false] {
+        let rows = if opener {
+            s3.read_ranges(o, revision_pair(pin), 2)
+        } else {
+            s3.fetch_ranges(mut c, revision_pair(pin), 2)
+        }
+        assert(list.len(rows) == 2)
+        let (Ok(left), a) = rows[0] else {
+            return Error(())
+        }
+        let (Ok(right), b) = rows[1] else {
+            return Error(())
+        }
+        assert(left.version == second.version && right.version == second.version)
+        assert(a == b"!abcd" && b == b"!efgh")
+    }
+    let wrong: s3.Revision = IfMatch(first.etag, 9)
+    assert(changed_range(s3.read_range(o, revision_range(wrong, 2, 6))))
+    assert(changed_range(s3.read_range(o, revision_range(pin, 6, 9))))
+    let weak = result.unwrap(wire_request.etag(b"W/\"weak\""))
+    assert(changed_range(s3.fetch_range(mut c, revision_range(IfMatch(weak, 8), 0, 1))))
+    let _ = take o
+    let _ = take c
+    let seen = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    assert(list.len(seen.requests) == 10)
+    for i in 3u64 .. 10 {
+        assert(matches_wire(seen.requests[i], first.etag))
+    }
+    Ok(())
+}
+
+@test
+fn revision_range_refuses_invalid_responses_before_delivery(tasks: Tasks) -> Result[(), ()] waits {
+    let (base, _, _, server, driver) = range_script(tasks, 4, list.new(), "00ababcde09990")
+    let mut c = take base
+    let o = s3.opener(c)
+    store_range_fixture(mut c, "data", b"abcdefgh")
+    let meta = result.unwrap(s3.stat(o, "data", Latest, OBJECT_END))
+    let pin = result.unwrap(s3.revision(meta))
+    for _ in 0u64 .. 2 {
+        let invalid = result.unwrap(s3.stat(o, "data", Latest, OBJECT_END))
+        if let Error(Precondition) = s3.revision(invalid) {} else {
+            return Error(())
+        }
+    }
+    for _ in 0u64 .. 3 {
+        assert(changed_range(s3.read_range(o, revision_range(pin, 2, 6))))
+    }
+    for _ in 0u64 .. 2 {
+        let (
+            Error(Fatal(Malformed)),
+            data,
+        ) = s3.fetch_range(mut c, revision_range(pin, 2, 6)) else {
+            return Error(())
+        }
+        assert(data == b"!")
+    }
+    store_range_fixture(mut c, "data", b"ABCDEFGH")
+    assert(changed_range(s3.fetch_range(mut c, revision_range(pin, 2, 6))))
+    if let Error(Precondition) = s3.stat(o, "data", pin, OBJECT_END) {} else {
+        return Error(())
+    }
+    if let Error(Precondition) = s3.open(o, "data", Last(2), pin, OBJECT_END) {} else {
+        return Error(())
+    }
+    let _ = take o
+    let _ = take c
+    let seen = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    assert(list.len(seen.requests) == 13)
+    for i in 4u64 .. 13 {
+        if i != 9 {
+            assert(matches_wire(seen.requests[i], meta.etag))
+            assert(
+                seen.requests[i].status
+                    == if i == 11 {
+                        200
+                    } else {
+                        206
+                    },
+            )
+        }
+    }
+    Ok(())
+}
+
+fn read_pinned_batch(
+    take request: (s3.Opener, s3.Revision),
+) -> List[(Result[s3.Meta, s3.Error], Bytes)] waits {
+    let (take o, pin) = take request
+    s3.read_ranges(o, revision_pair(pin), 2)
+}
+
+@test
+fn revision_range_discards_in_flight_siblings(tasks: Tasks) -> Result[(), ()] waits {
+    let mut holds: List[sim.Hold] = list.new()
+    list.push(mut holds, range_hold("data", Requested("GET", "data", 2)))
+    list.push(
+        mut holds,
+        sim.Hold(
+            method: "GET",
+            key: "data",
+            from: 2,
+            count: 1,
+            until: Applied("PUT", "data", 2),
+            then: Apply,
+        ),
+    )
+    list.push(
+        mut holds,
+        sim.Hold(
+            method: "PUT",
+            key: "data",
+            from: 2,
+            count: 1,
+            until: Applied("GET", "data", 1),
+            then: Apply,
+        ),
+    )
+    let (base, time, endpoint, server, driver) = range_script(tasks, 4, take holds, "000000000")
+    let mut c = take base
+    let mut writer = object_client(endpoint, tasks, time, 9, 1)
+    store_range_fixture(mut c, "data", b"abcdefgh")
+    let meta = result.unwrap(s3.stat(s3.opener(c), "data", Latest, OBJECT_END))
+    let pin = result.unwrap(s3.revision(meta))
+    let batch = task.spawn(tasks, bytes 1048576, (s3.opener(c), pin), read_pinned_batch)
+    result.unwrap(sim.requested(endpoint, "GET", "data", 2))
+    store_range_fixture(mut writer, "data", b"ABCDEFGH")
+    let rows = result.unwrap(task.join(take batch))
+    assert(list.len(rows) == 2 && changed_range(rows[0]) && changed_range(rows[1]))
+    let stale = s3.fetch_ranges(mut c, revision_pair(pin), 2)
+    assert(list.len(stale) == 2 && changed_range(stale[0]) && changed_range(stale[1]))
+    let _ = take writer
+    let _ = take c
+    let seen = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    assert(list.len(seen.requests) == 7)
+    assert(seen.requests[2].status == 206 && seen.requests[3].method == "PUT")
+    assert(matches_wire(seen.requests[2], meta.etag))
+    for i in 4u64 .. 7 {
+        assert(seen.requests[i].status == 412 && matches_wire(seen.requests[i], meta.etag))
+    }
+    Ok(())
+}
+
+fn pinned_read(take request: (s3.Opener, s3.Revision)) -> (Result[s3.Meta, s3.Error], Bytes) waits {
+    let (take o, pin) = take request
+    s3.read_range(o, revision_range(pin, 2, 6))
+}
+
+@test
+fn revision_range_retry_and_resume_keep_the_opening_condition(
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    for cut in [false, true] {
+        let mut holds: List[sim.Hold] = list.new()
+        list.push(
+            mut holds,
+            sim.Hold(
+                method: "GET",
+                key: "data",
+                from: 2,
+                count: 1,
+                until: Applied("PUT", "data", 2),
+                then: Apply,
+            ),
+        )
+        let tape = if cut {
+            "006000"
+        } else {
+            "004000"
+        }
+        let (base, time, endpoint, server, driver) = range_script(tasks, 3, take holds, tape)
+        let mut c = take base
+        let mut writer = object_client(endpoint, tasks, time, 9, 1)
+        store_range_fixture(mut c, "data", b"abcdefgh")
+        let meta = result.unwrap(s3.stat(s3.opener(c), "data", Latest, OBJECT_END))
+        let pin = result.unwrap(s3.revision(meta))
+        let pending = task.spawn(tasks, bytes 1048576, (s3.opener(c), pin), pinned_read)
+        result.unwrap(sim.requested(endpoint, "GET", "data", 2))
+        let (wrote, _) = s3.store(mut writer, "data", string.into_bytes("ABCDEFGH"), OBJECT_END)
+        assert(result.is_ok(wrote))
+        assert(changed_range(result.unwrap(task.join(take pending))))
+        let _ = take writer
+        let _ = take c
+        let seen = result.unwrap(task.join(take server))
+        result.unwrap(task.join(take driver))
+        assert(list.len(seen.requests) == 5)
+        let first = seen.requests[2]
+        let retry = seen.requests[4]
+        assert(matches_wire(first, meta.etag) && matches_wire(retry, meta.etag))
+        assert(first.range == "bytes=2-5" && retry.status == 412)
+        if cut {
+            assert(first.status == 206 && retry.range == "bytes=4-5")
+        } else {
+            assert(first.status == 500 && retry.range == "bytes=2-5")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn revision_range_cancellation_deadline_and_slot_reuse(tasks: Tasks) -> Result[(), ()] waits {
+    let mut holds: List[sim.Hold] = list.new()
+    list.push(mut holds, range_hold("data", Applied("PUT", "data", 2)))
+    list.push(
+        mut holds,
+        sim.Hold(method: "GET", key: "data", from: 2, count: 1, until: At(500), then: Apply),
+    )
+    let (base, time, endpoint, server, driver) = range_script(tasks, 1, take holds, "0000000000")
+    let mut c = take base
+    let mut writer = object_client(endpoint, tasks, time, 9, 1)
+    store_range_fixture(mut c, "data", b"abcdefgh")
+    let o = s3.opener(c)
+    let before = result.unwrap(s3.stat(o, "data", Latest, OBJECT_END))
+    let pin = result.unwrap(s3.revision(before))
+    let pending = task.spawn(tasks, bytes 1048576, (s3.opener(c), pin), pinned_read)
+    result.unwrap(sim.requested(endpoint, "GET", "data", 1))
+    if let Error(Cancelled(_)) = task.cancel_join(take pending) {} else {
+        return Error(())
+    }
+    store_range_fixture(mut writer, "data", b"ABCDEFGH")
+    let after = result.unwrap(s3.stat(o, "data", Latest, OBJECT_END))
+    let current = result.unwrap(s3.revision(after))
+    let mut late = revision_range(current, 2, 6)
+    late.deadline = 50
+    let (Error(Retriable(Deadline)), empty) = s3.read_range(o, take late) else {
+        return Error(())
+    }
+    assert(host.mono_ns(time) == 50 && (empty == b"!" || list.len(empty) == 0))
+    let (wake, ready): (Sender[()], Receiver[()]) = channel.new(1)
+    let mut batch = s3.range_batch(o, 1, take wake)
+    let failed = result.unwrap(s3.submit_range(o, mut batch, revision_range(pin, 0, 4)))
+    result.unwrap(channel.receive_until(ready, At(time, OBJECT_END)))
+    let rejected = option.unwrap(s3.try_take_range(mut batch))
+    assert(rejected.ticket == failed && rejected.buffer == b"!")
+    if let Error(Precondition) = view rejected.result {} else {
+        return Error(())
+    }
+    let fresh = result.unwrap(s3.submit_range(o, mut batch, revision_range(current, 0, 4)))
+    result.unwrap(channel.receive_until(ready, At(time, OBJECT_END)))
+    let done = option.unwrap(s3.try_take_range(mut batch))
+    assert(done.ticket == fresh && fresh != failed && done.buffer == b"!ABCD")
+    assert(result.unwrap(clone(done.result)).etag == after.etag)
+    assert(option.is_none(s3.try_take_range(mut batch)))
+    let _ = take batch
+    let _ = take o
+    let _ = take writer
+    let _ = take c
+    let seen = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    let mut stale = 0u64
+    for r in seen.requests {
+        if r.method == "GET" {
+            if r.status == 412 {
+                assert(matches_wire(r, before.etag))
+                stale += 1
+            } else {
+                assert(matches_wire(r, after.etag))
+            }
+        }
+    }
+    assert(stale == 2)
+    Ok(())
+}
+
+@test
+fn revision_range_resumes_exact_bytes_and_rolls_back_parts(tasks: Tasks) -> Result[(), ()] waits {
+    let (base, _, _, server, driver) = range_script(tasks, 4, list.new(), "006000c00")
+    let mut c = take base
+    store_range_fixture(mut c, "data", b"abcdefgh")
+    let meta = result.unwrap(s3.stat(s3.opener(c), "data", Latest, OBJECT_END))
+    let pin = result.unwrap(s3.revision(meta))
+    let (status, data) = s3.fetch_range(mut c, revision_range(pin, 2, 6))
+    assert(result.unwrap(take status).etag == meta.etag && data == b"!cdef")
+    let mut buffers: List[Bytes] = list.with_capacity(2)
+    for _ in 0u64 .. 2 {
+        let mut b: Bytes = list.with_capacity(5)
+        list.push(mut b, b'!')
+        list.push(mut buffers, take b)
+    }
+    let (
+        Error(Precondition),
+        returned,
+    ) = s3.fetch_parts(mut c, "data", take buffers, OBJECT_END) else {
+        return Error(())
+    }
+    assert(list.len(returned) == 2 && returned[0] == b"!" && returned[1] == b"!")
+    let _ = take c
+    let seen = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    assert(list.len(seen.requests) == 7)
+    assert(seen.requests[2].range == "bytes=2-5" && seen.requests[2].content_range == "bytes 2-5/8")
+    assert(seen.requests[3].range == "bytes=4-5" && seen.requests[3].content_range == "bytes 4-5/8")
+    for r in seen.requests {
+        if r.method == "GET" {
+            assert(matches_wire(r, meta.etag))
+        }
+    }
+    Ok(())
+}
+
+@test
+fn revision_range_batch_preserves_independent_latest_entries(tasks: Tasks) -> Result[(), ()] waits {
+    for opener in [false, true] {
+        let (base, _, _, server, driver) = range_script(tasks, 4, list.new(), "000c0")
+        let mut c = take base
+        store_range_fixture(mut c, "data", b"abcdefgh")
+        let meta = result.unwrap(s3.stat(s3.opener(c), "data", Latest, OBJECT_END))
+        let mut requests = revision_pair(result.unwrap(s3.revision(meta)))
+        list.push(mut requests, revision_range(Latest, 1, 3))
+        let rows = if opener {
+            s3.read_ranges(s3.opener(c), take requests, 1)
+        } else {
+            s3.fetch_ranges(mut c, take requests, 1)
+        }
+        assert(list.len(rows) == 3 && changed_range(rows[0]) && changed_range(rows[1]))
+        let (Ok(independent), body) = rows[2] else {
+            return Error(())
+        }
+        assert(body == b"!bc" && independent.etag == meta.etag)
+        let _ = take c
+        let seen = result.unwrap(task.join(take server))
+        result.unwrap(task.join(take driver))
+        assert(list.len(seen.requests) == 5)
+        for i in 2u64 .. 4 {
+            assert(seen.requests[i].status == 206 && matches_wire(seen.requests[i], meta.etag))
+        }
+        assert(seen.requests[4].if_match == "" && seen.requests[4].range == "bytes=1-2")
+    }
     Ok(())
 }

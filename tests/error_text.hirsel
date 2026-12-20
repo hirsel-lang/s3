@@ -62,6 +62,7 @@ fn error_text_names_every_variant_with_its_payload() -> Result[(), ()] {
     list.push(mut cases, case(net(Other(4294967295)), "Retriable(Net(Other(4294967295)))"))
     list.push(mut cases, case(net(BoundNotListening(9)), "Retriable(Net(BoundNotListening(9)))"))
     list.push(mut cases, case(net(Oversize(max: 1500)), "Retriable(Net(Oversize(max: 1500)))"))
+    list.push(mut cases, case(net(NoSpace), "Retriable(Net(NoSpace))"))
     list.push(mut cases, case(net(Exhausted), "Retriable(Net(Exhausted))"))
     list.push(
         mut cases,
@@ -123,6 +124,7 @@ fn error_text_names_every_variant_with_its_payload() -> Result[(), ()] {
         ),
     )
     // std.http_client.Error.
+    list.push(mut cases, case(http(PrematureEof), "Retriable(Http(PrematureEof))"))
     list.push(mut cases, case(http(InvalidRequest), "Retriable(Http(InvalidRequest))"))
     list.push(mut cases, case(http(State), "Retriable(Http(State))"))
     list.push(mut cases, case(http(NoSpace), "Retriable(Http(NoSpace))"))
@@ -176,6 +178,10 @@ fn error_text_names_every_variant_with_its_payload() -> Result[(), ()] {
     list.push(
         mut cases,
         case(refresh(Fetch(Token(Denied))), "Fatal(CredentialRefresh(Fetch(Token(Denied))))"),
+    )
+    list.push(
+        mut cases,
+        case(refresh(Fetch(Token(NoSpace))), "Fatal(CredentialRefresh(Fetch(Token(NoSpace))))"),
     )
     list.push(
         mut cases,
