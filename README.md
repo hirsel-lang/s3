@@ -53,7 +53,7 @@ deadline allow it. The client never switches to a historical version.
 hirsel test . --all --filter revision_range --grant Tasks --frozen --package-store vendor -j 2
 ```
 
-The repository includes the locked `aws_sigv4` 1.0.5 root in `vendor`. The laws run against the simulated S3 service on a simulated network. They need no host network access.
+The repository includes the locked `aws_sigv4` 1.0.6 root in `vendor`. The laws run against the simulated S3 service on a simulated network. They need no host network access.
 
 ## Specification
 
