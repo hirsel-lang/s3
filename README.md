@@ -50,12 +50,17 @@ deadline allow it. The client never switches to a historical version.
 ## Laws
 
 ```sh
-hirsel test . --all --filter revision_range --grant Tasks --frozen --package-store "$HIRSEL_VENDOR" -j 2
+hirsel test . --all --filter revision_range --grant Tasks --frozen --package-store vendor -j 2
 ```
 
-Set `HIRSEL_VENDOR` to the Hirsel 0.6 package store containing the locked
-`aws_sigv4` 1.0.5 root. The laws run against the simulated S3 service on a simulated network. They need no host network access.
+The repository includes the locked `aws_sigv4` 1.0.5 root in `vendor`. The laws run against the simulated S3 service on a simulated network. They need no host network access.
 
 ## Specification
 
 [SPEC.md](SPEC.md) specifies every public operation, the retry table and the simulator.
+
+The reservation law uses a synthetic sealed credential. Keep the provider and policy in one argument.
+
+```sh
+hirsel test . --all --filter start_admits_its_reservation --frozen --package-store vendor --grant Clock --grant Tasks --grant 'Cred:credential=sealed:reservation kdf' -j 2
+```

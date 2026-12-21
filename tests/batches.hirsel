@@ -878,3 +878,58 @@ fn xml_field_and_parsers_holds() -> bool {
     }
     true
 }
+
+@test
+fn aws_literal_object_paths() -> Result[(), ()] {
+    for (
+        key,
+        expected,
+    ) in [
+        ("/example1/example2/../..", "/example1/example2/../.."),
+        ("/example/..", "/example/.."),
+        ("/./", "/./"),
+        ("/./example", "/./example"),
+        ("//", "//"),
+        ("//example//", "//example//"),
+        ("/example space/", "/example%20space/"),
+        ("/example/$delete", "/example/%24delete"),
+        ("/ሴ", "/%E1%88%B4"),
+        ("/%2F+a", "/%252F%2Ba"),
+    ] {
+        let mut path = string.from("https://bucket.s3.amazonaws.com")
+        wire_request.percent_encode(mut path, string.as_bytes(key), true)
+        assert(path == "https://bucket.s3.amazonaws.com\(expected)")
+    }
+    Ok(())
+}
+
+@test
+fn xml10_character_references() -> Result[(), ()] {
+    let mut dst = string.from("prefix:")
+    result
+        .unwrap(xml_reply.decode_xml(
+        mut dst,
+        "&#9;&#10;&#13;&#x20;&#xD7FF;&#xE000;&#xFFFD;&#x10000;&#x10FFFF;",
+    ))
+    assert(dst == "prefix:\t\n\r \u{d7ff}\u{e000}\u{fffd}\u{10000}\u{10ffff}")
+    for invalid in [
+        "&#0;",
+        "&#8;",
+        "&#11;",
+        "&#12;",
+        "&#14;",
+        "&#31;",
+        "&#xD800;",
+        "&#xDFFF;",
+        "&#xFFFE;",
+        "&#xFFFF;",
+        "&#1114112;",
+    ] {
+        let mut out = string.from("old")
+        match xml_reply.decode_xml(mut out, "new&amp;\(invalid)") {
+            Error(Fatal(Malformed)) => assert(out == "old"),
+            _ => fail(clone(invalid)),
+        }
+    }
+    Ok(())
+}

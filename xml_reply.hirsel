@@ -456,7 +456,10 @@ fn decode_entities(mut out: String, data: String) -> Result[(), Error] {
                 Ok(n) => n,
                 Error(_) => return Error(Fatal(Malformed)),
             }
-            if scalar > 0x10ffff {
+            if (scalar < 32 && scalar != 9 && scalar != 10 && scalar != 13)
+                || scalar == 0xfffe
+                || scalar == 0xffff
+                || scalar > 0x10ffff {
                 return Error(Fatal(Malformed))
             }
             let Some(ch) = char.from_u32(int.narrow(scalar)) else {

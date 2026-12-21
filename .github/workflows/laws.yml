@@ -2,9 +2,9 @@ name: Package laws
 
 on:
   pull_request:
+    branches: [main]
   push:
     branches: [main]
-    tags: ['v*']
   schedule:
     - cron: '35 3 * * *'
   workflow_dispatch:
@@ -18,6 +18,19 @@ concurrency:
 
 jobs:
   laws:
-    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@bc18c7becac5a04de9eb28b0ba5f44f36de7d43b
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@11b0538f2a0a177f1e6dff9fa81c74cca3e28200
     with:
-      allow: '{".":"Net,Clock,Random,Tasks,Secret,Cred"}'
+      package-store: vendor
+      tests: |-
+        . --grant Clock --grant Tasks
+      required: |-
+        hirsel.ai/s3@2/s3/aws_literal_object_paths
+        hirsel.ai/s3@2/s3/xml10_character_references
+      floors: '{". --grant Clock --grant Tasks":83}'
+      corpus: |-
+        . --grant Clock --grant Tasks --exact hirsel.ai/s3@2/s3/aws_literal_object_paths
+        . --grant Clock --grant Tasks --exact hirsel.ai/s3@2/s3/xml10_character_references
+      corpus-required: |-
+        hirsel.ai/s3@2/s3/aws_literal_object_paths
+        hirsel.ai/s3@2/s3/xml10_character_references
+      corpus-floors: '{". --grant Clock --grant Tasks --exact hirsel.ai/s3@2/s3/aws_literal_object_paths":1,". --grant Clock --grant Tasks --exact hirsel.ai/s3@2/s3/xml10_character_references":1}'

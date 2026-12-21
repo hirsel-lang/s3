@@ -55,7 +55,10 @@ pkg_v1.Workspace(
             ],
             root_limit: Some(536870912),
             grants: [Clock, Tasks, Cred(parameter: "credential", source: "sealed:reservation", policy: "kdf")],
-            runs: [],
+            runs: [(
+                "hirsel.ai/s3@2/s3/start_admits_its_reservation",
+                TestRun(sealed_creds: Some([("credential", "tests/reservation.json")])),
+            )],
         )),
     )),
 )

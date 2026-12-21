@@ -209,7 +209,8 @@ api_bind_addr = "127.0.0.1:13903"
         net = (f"Net=Resolve {NAME};Connect 127.0.0.1/32 {FRONT_PORT}-{FRONT_PORT};"
                f"Connect ::1/128 {FRONT_PORT}-{FRONT_PORT};"
                f"Tls {NAME} {FRONT_PORT}-{FRONT_PORT} Roots=sha256:{digest}")
-        command = [self.opts.hirsel, "build", HERE, "--locked", "-o", self.work / "consumer",
+        command = [self.opts.hirsel, "build", HERE.relative_to(ROOT), "--frozen", "--package-store", "vendor",
+                   "-o", self.work.relative_to(ROOT) / "consumer",
                    "--grant", "Clock", "--grant", "Tasks", "--grant", "Random",
                    "--grant", "Stdout", "--grant", "Secret:root=env:S3_INTEROP_SECRET kdf",
                    "--grant", net, "--dir", "in", "--dir", "out"]
@@ -219,7 +220,7 @@ api_bind_addr = "127.0.0.1:13903"
         endpoint = f"https://{NAME}:{FRONT_PORT}"
         args = [case, endpoint, REGION[self.server], BUCKET, ACCESS[self.server], str(lanes), *extra]
         env = os.environ | {"S3_INTEROP_SECRET": SECRET}
-        launch = [self.opts.hirsel, "launcher", "run", self.work / "consumer", "--", *args]
+        launch = [self.work / "consumer", *args]
         done = subprocess.run([str(a) for a in launch], cwd=self.work, env=env,
                               text=True, capture_output=True)
         sys.stdout.write(done.stdout)
