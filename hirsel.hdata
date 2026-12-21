@@ -34,8 +34,8 @@ pkg_v1.Workspace(
                 Published(
                     package: "hirsel.ai/aws_sigv4",
                     major: 1,
-                    root: "sha256:43e6fa3e9c08af5ee7ff1b9add6061c65ed2e3d33a7b182be079b4c65fd5c2f4",
-                    locator: Git(url: "https://github.com/hirsel-lang/aws_sigv4", rev: "ea4f8d414318960e03a0851e3bd7d67a24aeab0a", reference: None, dir: None),
+                    root: "sha256:8d73dc17e3960daa161782080e92dcfec28ae64ee912c328b5818ea433734118",
+                    locator: Git(url: "https://github.com/hirsel-lang/aws_sigv4", rev: "8a58401647efe6968e26ae4fb0e255d95a379d7c", reference: None, dir: None),
                     authority: [],
                 ),
             ),
