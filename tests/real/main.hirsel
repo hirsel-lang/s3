@@ -3,7 +3,7 @@
 // and judges the client's outcomes against the S3 specification.
 const PART_BYTES: u64 = 5242880
 
-const FILE_MAX: u64 = 67108864
+const FILE_MAX: u64 = 16777216
 
 type Run {
     client: s3.Client,

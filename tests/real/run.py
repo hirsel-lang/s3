@@ -220,7 +220,7 @@ api_bind_addr = "127.0.0.1:13903"
     def consumer(self, case, *extra, lanes=4):
         endpoint = f"https://{NAME}:{FRONT_PORT}"
         args = [case, endpoint, REGION[self.server], BUCKET, ACCESS[self.server], str(lanes), *extra]
-        launch = [self.work / "consumer", *args]
+        launch = [self.opts.hirsel, "launcher", "run", self.work / "consumer", "--", *args]
         done = subprocess.run([str(a) for a in launch], cwd=self.work,
                               text=True, capture_output=True)
         sys.stdout.write(done.stdout)
