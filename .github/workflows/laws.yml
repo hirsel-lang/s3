@@ -18,15 +18,17 @@ concurrency:
 
 jobs:
   laws:
-    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@11b0538f2a0a177f1e6dff9fa81c74cca3e28200
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@27f46e447df4de5ff3bb2d15158bbc16a187ea60
     with:
       package-store: vendor
       tests: |-
-        . --grant Clock --grant Tasks
+        . --grant Clock --grant Tasks --grant 'Cred:credential=sealed:reservation kdf'
       required: |-
         hirsel.ai/s3@2/s3/aws_literal_object_paths
         hirsel.ai/s3@2/s3/xml10_character_references
-      floors: '{". --grant Clock --grant Tasks":83}'
+        hirsel.ai/s3@2/s3/start_admits_its_reservation
+      floors: |-
+        {". --grant Clock --grant Tasks --grant 'Cred:credential=sealed:reservation kdf'":83}
       corpus: |-
         . --grant Clock --grant Tasks --exact hirsel.ai/s3@2/s3/aws_literal_object_paths
         . --grant Clock --grant Tasks --exact hirsel.ai/s3@2/s3/xml10_character_references
