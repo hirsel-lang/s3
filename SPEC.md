@@ -631,7 +631,7 @@ recovery check that stops a reference manifest writer after each wire operation 
 recovers the highest published generation. An acknowledged generation is a lower bound.
 An issued manifest whose reply was lost can survive if its bytes and packs are complete.
 
-Run the contract with the package laws: `hirsel test . --locked` runs `tests/sim.hirsel`.
+Run the contract with the package laws: `hirsel test . --all --locked` runs `tests/sim.hirsel`.
 
 ### S3-8: Simulated S3 nodes
 
