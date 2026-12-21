@@ -260,3 +260,37 @@ fn start_admits_its_reservation(tasks: Tasks, credential: Cred) -> Result[(), St
     let _ = take driver
     Ok(())
 }
+
+fn incompatible_s3_peer(take port: Served[NetOp]) waits {
+    let mut peer = take port
+    let connect = option.unwrap(provide.next(mut peer))
+    let addr = net.localhost(8080)
+    result.unwrap(provide.reply(mut peer, take connect, provide.net_reply(Socket(1u64, addr))))
+    let mut hello = option.unwrap(provide.next(mut peer))
+    assert(provide.tls_profile(hello) == Some(PublicWeb1))
+    let hybrid = b"\x01\x01\x04\x03\xec\x11\x02\x13\x01\x00"
+    assert(provide.fill(mut peer, mut hello, hybrid) == list.len(hybrid))
+    let secured: NetReply = Secured(Handshake(protocol: None, peer: (1, 2, 3, 4)))
+    result.unwrap(provide.reply(mut peer, take hello, provide.net_reply(secured)))
+    let drop = option.unwrap(provide.next(mut peer))
+    let Released(id: 1u64, part: Whole) = provide.net_op(drop) else {
+        fail("mismatched TLS profile reached the S3 request")
+    }
+    result.unwrap(provide.reply(mut peer, take drop, provide.net_reply(Done)))
+}
+
+@test
+fn s3_requires_public_web_receipt(tasks: Tasks, clock: Clock) -> Result[(), ()] waits {
+    let (n, take port) = provide.net(bytes 4096)
+    let peer = task.spawn(tasks, bytes 65536, take port, incompatible_s3_peer)
+    let spec = shaped_bucket(Shape(secure: true, long: false))
+    let site = result.unwrap(endpoint(spec, System))
+    let end = std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64)
+    let Error(
+        Connect(Tls(UnsupportedProfile)),
+    ) = connect_to(n, site, net.localhost(8080), clock, end) else {
+        fail("S3 accepted a mismatched TLS receipt")
+    }
+    result.unwrap(task.join(take peer))
+    Ok(())
+}
