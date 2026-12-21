@@ -86,7 +86,7 @@ pub type Config: send {
     tail: Option[Tail],
     bandwidth: Option[Bandwidth],
     credential: String,
-    signing_key: Secret,
+    signing_key: Secret[Bytes],
     faults: List[Fault],
     holds: List[Hold],
     exists_status: u16,
@@ -197,7 +197,7 @@ fn scope_region(credential: String) -> String {
 /// How a served bucket checks SigV4. `Scoped` takes one fixed credential
 /// scope and its day key. `Rooted` derives the day key from the credential
 /// root for the date each request names, and proves each answer.
-type Signing: send = Scoped(String, Secret) | Rooted(Loopback)
+type Signing: send = Scoped(String, Secret[Bytes]) | Rooted(Loopback)
 
 type Gate: send {
     rules: Rules,
@@ -214,7 +214,7 @@ pub type Loopback: send {
     bucket: String,
     access_key: String,
     aws_region: String,
-    root: Secret,
+    root: Secret[Bytes],
     exists_status: u16,
     max_body: u64
 }
@@ -228,7 +228,7 @@ const PROOF_CONTEXT: String = "hirsel.sim.v1\n"
 
 /// The key that proves answers for requests signed with `root`. Sealed for
 /// MAC use only; it reveals nothing about the signing keys.
-pub fn proof_key(root: Secret) -> Result[Secret, SecretError] {
+pub fn proof_key(root: Secret[Bytes]) -> Result[Secret[Bytes], SecretError] {
     secret.derive_hmac_sha256(root, string.as_bytes(PROOF_DOMAIN), string.as_bytes(""), "mac")
 }
 

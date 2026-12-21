@@ -284,7 +284,11 @@ fn shared_site(
     )))
 }
 
-fn site_credentials(site: Arc[Site], take root: Secret, expires_ns: u64) -> cred.Credentials {
+fn site_credentials(
+    site: Arc[Site],
+    take root: Secret[Bytes],
+    expires_ns: u64,
+) -> cred.Credentials {
     cred.Credentials(
         access_key_id: clone(site.access_key_id),
         secret: take root,
@@ -2052,7 +2056,7 @@ type RenewalStart: send {
     clock: Clock,
     network: Net,
     site: Arc[Site],
-    secret: Secret,
+    secret: Secret[Bytes],
     expires_ns: u64,
     pool: Sender[PoolMessage],
     lease: Receiver[PoolReply],
@@ -2194,7 +2198,7 @@ type Lane: send {
     random: Random,
     site: Arc[Site],
     auth: AuthState,
-    proof: Option[Secret],
+    proof: Option[Secret[Bytes]],
     source: Option[Cred],
     refresh: Option[Receiver[cred.Credentials]],
     pool: Sender[PoolMessage],
@@ -2225,7 +2229,7 @@ pkg fn connect_to(
             Some(cert) => Roots(copy_bytes(cert)),
             None => System,
         }
-        std.http_client.open_tls(n, address, server.authority, server.name, trust, clock, end)
+        std.http_client.open_tls(n, address, server.authority, server.name, trust, PublicWeb1, clock, end)
     } else {
         std.http_client.open(n, address, server.authority, clock, end)
     }
@@ -2446,7 +2450,7 @@ fn exchange_once(
 fn proven_answer(
     head: std.http_client.ResponseHead,
     wire: std.http_client.Request,
-    key: Secret,
+    key: Secret[Bytes],
 ) -> bool {
     let Some(text) = wire_request.header(head, sim.PROOF_FIELD) else {
         return false
@@ -2562,7 +2566,7 @@ fn write_source(
 fn transact(
     mut c: std.http_client.Connection,
     wire: std.http_client.Request,
-    proof: Option[Secret],
+    proof: Option[Secret[Bytes]],
     secure: bool,
     clock: Clock,
     mut job: Job,
@@ -2972,9 +2976,9 @@ type LaneStart: send {
     clock: Clock,
     random: Random,
     site: Arc[Site],
-    secret: Secret,
+    secret: Secret[Bytes],
     expires_ns: u64,
-    proof: Option[Secret],
+    proof: Option[Secret[Bytes]],
     source: Option[Cred],
     refresh: Option[Receiver[cred.Credentials]],
     pool: Sender[PoolMessage],
@@ -3471,7 +3475,7 @@ pub fn start(
         return Error(Fatal(Malformed))
     }
     let verified_loopback = server.proven
-    let proof: Option[Secret] = if verified_loopback {
+    let proof: Option[Secret[Bytes]] = if verified_loopback {
         Some(sim.proof_key(root) ?=> |_| Fatal(Malformed))
     } else {
         None

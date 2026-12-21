@@ -3,25 +3,18 @@ pkg_v1.Lock(
     packages: [
         ("hirsel.ai/aws_sigv4@1", LockRow(
             kind: Published(
-                version: "1.0.4",
-                root: "sha256:602fb920f3ec6ef576b091b075cef4ce0baae01c71d9798ba27db1c949a826c9",
-                source: Registry("https://pkg.hirsel.ai"),
+                version: "1.0.5",
+                root: "sha256:8d73dc17e3960daa161782080e92dcfec28ae64ee912c328b5818ea433734118",
+                source: Git(url: "https://github.com/hirsel-lang/aws_sigv4", rev: "8a58401647efe6968e26ae4fb0e255d95a379d7c"),
             ),
             edges: ["std@1"],
         )),
         ("hirsel.ai/s3@1", LockRow(
             kind: Member(
-                version: "1.7.3",
+                version: "1.7.7",
                 dir: ".",
             ),
             edges: ["hirsel.ai/aws_sigv4@1", "std@1"],
-        )),
-        ("local/s3_real@1", LockRow(
-            kind: Member(
-                version: "1.0.0",
-                dir: "tests/real",
-            ),
-            edges: ["hirsel.ai/s3@1", "std@1"],
         )),
         ("std@1", LockRow(
             kind: Toolchain,

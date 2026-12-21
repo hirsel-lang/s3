@@ -1,0 +1,42 @@
+pkg_v1.Package(
+    name: "hirsel.ai/s3",
+    version: "1.7.7",
+    min_hirsel: "0.6.0",
+    description: Some(
+        "Amazon S3 client with AWS Signature Version 4, conditional writes, multipart uploads, ranged reads, an object route over HTTP, and a simulated S3 bucket for laws.",
+    ),
+    topics: Some(["s3", "storage", "aws", "sigv4", "object-storage"]),
+    charge: ChargeV1,
+    sources: [
+        ("client.hirsel", "s3"),
+        ("error_text.hirsel", "s3"),
+        ("relay.hirsel", "s3"),
+        ("wire_request.hirsel", "wire_request"),
+        ("xml_reply.hirsel", "xml_reply"),
+        ("range_reads.hirsel", "range_reads"),
+        ("signing_keys.hirsel", "signing_keys"),
+        ("serve.hirsel", "serve"),
+        ("sim.hirsel", "sim"),
+        ("sim_wire.hirsel", "sim_wire"),
+        ("sim_node.hirsel", "sim_node"),
+        ("sim_history.hirsel", "sim_history"),
+        ("bucket.hirsel", "bucket"),
+        ("lifecycle_reader.hirsel", "lifecycle_reader"),
+        ("lifecycle_policy.hirsel", "lifecycle_policy"),
+        ("lifecycle_xml.hirsel", "lifecycle_xml"),
+        ("protection.hirsel", "protection"),
+    ],
+    dependencies: [
+        (
+            "aws_sigv4",
+            Published(
+                package: "hirsel.ai/aws_sigv4",
+                major: 1,
+                root: "sha256:8d73dc17e3960daa161782080e92dcfec28ae64ee912c328b5818ea433734118",
+                locator: Git(url: "https://github.com/hirsel-lang/aws_sigv4", rev: "8a58401647efe6968e26ae4fb0e255d95a379d7c", reference: None, dir: None),
+                authority: [],
+            ),
+        ),
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+    ],
+)
