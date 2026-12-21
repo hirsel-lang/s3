@@ -212,16 +212,16 @@ api_bind_addr = "127.0.0.1:13903"
         command = [self.opts.hirsel, "build", HERE.relative_to(ROOT), "--frozen", "--package-store", "vendor",
                    "-o", self.work.relative_to(ROOT) / "consumer",
                    "--grant", "Clock", "--grant", "Tasks", "--grant", "Random",
-                   "--grant", "Stdout", "--grant", "Secret:root=env:S3_INTEROP_SECRET kdf",
+                   "--grant", "Stdout", "--grant", "Secret:root=file:root.key kdf",
                    "--grant", net, "--dir", "in", "--dir", "out"]
         subprocess.run([str(c) for c in command], check=True, cwd=ROOT)
+        (self.work / "root.key").write_text(SECRET)
 
     def consumer(self, case, *extra, lanes=4):
         endpoint = f"https://{NAME}:{FRONT_PORT}"
         args = [case, endpoint, REGION[self.server], BUCKET, ACCESS[self.server], str(lanes), *extra]
-        env = os.environ | {"S3_INTEROP_SECRET": SECRET}
         launch = [self.work / "consumer", *args]
-        done = subprocess.run([str(a) for a in launch], cwd=self.work, env=env,
+        done = subprocess.run([str(a) for a in launch], cwd=self.work,
                               text=True, capture_output=True)
         sys.stdout.write(done.stdout)
         sys.stderr.write(done.stderr)
