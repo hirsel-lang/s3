@@ -19,17 +19,6 @@ pub fn piece(mut out: String, data: Bytes, lo: u64, hi: u64) {
     string.push(mut out, text)
 }
 
-fn nibble(c: u8) -> Option[u8] noalloc {
-    if c >= b'0' && c <= b'9' {
-        return Some(c - b'0')
-    }
-    let lower = int.to_ascii_lower(c)
-    if lower >= b'a' && lower <= b'f' {
-        return Some(lower - b'a' + 10)
-    }
-    None
-}
-
 /// Appends the percent-decoded `text`. Returns false, with `out` unchanged,
 /// for a malformed escape or decoded bytes that are not UTF-8.
 pub fn decode(mut out: String, text: String) -> bool {
@@ -41,10 +30,9 @@ pub fn decode(mut out: String, text: String) -> bool {
             if i + 2 >= list.len(raw) {
                 return false
             }
-            let Some(hi) = nibble(raw[i + 1]) else {
-                return false
-            }
-            let Some(lo) = nibble(raw[i + 2]) else {
+            let hi = std.hex.digit(raw[i + 1])
+            let lo = std.hex.digit(raw[i + 2])
+            if hi > 15 || lo > 15 {
                 return false
             }
             list.push(mut octets, (hi << 4) | lo)
