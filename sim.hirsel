@@ -1750,12 +1750,13 @@ fn send(
     mut served: Served[NetOp],
     take call: Call[NetOp],
 ) {
-    if matches_closed(peer.state) {
-        let _ = answer(mut served, take call, Failed(Reset))
-        return
-    }
+    // An empty send confirms earlier bytes left the half; it never reaches the peer.
     if prefix + tail == 0 {
         let _ = answer(mut served, take call, Count(0))
+        return
+    }
+    if matches_closed(peer.state) {
+        let _ = answer(mut served, take call, Failed(Reset))
         return
     }
     let mut data: Bytes = list.with_capacity(prefix + tail)
