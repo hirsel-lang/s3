@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@7d85b066bb2c0748cc04f6eebf549bb0210d7cbd
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@342140b1f261c301d08844c69221f35faa3af0b7
       - name: Install the oracle client
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
