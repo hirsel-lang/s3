@@ -51,6 +51,7 @@ pkg_v1.Workspace(
                 ("tests/sim.hirsel", "laws_sim"),
                 ("tests/serve.hirsel", "laws_serve"),
                 ("tests/lifecycle.hirsel", "laws_lifecycle"),
+                ("tests/wire.hirsel", "laws_wire"),
                 ("tests/error_text.hirsel", "laws_error_text"),
             ],
             root_limit: Some(536870912),

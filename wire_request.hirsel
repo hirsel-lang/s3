@@ -264,6 +264,15 @@ pub fn classify(
     resolving: bool,
     pinned: bool,
 ) -> Decision noalloc {
+    // The server refused these before it applied anything, whatever the operation.
+    if (status == 403 || status == 400 || status == 200)
+        && code == string.as_bytes("RequestTimeTooSkewed") {
+        return CorrectSkew
+    }
+    if (status == 400 || status == 403 || status == 200)
+        && code == string.as_bytes("ExpiredToken") {
+        return Refresh
+    }
     if op == S3PutIf {
         if phase == BeforeRequest
             || status == 409
@@ -292,12 +301,6 @@ pub fn classify(
     if (status == 400 || status == 200) && code == string.as_bytes("RequestTimeout") {
         return Retry
     }
-    if (status == 400 || status == 200) && code == string.as_bytes("RequestTimeTooSkewed") {
-        return CorrectSkew
-    }
-    if (status == 403 || status == 200) && code == string.as_bytes("ExpiredToken") {
-        return Refresh
-    }
     if status == 304 || status == 412 {
         if conditional {
             return if resolving {
@@ -310,6 +313,9 @@ pub fn classify(
     }
     if status == 404 {
         return if op == S3Erase || op == S3Abort {
+            if code == string.as_bytes("NoSuchBucket") {
+                return Reject
+            }
             Accept
         } else {
             Missing

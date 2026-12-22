@@ -565,6 +565,16 @@ fn reclaim_request(mut w: WireBuffers, take req: std.http_client.Request) noallo
     reclaim_headers(mut w, take sent)
 }
 
+// The signing time: the local wall clock corrected by the skew the server reported.
+fn signing_ms(clock: Clock, skew: i64) -> u64 noalloc {
+    let now = host.wall_ms(clock)
+    if skew < 0 {
+        now - order.min(now, int.narrow(int.abs(skew)))
+    } else {
+        int.saturating_add(now, int.narrow(int.abs(skew)))
+    }
+}
+
 fn signed_request(
     mut job: Job,
     op: Operation,
@@ -572,20 +582,13 @@ fn signed_request(
     keys: aws_sigv4.SigningKeys,
     access_key: String,
     token: String,
-    clock: Clock,
-    skew: i64,
+    timestamp: u64,
     crc: Option[u32],
     from: u64,
     to: u64,
     tag: ETag,
     mut w: WireBuffers,
 ) -> Result[std.http_client.Request, Error] {
-    let now = host.wall_ms(clock)
-    let timestamp = if skew < 0 {
-        now - order.min(now, int.narrow(int.abs(skew)))
-    } else {
-        int.saturating_add(now, int.narrow(int.abs(skew)))
-    }
     let mut headers = replace(mut w.headers, list.new())
     let mut date = value_buffer(mut w.values, DATE_FIELD)
     if let Error(_) = aws_sigv4.write_date(mut date, timestamp) {
@@ -689,7 +692,7 @@ fn signed_request(
         keys,
         mut authorization,
         mut w.signing,
-        now,
+        timestamp,
         timestamp,
         access_key,
         signed,
@@ -1499,6 +1502,7 @@ fn receive_control(
         }
         let mut value = string.new()
         return match xml_reply.decode_xml(mut value, id) {
+            Ok(_) if value == "" => Invalid(Fatal(Malformed)),
             Ok(_) => Received(Initiated(take value)),
             Error(take e) => Invalid(take e),
         }
@@ -1911,24 +1915,23 @@ const REFRESH_BUDGET_NS: u64 = 5000000000
 
 type AuthState: send {
     credentials: cred.Credentials,
-    signer: aws_sigv4.Signer,
-    day: u64
+    signer: aws_sigv4.Signer
 }
 
 fn auth_state(
-    c: Clock,
+    now_ms: u64,
     region_name: String,
     take set: cred.Credentials,
 ) -> Result[AuthState, aws_sigv4.Error] {
     let key = secret.share(set.secret)
     let signer = aws_sigv4.open(
-        host.wall_ms(c),
+        now_ms,
         take key,
         string.from(region_name),
         "s3",
         signing_keys.key_ops(),
     )?
-    Ok(AuthState(credentials: take set, signer: take signer, day: host.wall_ms(c) / 86400000))
+    Ok(AuthState(credentials: take set, signer: take signer))
 }
 
 fn has_source(source: Option[Cred]) -> bool noalloc {
@@ -1951,7 +1954,6 @@ fn share_auth(state: AuthState) -> AuthState {
     AuthState(
         credentials: share_credentials(state.credentials),
         signer: aws_sigv4.share_signer(state.signer),
-        day: state.day,
     )
 }
 
@@ -1973,6 +1975,7 @@ fn validate_credentials(
     n: Net,
     server: Endpoint,
     c: Clock,
+    timestamp: u64,
     pool: Sender[PoolMessage],
     lease: Receiver[PoolReply],
     index: u64,
@@ -1993,8 +1996,7 @@ fn validate_credentials(
         keys,
         proposed.credentials.access_key_id,
         proposed.credentials.session_token,
-        c,
-        0,
+        timestamp,
         None,
         0,
         MAX_U64,
@@ -2032,6 +2034,7 @@ fn validate_credentials(
 fn validate(
     mut checker: Restore,
     proposed: AuthState,
+    timestamp: u64,
     deadline: u64,
 ) -> Result[(), std.rotate.ProofError] waits {
     let valid = validate_credentials(
@@ -2040,6 +2043,7 @@ fn validate(
         checker.network,
         checker.site.server,
         checker.clock,
+        timestamp,
         checker.pool,
         checker.lease,
         checker.index,
@@ -2057,13 +2061,14 @@ fn adopt(
     take offered: cred.Credentials,
     deadline: u64,
 ) -> bool waits {
-    let Ok(candidate) = auth_state(checker.clock, checker.site.region_name, take offered) else {
+    let now_ms = host.wall_ms(checker.clock)
+    let Ok(candidate) = auth_state(now_ms, checker.site.region_name, take offered) else {
         return false
     }
     let expires_ns = candidate.credentials.expires_ns
-    let now_ns = int.saturating_mul(host.wall_ms(checker.clock), 1000000u64)
+    let now_ns = int.saturating_mul(now_ms, 1000000u64)
     let proof = scoped fn(proposed: AuthState) -> Result[(), std.rotate.ProofError] waits {
-        validate(mut checker, proposed, deadline)
+        validate(mut checker, proposed, now_ms, deadline)
     }
     if let Ok(take admitted) = std.rotate.admit(take candidate, proof, expires_ns, now_ns) {
         active = take admitted
@@ -2113,7 +2118,7 @@ fn renewal_start(take setup: RenewalStart) waits {
         updates: take updates,
     ) = take setup
     let set = site_credentials(site, take root, expires_ns)
-    let Ok(take current) = auth_state(clock, site.region_name, take set) else {
+    let Ok(take current) = auth_state(host.wall_ms(clock), site.region_name, take set) else {
         return
     }
     let validator = Restore(
@@ -2179,7 +2184,8 @@ fn renew_lane(mut lane: Lane, deadline: u64) -> Result[(), CredentialRefreshErro
         return Error(NoSource)
     }
     let set = cred.credentials(source, At(lane.clock, deadline)) ?=> |e| Fetch(e)
-    let candidate = auth_state(lane.clock, lane.site.region_name, take set) ?=> |e| InvalidSigner(e)
+    let signing = signing_ms(lane.clock, lane.skew)
+    let candidate = auth_state(signing, lane.site.region_name, take set) ?=> |e| InvalidSigner(e)
     let expires_ns = candidate.credentials.expires_ns
     let now_ns = int.saturating_mul(host.wall_ms(lane.clock), 1000000u64)
     let i = wire_request.request_index(ValidateCredentials)
@@ -2190,6 +2196,7 @@ fn renew_lane(mut lane: Lane, deadline: u64) -> Result[(), CredentialRefreshErro
             lane.network,
             lane.site.server,
             lane.clock,
+            signing,
             lane.pool,
             lane.lease,
             lane.index,
@@ -2215,7 +2222,8 @@ fn take_refresh(mut lane: Lane) {
     }
     if let Ok(take latest_set) = take received {
         if latest_set.expires_ns >= lane.auth.credentials.expires_ns {
-            if let Ok(take state) = auth_state(lane.clock, lane.site.region_name, take latest_set) {
+            let now_ms = signing_ms(lane.clock, lane.skew)
+            if let Ok(take state) = auth_state(now_ms, lane.site.region_name, take latest_set) {
                 lane.auth = take state
             }
         }
@@ -2409,6 +2417,12 @@ fn exchange_once(
         (0u64, MAX_U64)
     }
     let sent_size = body_length(job)
+    // The UTC day can change while a request waits for a connection or a reply.
+    let timestamp = signing_ms(lane.clock, lane.skew)
+    if let Error(_) = aws_sigv4.refresh(mut lane.auth.signer, timestamp) {
+        lane.held = Some(take h)
+        return Invalid(Fatal(Malformed))
+    }
     let keys = aws_sigv4.share_keys(lane.auth.signer)
     let expected_tag = progress.tag
     let req = signed_request(
@@ -2418,8 +2432,7 @@ fn exchange_once(
         keys,
         lane.auth.credentials.access_key_id,
         lane.auth.credentials.session_token,
-        lane.clock,
-        lane.skew,
+        timestamp,
         crc,
         from,
         to,
@@ -2750,6 +2763,9 @@ fn resolve_write(
         Received(Object(m)) => {
             if m.put_id == job.id {
                 Committed(Object(m))
+            } else if job.op == S3Complete {
+                // An overwriting completion can still replace another write's object.
+                Reissue
             } else {
                 Committed(Existing)
             }
@@ -2850,13 +2866,6 @@ fn retry_job(
             }
             refreshed = true
         }
-        let day = host.wall_ms(lane.clock) / 86400000
-        if day != lane.auth.day {
-            if let Error(_) = aws_sigv4.refresh(mut lane.auth.signer, host.wall_ms(lane.clock)) {
-                return Error(Fatal(Malformed))
-            }
-            lane.auth.day = day
-        }
         attempt += 1
         let mut throttle = false
         if !pending {
@@ -2939,6 +2948,12 @@ fn retry_job(
                                 last = Deadline
                                 throttle = status == 429 || status == 503
                             } else {
+                                // An answered 5xx has ended, so a later HEAD can settle it. A
+                                // lost reply or an overwriting completion may still land.
+                                if status < 500 || op == S3Complete {
+                                    uncertain = Some(take last)
+                                    last = Deadline
+                                }
                                 pending = true
                                 ambiguous = true
                             }
@@ -3071,7 +3086,7 @@ fn lane_loop(take setup: LaneStart) waits {
     ) = take setup
     let set = site_credentials(site, take root, expires_ns)
     // `start` checked this signer; a lane that cannot open it fails as a lane.
-    let Ok(take auth) = auth_state(clock, site.region_name, take set) else {
+    let Ok(take auth) = auth_state(host.wall_ms(clock), site.region_name, take set) else {
         return
     }
     let mut lane = Lane(
@@ -3551,7 +3566,7 @@ pub fn start(
         session_token: string.new(),
         expires_ns,
     )
-    if let Error(_) = auth_state(c, bucket.aws_region, take check) {
+    if let Error(_) = auth_state(host.wall_ms(c), bucket.aws_region, take check) {
         return Error(Fatal(Malformed))
     }
     let verified_loopback = server.proven

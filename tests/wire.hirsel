@@ -1,0 +1,647 @@
+// The client against a scripted endpoint. Every reply is written out here and
+// every request is read whole, so a law can say which bytes were sent, under
+// which signature, and how many times.
+const DAY_START: u64 = 1369353600000
+
+const HOUR_NS: u64 = 3600000000000
+
+// Answer waits, then sends the reply, with `{id}` replaced by the put-id of the
+// last request that carried one. Lose reads the whole request, waits and closes
+// without a reply. Drip sends the reply one byte per gap. Hang sends the text
+// and then nothing, without closing.
+type Act: send = Answer(u64, String) | Lose(u64) | Drip(u64, String) | Hang(String)
+
+type Seen: send {
+    line: String,
+    fields: Map[String, String],
+    body: Bytes
+}
+
+type Peer: send {
+    listener: Listener,
+    clock: Clock,
+    acts: List[Act]
+}
+
+fn reply(status: String, fields: String, body: String) -> String {
+    "HTTP/1.1 \(status)\r\nConnection: close\r\n\(fields)Content-Length: \(string.byte_len(body))\r\n\r\n\(body)"
+}
+
+fn code(status: String, name: String) -> Act {
+    Answer(0, reply(status, "", "<Error><Code>\(name)</Code></Error>"))
+}
+
+fn skewed(server_time: String) -> Act {
+    Answer(
+        0,
+        reply(
+            "403 Forbidden",
+            "", "<Error><Code>RequestTimeTooSkewed</Code><ServerTime>\(server_time)</ServerTime></Error>",
+        ),
+    )
+}
+
+fn stored(put_id: String) -> Act {
+    Answer(0, reply("200 OK", "ETag: \"e\"\r\nx-amz-meta-hirsel-put-id: \(put_id)\r\n", ""))
+}
+
+fn send_all(mut output: WriteHalf, data: Bytes, until: Until) waits {
+    let mut at = 0u64
+    while at < list.len(data) {
+        match host.send_pair(mut output, list.slice(data, at, list.len(data)), b"", until) {
+            Ok(n) => {
+                at += n
+            },
+            Error(_) => return,
+        }
+    }
+}
+
+fn read_request(mut input: ReadHalf, until: Until) -> Option[Seen] waits {
+    let mut wire: Bytes = list.with_capacity(65536)
+    let mut head = std.http1.head()
+    loop {
+        match std.http1.request(wire, mut head) {
+            Complete => break,
+            Partial => {},
+            _ => fail("the client sent a malformed request"),
+        }
+        match host.recv_bounded(mut input, mut wire, 65536 - list.len(wire), until) {
+            Ok(n) if n != 0 => {},
+            _ => return None,
+        }
+    }
+    let fields = option.unwrap(sim_wire.parse_headers(wire, head))
+    let end = head.end + option.unwrap(sim_wire.body_length(fields))
+    while list.len(wire) < end {
+        match host.recv_bounded(mut input, mut wire, end - list.len(wire), until) {
+            Ok(n) if n != 0 => {},
+            _ => return None,
+        }
+    }
+    let mut line = string.from("")
+    string.push(
+        mut line,
+        option.unwrap(string.view_utf8(list.slice(wire, head.method.start, head.method.end))),
+    )
+    string.push(mut line, " ")
+    string.push(
+        mut line,
+        option.unwrap(string.view_utf8(list.slice(wire, head.target.start, head.target.end))),
+    )
+    Some(Seen(line: take line, fields: take fields, body: clone(list.slice(wire, head.end, end))))
+}
+
+// Serves the acts in order. A request past the last act is recorded and
+// closed, so a client that sends more than the law allows is seen.
+fn serve(take job: Peer) -> List[Seen] waits {
+    let Peer(listener: take listener, clock, acts: take acts) = take job
+    let mut incoming = take listener
+    let mut seen: List[Seen] = list.new()
+    let mut put_id = string.from("")
+    let end = At(clock, HOUR_NS)
+    loop {
+        let Ok((take socket, _)) = host.accept(mut incoming, end) else {
+            return take seen
+        }
+        let (take rx, take tx) = net.split(take socket)
+        let mut input = take rx
+        let mut output = take tx
+        let Some(take request) = read_request(mut input, end) else {
+            continue
+        }
+        if let Some(id) = map.get(request.fields, "x-amz-meta-hirsel-put-id") {
+            put_id = clone(id)
+        }
+        let turn = list.len(seen)
+        list.push(mut seen, take request)
+        if turn >= list.len(acts) {
+            continue
+        }
+        match acts[turn] {
+            Answer(delay, text) => {
+                host.sleep_until(clock, host.mono_ns(clock) + delay)
+                let full = match string.split_once(text, "{id}") {
+                    Some((before, after)) => "\(before)\(put_id)\(after)",
+                    None => clone(text),
+                }
+                send_all(mut output, string.as_bytes(full), end)
+            },
+            Lose(delay) => host.sleep_until(clock, host.mono_ns(clock) + delay),
+            Drip(gap, text) => {
+                let data = string.as_bytes(text)
+                for i in 0u64 .. list.len(data) {
+                    host.sleep_until(clock, host.mono_ns(clock) + gap)
+                    send_all(mut output, list.slice(data, i, i + 1), end)
+                }
+            },
+            Hang(text) => {
+                send_all(mut output, string.as_bytes(text), end)
+                let mut rest: Bytes = list.with_capacity(1)
+                let _ = host.recv_bounded(mut input, mut rest, 1, end)
+            },
+        }
+    }
+}
+
+type Link: send {
+    port: Served[NetOp],
+    network: Net,
+    clock: Clock,
+    tasks: Tasks
+}
+
+// Wall time moves with the monotonic clock.
+fn run_clock(take job: (ClockHand, u64)) waits {
+    let (take hand, wall_ms) = take job
+    let mut h = take hand
+    while let Some(at) = clock.idle(mut h) {
+        clock.set_wall(mut h, wall_ms + at / 1000000)
+        clock.advance_to(mut h, at)
+    }
+}
+
+fn run_link(take job: Link) waits {
+    let Link(port: take port, network, clock, tasks) = take job
+    let mut model = std
+        .sim
+        .net
+        .new(std.sim.net.Config(queue_bytes: 65536, fragment_bytes: 65536, latency_ns: 0))
+    std.sim.net.resolve_as(mut model, "s3.test", [net.LOCALHOST_V4])
+    let mut plan = std.sim.world.plan(3)
+    let _ = std.sim.net.serve(tasks, network, model, mut plan, clock, take port)
+}
+
+// Runs `law` with a client of the scripted endpoint, starting at the UTC wall
+// time `wall_ms`, and returns every request the endpoint read.
+fn scripted(
+    tasks: Tasks,
+    wall_ms: u64,
+    take acts: List[Act],
+    law: scoped fn(mut s3.Client, Clock) waits,
+) -> List[Seen] waits {
+    let (time, take hand) = provide.clock(0, wall_ms)
+    let driver = task.spawn(tasks, bytes 65536, (take hand, wall_ms), run_clock)
+    let (network, take port) = provide.net(bytes 65536)
+    let link = task.spawn(
+        tasks,
+        bytes 4194304,
+        Link(port: take port, network, clock: time, tasks),
+        run_link,
+    )
+    let (take listener, _) = result.unwrap(host.listen(network, net.localhost(8080), 8))
+    let peer = task.spawn(
+        tasks,
+        bytes 2097152,
+        Peer(listener: take listener, clock: time, acts: take acts),
+        serve,
+    )
+    let key = result
+        .unwrap(secret.seal(string.into_bytes("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"), "kdf"))
+    let mut client = result
+        .unwrap(s3.start(
+        network,
+        tasks,
+        s3.Bucket(
+            endpoint: "http://s3.test:8080",
+            aws_region: "us-east-1",
+            bucket: "bucket",
+            prefix: "",
+            style: Path,
+        ),
+        cred.from_secret("AKIAIOSFODNN7EXAMPLE", take key, ""),
+        None,
+        System,
+        time,
+        provide.random(3),
+        s3.LaneConfig(requested_lanes: 1, lane_bytes: 1048576),
+        5000000000,
+    ))
+    law(mut client, time)
+    let _ = take client
+    let seen = result.unwrap(task.join(take peer))
+    result.unwrap(task.join(take link))
+    result.unwrap(task.join(take driver))
+    take seen
+}
+
+fn lines(seen: List[Seen]) -> List[String] {
+    let mut out: List[String] = list.new()
+    for r in seen {
+        list.push(mut out, clone(r.line))
+    }
+    take out
+}
+
+fn value(r: Seen, name: String) -> String {
+    match map.get(r.fields, name) {
+        Some(text) => clone(text),
+        None => "",
+    }
+}
+
+// Checks the signature over the bytes that arrived, with a key derived here for
+// the day the request names.
+fn signature_holds(r: Seen) -> bool {
+    let root = result
+        .unwrap(secret.seal(string.into_bytes("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"), "kdf"))
+    let date = value(r, "x-amz-date")
+    let day = string.from(string.slice(date, 0, 8))
+    let ops = signing_keys.key_ops()
+    let key = result.unwrap(aws_sigv4.scope_signing_key(root, day, "us-east-1", "s3", ops.derive))
+    let (method, target) = option.unwrap(string.split_once(r.line, " "))
+    sim_wire.authenticated(
+        "AKIAIOSFODNN7EXAMPLE/\(day)/us-east-1/s3/aws4_request",
+        key,
+        sim_wire.WireRequest(
+            method: string.from(method),
+            target: option.unwrap(sim_wire.parse_target(target)),
+            fields: clone(r.fields),
+        ),
+        target,
+        r.body,
+    )
+}
+
+// S3 does not normalize a key, so neither may the client, the HTTP layer or
+// the signature: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html
+@test
+fn signed_keys_and_bodies_arrive_unchanged(tasks: Tasks) -> Result[(), ()] waits {
+    let keys: List[
+        (String, String),
+    ] = [
+        ("a/../b", "/bucket/a/../b"),
+        ("a/./b", "/bucket/a/./b"),
+        ("../../up", "/bucket/../../up"),
+        ("..", "/bucket/.."),
+        ("//twice//", "/bucket///twice//"),
+        ("sp ace+plus", "/bucket/sp%20ace%2Bplus"),
+        ("%2e%2F", "/bucket/%252e%252F"),
+        ("q?a=1&b#c", "/bucket/q%3Fa%3D1%26b%23c"),
+        ("é", "/bucket/%C3%A9"),
+        ("e\u{301}", "/bucket/e%CC%81"),
+    ]
+    let mut acts: List[Act] = list.new()
+    for _ in keys {
+        list.push(mut acts, Answer(0, reply("200 OK", "ETag: \"e\"\r\n", "")))
+    }
+    let seen = scripted(
+        tasks,
+        DAY_START,
+        take acts,
+        scoped fn(mut client: s3.Client, clock: Clock) waits {
+            for (key, _) in keys {
+                let (outcome, body) = s3.store(mut client, key, b"123456789", 5000000000)
+                assert(result.unwrap(take outcome).size == 9 && body == b"123456789")
+            }
+        },
+    )
+    assert(list.len(seen) == list.len(keys))
+    for i in 0u64 .. list.len(keys) {
+        let (key, target) = keys[i]
+        if seen[i].line != "PUT \(target)" || !signature_holds(seen[i]) {
+            fail("\(key) arrived as \(seen[i].line)")
+        }
+        assert(value(seen[i], "host") == "s3.test:8080" && seen[i].body == b"123456789")
+        // 0xe3069283 is the published CRC32C check value of "123456789".
+        assert(value(seen[i], "x-amz-checksum-crc32c") == "4waSgw==")
+        assert(value(seen[i], "x-amz-content-sha256") == "UNSIGNED-PAYLOAD")
+    }
+    Ok(())
+}
+
+// https://docs.aws.amazon.com/AmazonS3/latest/API/ErrorResponses.html gives
+// RequestTimeTooSkewed as 403. The refused request was not applied, so every
+// operation may correct its clock, also when that moves it to another UTC day.
+@test
+fn clock_skew_is_corrected_across_the_day_boundary(tasks: Tasks) -> Result[(), ()] waits {
+    for (
+        local_ms,
+        server_time,
+        first,
+        corrected,
+    ) in [
+        (DAY_START + 85800000, "2013-05-25T00:10:00Z", "20130524T235000Z", "20130525T001000Z"),
+        (DAY_START + 87000000, "2013-05-24T23:50:00Z", "20130525T001000Z", "20130524T235000Z"),
+        (DAY_START, "2013-05-24T06:00:00Z", "20130524T000000Z", "20130524T060000Z"),
+    ] {
+        let seen = scripted(
+            tasks,
+            local_ms,
+            [
+                skewed(server_time),
+                Answer(0, reply("200 OK", "ETag: \"e\"\r\n", "")),
+                Answer(0, reply("200 OK", "ETag: \"e\"\r\n", "body")),
+            ],
+            scoped fn(mut client: s3.Client, clock: Clock) waits {
+                let (put, _) = s3.store_if(mut client, "k", Absent, b"x", 5000000000)
+                let Ok(Applied(_)) = put else {
+                    fail("a skewed clock was not corrected")
+                }
+                let (got, body) = s3.fetch(mut client, "k", list.with_capacity(8), 5000000000)
+                assert(result.unwrap(take got).size == 4 && body == b"body")
+            },
+        )
+        assert(lines(seen) == ["PUT /bucket/k", "PUT /bucket/k", "GET /bucket/k"])
+        assert(value(seen[0], "x-amz-date") == first)
+        assert(value(seen[1], "x-amz-date") == corrected)
+        assert(value(seen[2], "x-amz-date") == corrected)
+        for r in seen {
+            assert(signature_holds(r))
+        }
+    }
+    // A server that still refuses the corrected time gets no third request.
+    let seen = scripted(
+        tasks,
+        DAY_START,
+        [skewed("2013-05-24T06:00:00Z"), skewed("2013-05-24T12:00:00Z")],
+        scoped fn(mut client: s3.Client, clock: Clock) waits {
+            let Error(Fatal(Status(403, _))) = s3.erase(mut client, "k", 5000000000) else {
+                fail("a refused erase was not reported")
+            }
+        },
+    )
+    assert(list.len(seen) == 2)
+    Ok(())
+}
+
+@test
+fn requests_after_midnight_use_the_new_day(tasks: Tasks) -> Result[(), ()] waits {
+    // The PUT leaves 5 ms before midnight and its reply is lost 1 s later. Only
+    // the HEAD after midnight can tell that it was stored.
+    let seen = scripted(
+        tasks,
+        DAY_START + 86399995,
+        [Lose(1000000000), stored("{id}")],
+        scoped fn(mut client: s3.Client, clock: Clock) waits {
+            let (put, _) = s3.store_no_clobber(mut client, "k", b"x", 5000000000)
+            let Ok(Created(_)) = put else {
+                fail("the stored object was not found after midnight")
+            }
+        },
+    )
+    assert(lines(seen) == ["PUT /bucket/k", "HEAD /bucket/k"])
+    assert(value(seen[0], "x-amz-date") == "20130524T235959Z")
+    assert(value(seen[1], "x-amz-date") == "20130525T000000Z")
+    assert(signature_holds(seen[0]) && signature_holds(seen[1]))
+    Ok(())
+}
+
+type Ending: key = Stored | Existed | Unsure | Refused
+
+fn ending(outcome: Result[s3.Created, s3.Error]) -> Ending {
+    match outcome {
+        Ok(Created(_)) => Stored,
+        Ok(Exists) => Existed,
+        Error(Uncertain(_)) => Unsure,
+        Error(_) => Refused,
+    }
+}
+
+const COMPLETED: String =
+    "<CompleteMultipartUploadResult><Key>k</Key><ETag>&quot;whole&quot;</ETag></CompleteMultipartUploadResult>"
+
+// A completion whose reply was lost. The object at the key says whether this
+// upload was stored; success needs this upload's put-id or a fresh confirmation.
+@test
+fn lost_completion_reports_only_what_the_server_confirmed(tasks: Tasks) -> Result[(), ()] waits {
+    let other = "00112233445566778899aabbccddeeff"
+    let missing = Answer(0, reply("404 Not Found", "", ""))
+    let cases: List[
+        (String, s3.Mode, List[Act], Ending),
+    ] = [
+        ("own object", Overwrite, [stored("{id}")], Stored),
+        (
+            "older object, then completed",
+            Overwrite,
+            [stored(other), Answer(0, reply("200 OK", "", COMPLETED))],
+            Stored,
+        ),
+        (
+            "older object, upload gone",
+            Overwrite,
+            [
+                stored(other),
+                code("404 Not Found", "NoSuchUpload"),
+                stored(other),
+                code("404 Not Found", "NoSuchUpload"),
+                stored(other),
+                code("404 Not Found", "NoSuchUpload"),
+                stored(other),
+                code("404 Not Found", "NoSuchUpload"),
+                stored(other),
+            ],
+            Unsure,
+        ),
+        (
+            "no object, then refused",
+            Overwrite,
+            [clone(missing), code("403 Forbidden", "AccessDenied")],
+            Unsure,
+        ),
+        ("another writer's object", NoClobber, [stored(other)], Existed),
+        (
+            "no object, then refused",
+            NoClobber,
+            [clone(missing), code("403 Forbidden", "AccessDenied")],
+            Unsure,
+        ),
+    ]
+    for (name, mode, after, expected) in cases {
+        let mut acts: List[Act] = list.new()
+        list.push(mut acts, Answer(0, reply("200 OK", "", "<R><UploadId>u&amp;1/+</UploadId></R>")))
+        list.push(mut acts, Answer(0, reply("200 OK", "ETag: \"p1\"\r\n", "")))
+        list.push(mut acts, Lose(0))
+        for act in after {
+            list.push(mut acts, clone(act))
+        }
+        let sent = list.len(acts)
+        let seen = scripted(
+            tasks,
+            DAY_START,
+            take acts,
+            scoped fn(mut client: s3.Client, clock: Clock) waits {
+                let mut upload = result.unwrap(s3.upload(mut client, "k", mode, 5000000000))
+                let (stored_part, _) = s3.parts(mut client, mut upload, [b"part"], 5000000000)
+                result.unwrap(take stored_part)
+                let got = ending(s3.complete(mut client, take upload, 5000000000))
+                if got != expected {
+                    fail(name)
+                }
+            },
+        )
+        if list.len(seen) != sent {
+            fail("\(name): \(list.len(seen)) requests")
+        }
+        assert(seen[1].line == "PUT /bucket/k?partNumber=1&uploadId=u%261%2F%2B")
+        assert(seen[2].line == "POST /bucket/k?uploadId=u%261%2F%2B")
+        for r in seen {
+            assert(signature_holds(r))
+        }
+    }
+    // The same rule for a conditional PUT whose first attempt may have landed.
+    let _ = scripted(
+        tasks,
+        DAY_START,
+        [Lose(0), clone(missing), code("403 Forbidden", "AccessDenied")],
+        scoped fn(mut client: s3.Client, clock: Clock) waits {
+            let (put, _) = s3.store_no_clobber(mut client, "k", b"x", 5000000000)
+            assert(ending(put) == Unsure)
+        },
+    )
+    Ok(())
+}
+
+// The completion must list the parts the server confirmed, after a part failed
+// and was sent again.
+@test
+fn completion_lists_only_confirmed_parts(tasks: Tasks) -> Result[(), ()] waits {
+    let seen = scripted(
+        tasks,
+        DAY_START,
+        [
+            Answer(0, reply("200 OK", "", "<R><UploadId>u</UploadId></R>")),
+            Answer(0, reply("200 OK", "ETag: \"one\"\r\n", "")),
+            code("400 Bad Request", "BadDigest"),
+            Answer(0, reply("200 OK", "", "")),
+            Answer(0, reply("200 OK", "ETag: \"two\"\r\n", "")),
+            Answer(0, reply("200 OK", "", COMPLETED)),
+        ],
+        scoped fn(mut client: s3.Client, clock: Clock) waits {
+            let mut upload = result.unwrap(s3.upload(mut client, "k", Overwrite, 5000000000))
+            let (first, _) = s3.parts(mut client, mut upload, [b"first"], 5000000000)
+            result.unwrap(take first)
+            for _ in 0u64 .. 2 {
+                let (
+                    Error(Fatal(_)),
+                    bodies,
+                ) = s3.parts(mut client, mut upload, [b"second"], 5000000000) else {
+                    fail("an unconfirmed part counted as stored")
+                }
+                assert(bodies == [b"second"])
+            }
+            let (second, _) = s3.parts(mut client, mut upload, [b"second"], 5000000000)
+            result.unwrap(take second)
+            let Ok(Created(meta)) = s3.complete(mut client, take upload, 5000000000) else {
+                fail("the completion failed")
+            }
+            assert(meta.size == 11)
+        },
+    )
+    assert(
+        lines(seen)
+            == [
+                "POST /bucket/k?uploads=",
+                "PUT /bucket/k?partNumber=1&uploadId=u",
+                "PUT /bucket/k?partNumber=2&uploadId=u",
+                "PUT /bucket/k?partNumber=2&uploadId=u",
+                "PUT /bucket/k?partNumber=2&uploadId=u",
+                "POST /bucket/k?uploadId=u",
+            ],
+    )
+    assert(
+        seen[5].body
+            == b"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"one\"</ETag></Part><Part><PartNumber>2</PartNumber><ETag>\"two\"</ETag></Part></CompleteMultipartUpload>",
+    )
+    Ok(())
+}
+
+// Each reply must fail the call without another request. A redirect names
+// another place that did nothing yet; a missing bucket holds nothing to delete.
+@test
+fn refusals_are_never_successes(tasks: Tasks) -> Result[(), ()] waits {
+    let away = "Location: http://elsewhere.test/k\r\n"
+    let moved = reply(
+        "301 Moved Permanently",
+        away,
+        "<Error><Code>PermanentRedirect</Code><Endpoint>elsewhere.test</Endpoint></Error>",
+    )
+    let sent_on = reply(
+        "307 Temporary Redirect",
+        away,
+        "<Error><Code>TemporaryRedirect</Code></Error>",
+    )
+    for (status, text) in [(301u16, moved), (307u16, sent_on)] {
+        let seen = scripted(
+            tasks,
+            DAY_START,
+            [
+                Answer(0, clone(text)),
+                Answer(0, clone(text)),
+                Answer(0, clone(text)),
+                Answer(0, clone(text)),
+            ],
+            scoped fn(mut client: s3.Client, clock: Clock) waits {
+                let (put, _) = s3.store(mut client, "k", b"x", 5000000000)
+                let (got, data) = s3.fetch(mut client, "k", list.with_capacity(256), 5000000000)
+                assert(list.len(data) == 0)
+                let (created, _) = s3.store_no_clobber(mut client, "k", b"x", 5000000000)
+                let erased = s3.erase(mut client, "k", 5000000000)
+                match (take put, take got, take created, take erased) {
+                    (
+                        Error(Fatal(Status(a, _))),
+                        Error(Fatal(Status(b, _))),
+                        Error(Fatal(Status(c, _))),
+                        Error(Fatal(Status(d, _))),
+                    ) => assert(a == status && b == status && c == status && d == status),
+                    _ => fail("a redirect was not reported"),
+                }
+            },
+        )
+        assert(list.len(seen) == 4)
+    }
+    let gone = "404 Not Found"
+    let seen = scripted(
+        tasks,
+        DAY_START,
+        [
+            code(gone, "NoSuchBucket"),
+            code(gone, "NoSuchBucket"),
+            code(gone, "NoSuchKey"),
+            code(gone, "NoSuchUpload"),
+            Answer(0, reply("200 OK", "", "<R><UploadId></UploadId></R>")),
+            Answer(0, reply("200 OK", "", "<R><UploadId>u</UploadId>")),
+        ],
+        scoped fn(mut client: s3.Client, clock: Clock) waits {
+            let Error(Fatal(Status(404, _))) = s3.erase(mut client, "k", 5000000000) else {
+                fail("erased from a missing bucket")
+            }
+            let Error(
+                Fatal(Status(404, _)),
+            ) = s3.abort_multipart_upload(mut client, "k", "u", 5000000000) else {
+                fail("aborted in a missing bucket")
+            }
+            result.unwrap(s3.erase(mut client, "k", 5000000000))
+            result.unwrap(s3.abort_multipart_upload(mut client, "k", "u", 5000000000))
+            let Error(Fatal(Malformed)) = s3.upload(mut client, "k", Overwrite, 5000000000) else {
+                fail("started an upload without an id")
+            }
+        },
+    )
+    assert(list.len(seen) == 5)
+    Ok(())
+}
+
+@test
+fn slow_reads_end_whole_or_at_the_deadline(tasks: Tasks) -> Result[(), ()] waits {
+    let seen = scripted(
+        tasks,
+        DAY_START,
+        [
+            Drip(1000000, reply("200 OK", "ETag: \"e\"\r\n", "slowly")),
+            Hang("HTTP/1.1 200 OK\r\nETag: \"e\"\r\nContent-Length: 6\r\n\r\nslo"),
+        ],
+        scoped fn(mut client: s3.Client, clock: Clock) waits {
+            let (whole, data) = s3.fetch(mut client, "k", list.with_capacity(8), 5000000000)
+            assert(result.unwrap(take whole).size == 6 && data == b"slowly")
+            let deadline = host.mono_ns(clock) + 3000000000
+            let (cut, _) = s3.fetch(mut client, "k", list.with_capacity(8), deadline)
+            let Error(Retriable(Deadline)) = cut else {
+                fail("a stalled body did not end at its deadline")
+            }
+            assert(host.mono_ns(clock) == deadline)
+        },
+    )
+    assert(list.len(seen) == 2)
+    Ok(())
+}

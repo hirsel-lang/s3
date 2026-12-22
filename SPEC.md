@@ -219,18 +219,18 @@ the reply's S3 error code when that is 1 to 64 ASCII letters and digits, as
 | HTTP 500, 502 or 504, or XML `InternalError` | Retry or resolve as above. |
 | HTTP 429, or HTTP 503 / XML `SlowDown` | Use throttle backoff for idempotent operations. Resolve conditional PUT and complete by HEAD. |
 | HTTP 400 `RequestTimeout` | Retry. |
-| HTTP 400 `RequestTimeTooSkewed` | Correct the signing time and retry once. |
-| HTTP 403 `ExpiredToken` | Refresh and validate new credentials, then retry once. If refresh fails, return the server status as `Fatal`. |
+| HTTP 403 `RequestTimeTooSkewed` | Correct the signing time from the reply's `ServerTime` and retry once. Later requests on that lane keep the correction. |
+| HTTP 400 or 403 `ExpiredToken` | Refresh and validate new credentials, then retry once. If refresh fails, return the server status as `Fatal`. |
 | HTTP 304 or 412 on a no-clobber request | Return `Exists`. Use HEAD when an earlier attempt was uncertain. |
 | HTTP 409 on a pinned range | Retry with the original condition. |
 | HTTP 412 on a pinned read | Return `Precondition` immediately. |
-| HTTP 404 | Return `NotFound`. Erase and abort succeed. |
+| HTTP 404 | Return `NotFound`. Erase and abort succeed, except for `NoSuchBucket`, which is `Fatal`. |
 | Other 4xx | Return `Fatal`. |
 | HTTP 200 with an S3 XML error body, except GET object data | Classify by its error code. |
 | GET interrupted after bytes arrive | Resume at the first unread byte with `Range` and the original strong ETag in `If-Match`. Without a strong tag, stop and return the error. |
 
-`store_if` retries before request delivery, on HTTP 409 and on HTTP 400
-`RequestTimeout`. HTTP 412 returns `Mismatch`. A lost reply after delivery
+`store_if` retries before request delivery, on HTTP 409, on HTTP 400
+`RequestTimeout`, and after the skew and expired-token replies above. HTTP 412 returns `Mismatch`. A lost reply after delivery
 may have started, HTTP 429 and HTTP 5xx return `Uncertain` for the caller to
 resolve. `Match` requires a strong ETag.
 
@@ -238,6 +238,10 @@ Plain PUT, no-clobber PUT and multipart initiation send the operation's 128-bit 
 as `x-amz-meta-hirsel-put-id`. When resolving a write, HEAD returns
 `Created` for the same put-id and `Exists` for a different or missing
 put-id on the identified object. A missing object permits another attempt.
+An `Overwrite` completion never returns `Exists`: with a different put-id at
+the key it is sent again. After a lost reply or an unresolved
+completion, an error from a later attempt returns `Uncertain`. An answered 5xx
+followed by a HEAD that finds no object is settled as not stored.
 
 On plain HTTP, a connection reset while sending a conditional PUT's fixed
 body leaves the message incomplete. The client retries it as a request that
