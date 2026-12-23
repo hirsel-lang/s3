@@ -2847,7 +2847,7 @@ fn retry_job(
     let op = job.op
     let mut attempt = 0u64
     while attempt < job.attempts_max && host.mono_ns(lane.clock) < job.deadline {
-        // A lane never retries after its link ended (A1 §2, fencing).
+        // A lane never retries after its link ended.
         if attempt != 0 && !relay_live(job.relay) {
             return Error(Retriable(Cancelled))
         }

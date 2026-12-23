@@ -1977,10 +1977,9 @@ fn finish_with_client(take input: OpenFinish) -> u64 waits {
     report.writes
 }
 
-// S3-11: the bucket does not own its clients, so `finish` with a client still
-// open fails at once with its named refusal; it used to wait forever on the
-// server and clock that client keeps alive. Dropping the client first ends
-// the bucket as before.
+// The bucket does not own its clients, so `finish` with a client still open
+// fails at once with its named refusal instead of waiting on the server and
+// clock that client keeps alive. Dropping the client first ends the bucket.
 @test
 fn bucket_finish_refuses_open_client(clock: Clock, tasks: Tasks) -> Result[(), ()] waits {
     let open = task.spawn(
@@ -2021,7 +2020,7 @@ fn timed_s3_put(take w: HeldWire) -> (Option[u16], u64) waits {
     (status, host.mono_ns(w.wire.time))
 }
 
-// S13-F1: a stalled peer must not freeze other clients or spare connections.
+// A stalled peer must not freeze other clients or spare connections.
 // Primary client A draws Stall(100000); healthy client B on spare completes at t = 10 < 100000.
 @test
 fn stall_does_not_block_healthy_client(tasks: Tasks) -> Result[(), ()] waits {
@@ -2398,7 +2397,7 @@ fn xml_response(body: String) -> (String, String) {
     (take fields, string.from(body))
 }
 
-// S12-F2 law: end-to-end streaming ListObjectsV2 and GetBucketLocation over a
+// End-to-end streaming ListObjectsV2 and GetBucketLocation over a
 // fragmented network handle attributes, self-closing tags, and namespace
 // prefixes while classifying embedded errors and rejecting truncated XML.
 @test
@@ -2483,7 +2482,7 @@ fn loopback_location_server(take job: (Listener, sim.Loopback, Clock)) waits {
     let _ = sim.serve_loopback(mut serving, take bucket, clock)
 }
 
-// S12-F2 law: sim.hirsel sends the real AWS self-closing LocationConstraint
+// sim.hirsel sends the real AWS self-closing LocationConstraint
 // for us-east-1 (bucket_location == "") and a paired element for other regions.
 @test
 fn sim_bucket_location_us_east_1_and_non_default(tasks: Tasks) -> Result[(), ()] waits {
@@ -2793,9 +2792,8 @@ fn finish_after_server_failed(take input: OpenFinish) -> u64 waits {
     bucket.finish(take b).writes
 }
 
-// S3-11: `finish` on a bucket whose server failed fails with the server's own
-// cause; it used to fail with `Bounds` from asking a failed server whether a
-// client was open.
+// `finish` on a bucket whose server failed fails with the server's own cause,
+// not with `Bounds` from asking a failed server whether a client was open.
 @test
 fn bucket_finish_reports_a_failed_server(clock: Clock, tasks: Tasks) -> Result[(), ()] waits {
     let down = task.spawn(
@@ -3547,7 +3545,6 @@ fn serving_overflow_waits_for_an_idle_bulk_lane(tasks: Tasks) -> Result[(), ()] 
     Ok(())
 }
 
-// ---------------------------------------------------------------------------------------
 // One-way TCP black hole (std.sim.net.black_hole) on s3's idle HTTP connection pool per lane:
 // verifies deadline enforcement after local write acceptance, uncertain reporting without
 // silent retry corruption on mutating writes, eviction of the stalled lane connection so a

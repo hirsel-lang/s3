@@ -1,4 +1,4 @@
-// The lane pool and its links (A1 S1b). A pool grants the lanes of a started
+// The lane pool and its links. A pool grants the lanes of a started
 // client to links, one request at a time. A relayed client in another unit
 // sends each request over its link and keeps every body on its side: a lane
 // pulls a body in chunks and hands back what it reads in chunks.
@@ -227,7 +227,7 @@ pub fn link_ops(ops: List[Operation]) -> LinkOps {
 }
 
 // A write that no fence guards keeps its deadline from submission and is
-// refused unsent when no lane frees by then (A1 §2, the wait rule).
+// refused unsent when no lane frees by then.
 fn unfenced(op: Operation) -> bool noalloc {
     op == S3Put || op == S3Erase || op == S3EraseVersion || op == S3Complete || op == S3Abort
 }
@@ -307,8 +307,6 @@ fn key_bytes(key: Key) -> Bytes {
     let _ = bytebuf.append_inline(mut out, key.octets, 0, key.len)
     take out
 }
-
-// ---- Framing on a socket ----
 
 // A record is a header of two little-endian u32s, the codec body's length and
 // the length of the raw bytes after it, then the body, then the raw bytes.
@@ -424,8 +422,6 @@ fn skip_raw(mut s: Stream, n: u64) -> bool waits {
     }
     true
 }
-
-// ---- The pool's unit ----
 
 type Grant: send = Lane(u64) | Refused | Ended
 
@@ -1639,8 +1635,6 @@ fn link_job(s: LinkServer, take request: LinkRequest, now: u64) -> Result[Job, E
         range_wake: None,
     ))
 }
-
-// ---- The relayed client's unit ----
 
 fn relay_parts() -> Option[u64] noalloc {
     let pieces = [

@@ -378,7 +378,7 @@ fn refusal(mut out: String, what: String, i: u64) {
     string.push(mut out, "; ")
 }
 
-// A1 §2 (amended 30469): a link reaches a key only through a grant whose root
+// A link reaches a key only through a grant whose root
 // holds it and whose set has the operation, whatever its relayed unit sends.
 // The calls are crafted on the link itself: every link operation on a key
 // under the Place prefix, the stream root and a third root; 1.2.0's hostile
@@ -736,7 +736,7 @@ fn as_body(text: String) -> Bytes {
     string.into_bytes(string.from(text))
 }
 
-// A1 §2 (amended 30469), pin and reserve, on a pool of two lanes with one in
+// Pin and reserve, on a pool of two lanes with one in
 // reserve. Link A pins the one ordinary lane. Link B's pin and its PUT, whose
 // deadline falls inside A's term, answer `Retriable(Lanes)` and the bucket
 // records nothing from B; urgent link C is served on the reserve meanwhile;

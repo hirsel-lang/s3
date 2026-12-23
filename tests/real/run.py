@@ -92,8 +92,6 @@ class Interop:
         self.containers = []
         self.front = None
 
-    # Fixtures ---------------------------------------------------------------
-
     def data(self):
         rng = random.Random(4447)
         self.files = {
@@ -125,8 +123,6 @@ class Interop:
            d / "ca.key", "-CAcreateserial", "-out", d / "leaf.pem", "-days", "2",
            "-extfile", d / "leaf.ext")
         shutil.copy(d / "ca.pem", self.work / "in" / "ca.pem")
-
-    # Servers ----------------------------------------------------------------
 
     def run_container(self, role, image, *args, mounts=()):
         name = CONTAINER + role
@@ -202,8 +198,6 @@ api_bind_addr = "127.0.0.1:13903"
             "name": "s3", "listen": f"127.0.0.1:{PROXY_PORT}",
             "upstream": f"127.0.0.1:{SERVER_PORT[self.server]}", "enabled": True})
 
-    # Consumer ---------------------------------------------------------------
-
     def build(self):
         digest = hashlib.sha256((self.work / "in" / "ca.pem").read_bytes()).hexdigest()
         net = (f"Net=Resolve {NAME};Connect 127.0.0.1/32 {FRONT_PORT}-{FRONT_PORT};"
@@ -271,8 +265,6 @@ api_bind_addr = "127.0.0.1:13903"
             requests = self.stop_front()
         return report, requests
 
-    # Oracle -----------------------------------------------------------------
-
     def fail(self, case, message):
         print(f"FAIL {self.server} {case}: {message}", flush=True)
         self.failures.append(f"{case}: {message}")
@@ -312,8 +304,6 @@ api_bind_addr = "127.0.0.1:13903"
         text = report.get(step, "missing")
         word, _, rest = text.partition(" ")
         return word, rest
-
-    # Cases ------------------------------------------------------------------
 
     def upload(self):
         report, _ = self.case("upload")
@@ -487,8 +477,6 @@ api_bind_addr = "127.0.0.1:13903"
         else:
             self.check("truncated-complete", word in ("fatal", "uncertain", "retriable"),
                        f"truncated complete outcome {word} {rest}")
-
-    # Driver -----------------------------------------------------------------
 
     def run(self):
         try:

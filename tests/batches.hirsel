@@ -685,7 +685,7 @@ fn decode_xml_appends_and_keeps_entry_on_failure_holds() -> bool {
     out == "p&a&bA" && failed == "p&"
 }
 
-// S12-F2 law: GetBucketLocation accepts AWS us-east-1 self-closing form,
+// GetBucketLocation accepts AWS us-east-1 self-closing form,
 // empty paired form, non-empty paired form, attributes, and namespace prefixes,
 // while rejecting malformed/truncated XML and bad entities.
 @test
@@ -799,7 +799,7 @@ fn location_setting_aws_forms_and_malformed_holds() -> bool {
     true
 }
 
-// S12-F2 law: xml_field, parse_listing_fields, and multipart_entry handle
+// xml_field, parse_listing_fields, and multipart_entry handle
 // attributes, self-closing empty tags, and namespace prefixes while rejecting
 // malformed or truncated XML.
 @test
