@@ -3151,7 +3151,7 @@ fn lane_loop(take setup: LaneStart) waits {
                     entries: take entries,
                 ))
                 if let Some(tx) = answer {
-                    finish_isolated(tx, take finished, take wake)
+                    finish_isolated(tx, take finished, wake)
                 } else if let Error(_) = channel.send(lane.output.tx, take finished) {
                     break
                 }
@@ -4444,7 +4444,7 @@ fn admit_class(
             Some(shared) => Some(channel.sender(shared)),
             None => None,
         }
-        match try_lanes(lanes, reserve, turn, list.new(), take tx, take job) {
+        match try_lanes(lanes, reserve, turn, list.new(), tx, take job) {
             Error((take returned, Retriable(Lanes))) => {
                 job = take returned
                 host.sleep_until(clock, order.min(deadline, int.saturating_add(now, 1000000)))

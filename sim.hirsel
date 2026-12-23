@@ -1247,7 +1247,7 @@ fn dispatch(
             )
             sim_wire.xml_text(mut xml, rules.aws_region)
             string.push(mut xml, "</LocationConstraint>")
-            return reply(200, take xml)
+            return reply(200, xml)
         }
         if map.contains(req.target.query, "versioning") {
             return inspection(rules, true)

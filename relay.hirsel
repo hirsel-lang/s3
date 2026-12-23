@@ -1241,7 +1241,7 @@ fn serve_call(mut s: LinkServer, mut w: ServerWire, take request: LinkRequest) -
     ) = admit_lane(s.lanes[lane], Some(take events_tx), take job, s.clock) {
         in_flight.events = None
         let _ = take in_flight
-        return reply_done(mut w, Failed(link_failure(take why)))
+        return reply_done(mut w, Failed(link_failure(why)))
     }
     // The lane's attempt ends before its lane is free, even when the link is gone.
     let mut reachable = true
@@ -1790,7 +1790,7 @@ fn relay_loop(take setup: RelayLane) waits {
                     entries: take entries,
                 ))
                 if let Some(tx) = answer {
-                    finish_isolated(tx, take finished, take wake)
+                    finish_isolated(tx, take finished, wake)
                 } else if let Error(_) = channel.send(output.tx, take finished) {
                     break
                 }
