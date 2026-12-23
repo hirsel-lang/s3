@@ -736,6 +736,135 @@ fn as_body(text: String) -> Bytes {
     string.into_bytes(string.from(text))
 }
 
+type SlowRead {
+    data: Bytes,
+    outcome: Option[LinkOutcome]
+}
+
+// Fetches `path` by hand over a link, waiting 1 ms before it takes each reply,
+// and stops after `limit` replies or the outcome.
+fn slow_fetch(
+    clock: Clock,
+    calls: core.Client[LinkCall],
+    inbox: Inbox[LinkReply],
+    path: String,
+    wait_ns: u64,
+    limit: u64,
+) -> SlowRead waits {
+    let mut request = crafted(S3Fetch, path, "", false)
+    request.wait_ns = wait_ns
+    request.hi = MAX_U64
+    request.room = 65536
+    request.tag = wire_request.empty_tag()
+    let mut read = SlowRead(data: list.new(), outcome: None)
+    if let Error(_) = conn.send(calls, Call(take request)) {
+        return take read
+    }
+    for _ in 0 .. limit {
+        host.sleep_until(clock, after_ms(clock, 1))
+        match conn.receive(inbox) {
+            Ok(Data(take chunk)) => list.append(mut read.data, take chunk),
+            Ok(Done(take outcome)) => {
+                read.outcome = Some(take outcome)
+                break
+            },
+            _ => break,
+        }
+    }
+    take read
+}
+
+fn whole(read: SlowRead, body: Bytes) -> bool noalloc {
+    match read.outcome {
+        Some(Stored(_)) => read.data == body,
+        _ => false,
+    }
+}
+
+// A link reader slower than the bucket gets every byte and the outcome. One
+// that misses its deadline, is ended, goes away or is still unread when the
+// pool finishes leaves the pool's only lane free. Red when the outcome of a
+// read can be lost behind its unread chunks.
+@test
+fn slow_link_reader_gets_the_whole_reply(tasks: Tasks) -> Result[(), String] waits {
+    let mut f = pooled(tasks, None, 1, 0, 2, Clean)
+    let control = pool_control(f.pool)
+    let mut problems = string.new()
+    let mut body: Bytes = list.with_capacity(40000)
+    for i in 0u64 .. 40000 {
+        list.push(mut body, int.truncate(i * i / 251))
+    }
+    let (_, writer) = relayed_on(mut f, slot_terms(0), 41)
+    let mut w = take writer
+    let (stored, _) = store(mut w, "long", clone(body), after_ms(f.clock, 1000))
+    if let Error(_) = stored {
+        refusal(mut problems, "the object was not stored: ", 0)
+    }
+    let _ = take w
+    let second = 1000000000u64
+    // Case 0 reads to the end, 1 misses its deadline, 2 is ended with both
+    // ends held, 3 goes away; each is followed by whole reads on a new link.
+    for case in 0u64 .. 4 {
+        let (id, calls, inbox) = local_link(mut f, slot_terms(0))
+        if case == 1 {
+            let late = slow_fetch(f.clock, calls, inbox, "/place/long", 3000000, 100)
+            match late.outcome {
+                Some(Failed(_)) => {},
+                _ => refusal(mut problems, "a late read did not end as failed: ", case),
+            }
+        }
+        if case >= 2 {
+            let part = slow_fetch(f.clock, calls, inbox, "/place/long", second, 1)
+            if list.len(part.data) == 0 || option.is_some(part.outcome) {
+                refusal(mut problems, "the read ended before it was abandoned: ", case)
+            }
+        }
+        if case == 2 {
+            if !end_link(control, id) {
+                refusal(mut problems, "the admission inbox was full: ", case)
+            }
+            let mut open = true
+            for _ in 0u64 .. 1000 {
+                open = link_open(mut f.pool, id)
+                if !open {
+                    break
+                }
+                host.sleep_until(f.clock, after_ms(f.clock, 1))
+            }
+            if open {
+                refusal(mut problems, "an ended link stayed open: ", case)
+            }
+        }
+        if case < 2 {
+            for _ in 0u64 .. 2 {
+                let read = slow_fetch(f.clock, calls, inbox, "/place/long", second, 100)
+                if !whole(read, body) {
+                    refusal(mut problems, "a slow reader lost part of the reply: ", case)
+                }
+            }
+        }
+        let _ = take calls
+        let _ = take inbox
+        let (_, next_calls, next_inbox) = local_link(mut f, slot_terms(0))
+        let read = slow_fetch(f.clock, next_calls, next_inbox, "/place/long", second, 100)
+        if !whole(read, body) {
+            refusal(mut problems, "the lane did not serve the next link: ", case)
+        }
+        let _ = take next_calls
+        let _ = take next_inbox
+        host.sleep_until(f.clock, after_ms(f.clock, 1))
+    }
+    let (_, calls, inbox) = local_link(mut f, slot_terms(0))
+    let _ = slow_fetch(f.clock, calls, inbox, "/place/long", second, 1)
+    let _ = ended_report(take f)
+    let _ = take calls
+    let _ = take inbox
+    if string.byte_len(problems) != 0 {
+        return Error(take problems)
+    }
+    Ok(())
+}
+
 // Pin and reserve, on a pool of two lanes with one in
 // reserve. Link A pins the one ordinary lane. Link B's pin and its PUT, whose
 // deadline falls inside A's term, answer `Retriable(Lanes)` and the bucket

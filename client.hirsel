@@ -3136,6 +3136,7 @@ fn lane_loop(take setup: LaneStart) waits {
                     path: take path,
                     data: take data,
                     entries: take entries,
+                    relay: take relay,
                     range_wake: take wake,
                     ..,
                 ) = take job
@@ -3151,7 +3152,13 @@ fn lane_loop(take setup: LaneStart) waits {
                     entries: take entries,
                 ))
                 if let Some(tx) = answer {
-                    finish_isolated(tx, take finished, wake)
+                    if let Some(_) = relay {
+                        // Unread body chunks may fill the channel. The link
+                        // server reads on until this arrives.
+                        let _ = channel.send(tx, take finished)
+                    } else {
+                        finish_isolated(tx, take finished, wake)
+                    }
                 } else if let Error(_) = channel.send(lane.output.tx, take finished) {
                     break
                 }

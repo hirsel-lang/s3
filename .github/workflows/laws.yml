@@ -113,11 +113,12 @@ jobs:
         hirsel.ai/s3@2/s3/relayed_link_reaches_only_its_root
         hirsel.ai/s3@2/s3/relayed_stream_admits_its_reservation
         hirsel.ai/s3@2/s3/s3_requires_public_web_receipt
+        hirsel.ai/s3@2/s3/slow_link_reader_gets_the_whole_reply
         hirsel.ai/s3@2/s3/start_admits_its_reservation
         hirsel.ai/s3@2/s3/xml10_character_references
         hirsel.ai/s3@2/s3/xml_field_and_parsers_handle_attributes_self_closing_and_namespaces
       floors: |-
-        {". --grant Clock --grant Tasks --grant 'Cred:credential=sealed:reservation kdf'":91}
+        {". --grant Clock --grant Tasks --grant 'Cred:credential=sealed:reservation kdf'":92}
       corpus: |-
         . --grant Clock --grant Tasks --exact hirsel.ai/s3@2/s3/aws_literal_object_paths
         . --grant Clock --grant Tasks --exact hirsel.ai/s3@2/s3/xml10_character_references
