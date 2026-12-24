@@ -100,6 +100,7 @@ jobs:
         hirsel.ai/s3@2/s3/decode_xml_appends_and_keeps_entry_on_failure
         hirsel.ai/s3@2/s3/dispatch_scratch_eight_lanes
         hirsel.ai/s3@2/s3/dispatch_scratch_one_lane
+        hirsel.ai/s3@2/s3/link_read_goes_on_after_a_cut_reply
         hirsel.ai/s3@2/s3/list_once_preserves_the_request_bound_over_a_link
         hirsel.ai/s3@2/s3/location_setting_aws_forms_and_malformed
         hirsel.ai/s3@2/s3/malformed_named_grants_are_refused
@@ -119,7 +120,7 @@ jobs:
         hirsel.ai/s3@2/s3/xml10_character_references
         hirsel.ai/s3@2/s3/xml_field_and_parsers_handle_attributes_self_closing_and_namespaces
       floors: |-
-        {". --grant Clock --grant Tasks --grant 'Cred:credential=sealed:reservation kdf'":93}
+        {". --grant Clock --grant Tasks --grant 'Cred:credential=sealed:reservation kdf'":94}
       corpus: |-
         . --grant Clock --grant Tasks --exact hirsel.ai/s3@2/s3/aws_literal_object_paths
         . --grant Clock --grant Tasks --exact hirsel.ai/s3@2/s3/xml10_character_references

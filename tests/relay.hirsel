@@ -66,6 +66,23 @@ fn pooled(
     links: u64,
     take fault: sim.Fault,
 ) -> Fixture waits {
+    let mut faults: List[sim.Fault] = list.with_capacity(64)
+    list.push(mut faults, take fault)
+    while list.len(faults) < 64 {
+        list.push(mut faults, Clean)
+    }
+    pooled_on(tasks, seed, lanes, reserve, links, take faults, None)
+}
+
+fn pooled_on(
+    tasks: Tasks,
+    seed: Option[String],
+    lanes: u64,
+    reserve: u64,
+    links: u64,
+    take faults: List[sim.Fault],
+    bandwidth: Option[sim.Bandwidth],
+) -> Fixture waits {
     let (world, clock) = std.sim.world.new(29, 0, 1369353600000)
     let driver = task.spawn(tasks, bytes 65536, take world, run_lanes_clock)
     let address = net.localhost(8080)
@@ -73,11 +90,6 @@ fn pooled(
     let mut ips: List[Ip] = list.with_capacity(1)
     list.push(mut ips, address.ip)
     std.sim.net.resolve_as(mut model, string.from("bucket.s3.test"), take ips)
-    let mut faults: List[sim.Fault] = list.with_capacity(64)
-    list.push(mut faults, take fault)
-    while list.len(faults) < 64 {
-        list.push(mut faults, Clean)
-    }
     let mut words: List[u64] = list.with_capacity(2)
     list.push(mut words, 29)
     list.push(mut words, 29)
@@ -93,7 +105,7 @@ fn pooled(
         network: take model,
         after_resolve: None,
         tail: None,
-        bandwidth: None,
+        bandwidth,
         credential: string.from("AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request"),
         signing_key: example_key(),
         faults: take faults,
@@ -779,6 +791,42 @@ fn whole(read: SlowRead, body: Bytes) -> bool noalloc {
         Some(Stored(_)) => read.data == body,
         _ => false,
     }
+}
+
+// Every connection drops 20,300 bytes into a reply, so the second attempt ends
+// with a shorter unsent rest than it began with. Red when that stops the lane.
+@test
+fn link_read_goes_on_after_a_cut_reply(tasks: Tasks) -> Result[(), String] waits {
+    let mut faults: List[sim.Fault] = list.with_capacity(1)
+    list.push(mut faults, CutResponse(20300))
+    let rate = sim.Bandwidth(per_conn_bytes_per_sec: 1000000, total_bytes_per_sec: 0)
+    let mut f = pooled_on(tasks, None, 1, 0, 2, take faults, Some(rate))
+    let mut problems = string.new()
+    let mut body: Bytes = list.with_capacity(40000)
+    for i in 0u64 .. 40000 {
+        list.push(mut body, int.truncate(i * i / 251))
+    }
+    let (_, writer) = relayed_on(mut f, slot_terms(0), 41)
+    let mut w = take writer
+    let (stored, _) = store(mut w, "long", clone(body), after_ms(f.clock, 1000))
+    if let Error(_) = stored {
+        refusal(mut problems, "the object was not stored: ", 0)
+    }
+    let _ = take w
+    let (_, calls, inbox) = local_link(mut f, slot_terms(0))
+    for nth in 0u64 .. 2 {
+        let read = slow_fetch(f.clock, calls, inbox, "/place/long", 1000000000, 100)
+        if !whole(read, body) {
+            refusal(mut problems, "a cut reply lost part of the read: ", nth)
+        }
+    }
+    let _ = take calls
+    let _ = take inbox
+    let _ = ended_report(take f)
+    if string.byte_len(problems) != 0 {
+        return Error(take problems)
+    }
+    Ok(())
 }
 
 // A link reader slower than the bucket gets every byte and the outcome. One

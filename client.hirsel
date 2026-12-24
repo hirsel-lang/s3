@@ -2425,6 +2425,9 @@ fn exchange_once(
         (0u64, MAX_U64)
     }
     let sent_size = body_length(job)
+    // A relayed read leaves the job a new, shorter buffer with each chunk it
+    // hands over, so the bytes read count both.
+    let had = list.len(job.data) + progress.relayed
     // The UTC day can change while a request waits for a connection or a reply.
     let timestamp = signing_ms(lane.clock, lane.skew)
     if let Error(_) = aws_sigv4.refresh(mut lane.auth.signer, timestamp) {
@@ -2480,7 +2483,7 @@ fn exchange_once(
     let throughput: u64 = match result {
         Received(_) if elapsed != 0 => {
             let n = if wire_request.payload_read(op) {
-                list.len(job.data) - sent_size
+                list.len(job.data) + progress.relayed - had
             } else if wire_request.uploads_body(op) {
                 sent_size
             } else {
