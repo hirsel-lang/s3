@@ -745,8 +745,12 @@ fn object_service_fixture(
         cut,
         take holds,
         max_body,
-        0,
+        lane_config(0),
     )
+}
+
+fn lane_config(lanes: u64) -> s3.LaneConfig noalloc {
+    s3.LaneConfig(requested_lanes: lanes, lane_bytes: 1048576)
 }
 
 fn object_service_lanes(
@@ -759,7 +763,7 @@ fn object_service_lanes(
     cut: Option[sim.Cut],
     take holds: List[sim.Hold],
     max_body: u64,
-    lanes: u64,
+    lanes: s3.LaneConfig,
 ) -> (s3.Client, Clock, sim.Endpoint, Task[sim.Report], Task[()]) waits {
     let key = signing_key()
     let verify = result.unwrap(secret.narrow(key, "verify"))
@@ -826,7 +830,7 @@ fn object_client(
     tasks: Tasks,
     time: Clock,
     seed: u64,
-    lanes: u64,
+    config: s3.LaneConfig,
 ) -> s3.Client waits {
     let secret_bytes = string.into_bytes(string.from("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"))
     let root = result.unwrap(secret.seal(take secret_bytes, "kdf"))
@@ -846,7 +850,7 @@ fn object_client(
         take credentials_set,
         time,
         provide.random(seed),
-        s3.LaneConfig(requested_lanes: lanes, lane_bytes: 1048576),
+        config,
         1000000000,
     ))
     take client
@@ -3245,12 +3249,32 @@ fn range_script(
     take holds: List[sim.Hold],
     tape: String,
 ) -> (s3.Client, Clock, sim.Endpoint, Task[sim.Report], Task[()]) waits {
+    range_service(tasks, lane_config(lanes), take holds, tape)
+}
+
+fn range_service(
+    tasks: Tasks,
+    config: s3.LaneConfig,
+    take holds: List[sim.Hold],
+    tape: String,
+) -> (s3.Client, Clock, sim.Endpoint, Task[sim.Report], Task[()]) waits {
     let address = net.localhost(8080)
     let mut network = std.sim.net.new(std.sim.net.defaults())
     let mut ips: List[Ip] = list.with_capacity(1)
     list.push(mut ips, address.ip)
     std.sim.net.resolve_as(mut network, string.from("bucket.s3.test"), take ips)
-    object_service_lanes(tasks, 7, tape, 412, address, take network, None, take holds, 65536, lanes)
+    object_service_lanes(
+        tasks,
+        7,
+        tape,
+        412,
+        address,
+        take network,
+        None,
+        take holds,
+        65536,
+        config,
+    )
 }
 
 fn get_range(key: String, deadline: u64) -> s3.GetRange {
@@ -4300,7 +4324,7 @@ fn revision_range_discards_in_flight_siblings(tasks: Tasks) -> Result[(), ()] wa
     )
     let (base, time, endpoint, server, driver) = range_script(tasks, 4, take holds, "000000000")
     let mut c = take base
-    let mut writer = object_client(endpoint, tasks, time, 9, 1)
+    let mut writer = object_client(endpoint, tasks, time, 9, lane_config(1))
     store_range_fixture(mut c, "data", b"abcdefgh")
     let meta = result.unwrap(s3.stat(s3.opener(c), "data", Latest, OBJECT_END))
     let pin = result.unwrap(s3.revision(meta))
@@ -4353,7 +4377,7 @@ fn revision_range_retry_and_resume_keep_the_opening_condition(
         }
         let (base, time, endpoint, server, driver) = range_script(tasks, 3, take holds, tape)
         let mut c = take base
-        let mut writer = object_client(endpoint, tasks, time, 9, 1)
+        let mut writer = object_client(endpoint, tasks, time, 9, lane_config(1))
         store_range_fixture(mut c, "data", b"abcdefgh")
         let meta = result.unwrap(s3.stat(s3.opener(c), "data", Latest, OBJECT_END))
         let pin = result.unwrap(s3.revision(meta))
@@ -4390,7 +4414,7 @@ fn revision_range_cancellation_deadline_and_slot_reuse(tasks: Tasks) -> Result[(
     )
     let (base, time, endpoint, server, driver) = range_script(tasks, 1, take holds, "0000000000")
     let mut c = take base
-    let mut writer = object_client(endpoint, tasks, time, 9, 1)
+    let mut writer = object_client(endpoint, tasks, time, 9, lane_config(1))
     store_range_fixture(mut c, "data", b"abcdefgh")
     let o = s3.opener(c)
     let before = result.unwrap(s3.stat(o, "data", Latest, OBJECT_END))
@@ -4510,4 +4534,133 @@ fn revision_range_batch_preserves_independent_latest_entries(tasks: Tasks) -> Re
         assert(seen.requests[4].if_match == "" && seen.requests[4].range == "bytes=1-2")
     }
     Ok(())
+}
+
+// Hands the request endpoint back when its call ends, a cancelled one included.
+resource type ReturnsRequests grant bytes 4096 {
+    client: List[s3.Client],
+    back: Sender[s3.Requests]
+} drop(old) {
+    if let Some(take client) = list.pop(mut old.client) {
+        let (take requests, _) = s3.split(take client)
+        let _ = channel.try_send(old.back, take requests)
+    }
+}
+
+fn returning(take requests: s3.Requests, take back: Sender[s3.Requests]) -> ReturnsRequests {
+    let mut client: List[s3.Client] = list.with_capacity(1)
+    list.push(mut client, s3.attach(take requests, None))
+    result.unwrap(ReturnsRequests(client: take client, back: take back))
+}
+
+const LATE_AT: u64 = 10200000
+
+const HELD_UNTIL: u64 = 15000000
+
+type LateCall: send {
+    requests: s3.Requests,
+    back: Sender[s3.Requests],
+    bulk: bool
+}
+
+fn late_call(take call: LateCall) waits {
+    let LateCall(requests: take requests, back: take back, bulk) = take call
+    let mut held = returning(take requests, take back)
+    if bulk {
+        let mut ranges: List[s3.GetRange] = list.with_capacity(2)
+        list.push(mut ranges, get_range("held", LATE_AT))
+        list.push(mut ranges, get_range("held", LATE_AT))
+        let _ = s3.fetch_ranges(mut held.client[0], take ranges, 2)
+    } else {
+        let _ = s3.fetch(mut held.client[0], "held", list.with_capacity(16), LATE_AT)
+    }
+}
+
+type OtherRead: send {
+    opener: s3.Opener,
+    time: Clock
+}
+
+fn other_read(take read: OtherRead) waits {
+    host.sleep_until(read.time, LATE_AT + 1)
+    let _ = s3.read_range_joined(read.opener, 3, get_range("held", 1000000000))
+}
+
+fn doomed_batch(take call: LateCall) waits {
+    let LateCall(requests: take requests, back: take back, ..) = take call
+    let mut held = returning(take requests, take back)
+    let mut key = string.with_capacity(12000)
+    for _ in 0u64 .. 12000 {
+        string.push_char(mut key, 'k')
+    }
+    let mut ranges: List[s3.GetRange] = list.with_capacity(2)
+    list.push(mut ranges, get_range(key, 1000000000))
+    list.push(mut ranges, get_range("held", 1000000000))
+    let _ = s3.fetch_ranges(mut held.client[0], take ranges, 2)
+}
+
+// Four lanes owe eight replies to cancelled calls: three on each serving lane
+// and one on each bulk lane. All arrive while a batch waits to submit, and the
+// first bulk lane then dies of the batch's long key, past its grant, while the
+// batch still waits for the second. The caller must learn of it.
+@test
+fn dead_lane_reaches_its_caller_past_late_replies(tasks: Tasks) -> Result[(), ()] waits {
+    let mut holds: List[sim.Hold] = list.with_capacity(1)
+    list.push(
+        mut holds,
+        sim.Hold(
+            method: "GET",
+            key: "held",
+            from: 1,
+            count: 16,
+            until: At(HELD_UNTIL),
+            then: Apply,
+        ),
+    )
+    let (
+        take base,
+        time,
+        _,
+        take server,
+        take driver,
+    ) = range_service(tasks, s3.LaneConfig(requested_lanes: 4, lane_bytes: 196608), take holds, "")
+    let mut client = take base
+    store_range_fixture(mut client, "held", b"H")
+    let other = task.spawn(
+        tasks,
+        bytes 1048576,
+        OtherRead(opener: s3.opener(client), time),
+        other_read,
+    )
+    let (back, returned): (Sender[s3.Requests], Receiver[s3.Requests]) = channel.new(1)
+    let (take first, take workers) = s3.split(take client)
+    let mut requests = take first
+    for i in 0u64 .. 7 {
+        let mut call = task.spawn(
+            tasks,
+            bytes 1048576,
+            LateCall(requests: take requests, back: channel.sender(back), bulk: i == 0),
+            late_call,
+        )
+        host.sleep_until(time, 10 * (i + 1))
+        task.cancel(mut call)
+        let _ = task.join(take call)
+        requests = result.unwrap(channel.receive(returned))
+    }
+    host.sleep_until(time, LATE_AT - 200000)
+    let mut doomed = task.spawn(
+        tasks,
+        bytes 1048576,
+        LateCall(requests: take requests, back: channel.sender(back), bulk: true),
+        doomed_batch,
+    )
+    let told = result.is_ok(channel.receive_until(returned, At(time, 2000000000)))
+    task.cancel(mut doomed)
+    let failed = result.is_err(task.join(take doomed))
+    result.unwrap(task.join(take other))
+    let _ = take workers
+    let _ = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    assert(failed)
+    laws_support.holds(told)
 }

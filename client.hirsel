@@ -1904,6 +1904,12 @@ type LaneEvent: send =
     | Chunk(Bytes)
     | Again(Sender[bool])
 
+// The most replies and notices one lane can leave in the shared channel. A call
+// empties the channel before it submits, so a lane then owes the job it holds
+// and the two its inbox holds, the call's own job, and its failure notice. With
+// this room for every lane the notice below never finds the channel full.
+const LANE_EVENTS: u64 = 5
+
 resource type LaneOutput: send {
     lane: u64,
     tx: Sender[LaneEvent]
@@ -2243,7 +2249,6 @@ type Lane: send {
     refresh: Option[Receiver[cred.Credentials]],
     pool: Sender[PoolMessage],
     lease: Receiver[PoolReply],
-    input: Receiver[LaneMessage],
     wake: Sender[LaneMessage],
     output: LaneOutput,
     held: Option[Held],
@@ -2254,7 +2259,10 @@ type Lane: send {
     jitter: Bytes,
     skew: i64,
     counts: LaneCounts,
-    report: Latest[LaneCounts]
+    report: Latest[LaneCounts],
+    // Fields are cleaned last to first. The inbox closes before `output` sends
+    // its notice, so no job enters a lane whose notice is already out.
+    input: Receiver[LaneMessage]
 }
 
 pkg fn connect_to(
@@ -3056,11 +3064,11 @@ type LaneStart: send {
     refresh: Option[Receiver[cred.Credentials]],
     pool: Sender[PoolMessage],
     lease: Receiver[PoolReply],
-    input: Receiver[LaneMessage],
     in_use: Option[Receiver[()]],
     wake: Sender[LaneMessage],
     output: LaneOutput,
-    report: Latest[LaneCounts]
+    report: Latest[LaneCounts],
+    input: Receiver[LaneMessage]
 }
 
 fn lane_loop(take setup: LaneStart) waits {
@@ -3078,11 +3086,11 @@ fn lane_loop(take setup: LaneStart) waits {
         refresh: take refresh,
         pool: take pool,
         lease: take lease,
-        input: take input,
         in_use: take in_use,
         wake: take wake,
         output: take output,
         report: take report,
+        input: take input,
     ) = take setup
     let set = site_credentials(site, take root, expires_ns)
     // `start` checked this signer; a lane that cannot open it fails as a lane.
@@ -3479,7 +3487,7 @@ fn client_charge(lanes: u64, renewal: bool) -> Option[u64] noalloc {
         )?,
         charge.seq(bytes[Task[()]], lanes)?,
         charge.seq(bytes[Latest[LaneCounts]], lanes)?,
-        charge.channel(bytes[LaneEvent], int.checked_mul(lanes, 2)?)?,
+        charge.channel(bytes[LaneEvent], int.checked_mul(lanes, LANE_EVENTS)?)?,
         charge.seq(bytes[Peer], int.checked_add(MAX_PEERS, tasks)?)?,
         charge.seq(bytes[Sender[PoolReply]], tasks)?,
         charge.channel(bytes[PoolMessage], int.checked_add(int.checked_mul(lanes, 2)?, 4)?)?,
@@ -3608,7 +3616,7 @@ pub fn start(
         pool_tx,
         pool_rx,
     ): (Sender[PoolMessage], Receiver[PoolMessage]) = channel.new(lanes * 2 + 4)
-    let (tx, output): (Sender[LaneEvent], Receiver[LaneEvent]) = channel.new(lanes * 2)
+    let (tx, output): (Sender[LaneEvent], Receiver[LaneEvent]) = channel.new(lanes * LANE_EVENTS)
     for index in 0u64 .. lanes {
         let (input, rx): (Sender[LaneMessage], Receiver[LaneMessage]) = channel.new(2)
         let (

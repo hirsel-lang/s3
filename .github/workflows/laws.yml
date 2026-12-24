@@ -51,6 +51,7 @@ jobs:
         hirsel.ai/s3@2/laws_sim/conditional_head_put
         hirsel.ai/s3@2/laws_sim/crash_drops_in_flight_put
         hirsel.ai/s3@2/laws_sim/credential_refresh_distinguishes_local_and_remote_failures
+        hirsel.ai/s3@2/laws_sim/dead_lane_reaches_its_caller_past_late_replies
         hirsel.ai/s3@2/laws_sim/default_seed_wire_trace
         hirsel.ai/s3@2/laws_sim/delimiter_listing_paginates_objects_and_common_prefixes
         hirsel.ai/s3@2/laws_sim/fixed_source_put_cannot_commit_without_exact_eof
@@ -118,7 +119,7 @@ jobs:
         hirsel.ai/s3@2/s3/xml10_character_references
         hirsel.ai/s3@2/s3/xml_field_and_parsers_handle_attributes_self_closing_and_namespaces
       floors: |-
-        {". --grant Clock --grant Tasks --grant 'Cred:credential=sealed:reservation kdf'":92}
+        {". --grant Clock --grant Tasks --grant 'Cred:credential=sealed:reservation kdf'":93}
       corpus: |-
         . --grant Clock --grant Tasks --exact hirsel.ai/s3@2/s3/aws_literal_object_paths
         . --grant Clock --grant Tasks --exact hirsel.ai/s3@2/s3/xml10_character_references

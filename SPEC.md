@@ -48,7 +48,9 @@ earlier keep their prefix.
 Ordinary calls share one reply channel per client, paid for by `start`, so a
 call charges nothing to the caller's limit for its reply. Each request carries
 a ticket that never repeats on its client, and a call takes only the reply
-with its own ticket, or the failure of the lane holding its request. A call
+with its own ticket, or the failure of the lane holding its request. The
+channel holds five events per lane, the most a lane can owe, so late replies
+never displace a failure. A call
 cancelled while a lane holds its request leaves that reply behind. A later call
 discards it, and discards anything still queued when it starts. A batch
 (`fetch_ranges`, `parts`, `fetch_parts`) draws one ticket per job.
