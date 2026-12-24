@@ -282,7 +282,7 @@ pub fn classify(
         if status == 412 {
             return AlreadyExists
         }
-        if status == 0 || status == 429 || (status >= 500 && status < 600) {
+        if status == 0 || status == 499 || status == 429 || (status >= 500 && status < 600) {
             return Resolve
         }
         return Reject
@@ -331,7 +331,11 @@ pub fn classify(
             Throttle
         }
     }
-    if status == 500 || status == 502 || status == 504 || code == string.as_bytes("InternalError") {
+    if status == 499
+        || status == 500
+        || status == 502
+        || status == 504
+        || code == string.as_bytes("InternalError") {
         return if uncertain {
             Resolve
         } else {

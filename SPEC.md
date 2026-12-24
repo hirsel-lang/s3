@@ -218,7 +218,7 @@ the reply's S3 error code when that is 1 to 64 ASCII letters and digits, as
 | --- | --- |
 | DNS, connect, TLS or a reset before any request byte committed | Retry. |
 | Request bytes committed, then reset, timeout or EOF before a response head | Retry reads and idempotent writes. Resolve conditional PUT and complete by HEAD. |
-| HTTP 500, 502 or 504, or XML `InternalError` | Retry or resolve as above. |
+| HTTP 499, 500, 502 or 504, or XML `InternalError` | Retry or resolve as above. |
 | HTTP 429, or HTTP 503 / XML `SlowDown` | Use throttle backoff for idempotent operations. Resolve conditional PUT and complete by HEAD. |
 | HTTP 400 `RequestTimeout` | Retry. |
 | HTTP 403 `RequestTimeTooSkewed` | Correct the signing time from the reply's `ServerTime` and retry once. Later requests on that lane keep the correction. |
@@ -233,7 +233,7 @@ the reply's S3 error code when that is 1 to 64 ASCII letters and digits, as
 
 `store_if` retries before request delivery, on HTTP 409, on HTTP 400
 `RequestTimeout`, and after the skew and expired-token replies above. HTTP 412 returns `Mismatch`. A lost reply after delivery
-may have started, HTTP 429 and HTTP 5xx return `Uncertain` for the caller to
+may have started, HTTP 429, HTTP 499 and HTTP 5xx return `Uncertain` for the caller to
 resolve. `Match` requires a strong ETag.
 
 Plain PUT, no-clobber PUT and multipart initiation send the operation's 128-bit random put-id

@@ -479,16 +479,24 @@ fn lost_completion_reports_only_what_the_server_confirmed(tasks: Tasks) -> Resul
             assert(signature_holds(r))
         }
     }
-    // The same rule for a conditional PUT whose first attempt may have landed.
-    let _ = scripted(
-        tasks,
-        DAY_START,
-        [Lose(0), clone(missing), code("403 Forbidden", "AccessDenied")],
-        scoped fn(mut client: s3.Client, clock: Clock) waits {
-            let (put, _) = s3.store_no_clobber(mut client, "k", b"x", 5000000000)
-            assert(ending(put) == Unsure)
-        },
-    )
+    // The same rule for a conditional PUT whose first attempt may have landed. A
+    // 499 is a server that saw this end go away, whatever it had done by then.
+    let left = Answer(0, reply("499 Client Closed Request", "", ""))
+    for lost in [Lose(0), take left] {
+        let _ = scripted(
+            tasks,
+            DAY_START,
+            [clone(lost), clone(missing), code("403 Forbidden", "AccessDenied"), clone(lost)],
+            scoped fn(mut client: s3.Client, clock: Clock) waits {
+                let (put, _) = s3.store_no_clobber(mut client, "k", b"x", 5000000000)
+                assert(ending(put) == Unsure)
+                let (swapped, _) = s3.store_if(mut client, "k", Absent, b"x", 5000000000)
+                let Error(Uncertain(_)) = swapped else {
+                    fail("a conditional PUT that may have landed was reported as refused")
+                }
+            },
+        )
+    }
     Ok(())
 }
 
