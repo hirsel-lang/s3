@@ -102,7 +102,7 @@ fn serve_blobs(take job: BlobJob) waits {
         "GET",
         "/blob/{key}",
         std.router.Route(
-            handler: blob_route,
+            handler: Waiting(blob_route),
             body_max: None,
             upgrade_bytes: None,
             stream_bytes: None,
