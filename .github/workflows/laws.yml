@@ -43,6 +43,7 @@ jobs:
         hirsel.ai/s3@2/laws_sim/abort_multipart_upload_signs_the_discovered_id_and_accepts_missing
         hirsel.ai/s3@2/laws_sim/admitted_peers_match_request_history
         hirsel.ai/s3@2/laws_sim/bandwidth_paces_each_connection_and_the_shared_link
+        hirsel.ai/s3@2/laws_sim/bucket_finish_leaves_other_servers_running
         hirsel.ai/s3@2/laws_sim/bucket_finish_refuses_open_client
         hirsel.ai/s3@2/laws_sim/bucket_finish_reports_a_failed_server
         hirsel.ai/s3@2/laws_sim/bucket_port_refunded_on_end

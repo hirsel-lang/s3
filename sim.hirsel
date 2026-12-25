@@ -411,6 +411,8 @@ const CLIENT_PATH: String = "sim-s3-client"
 
 const CLIENTS_PATH: String = "sim-s3-clients"
 
+const STOP_PATH: String = "sim-s3-stop"
+
 // Client registrations take ids from the top half of the port's id space,
 // which connection ids (counted from 1) never reach.
 const FIRST_CLIENT: u64 = 0x8000000000000000
@@ -431,6 +433,14 @@ pub fn clients_open(e: Endpoint) -> Result[bool, NetError] waits {
         Error(problem) => Error(problem),
         Ok(_) => Error(Denied),
     }
+}
+
+/// Ends the service after the operations issued before this one. Without it
+/// the service ends only when the whole run is idle, which also ends every
+/// other idle simulated server, such as a mounted `std.sim.fs` disk.
+pkg fn stop(network: Net) waits {
+    // A service that has already failed answers `Reset`; its joiner reports it.
+    let _ = host.connect_unix(network, "stop", STOP_PATH, Never)
 }
 
 /// Waits until the service receives the nth request for this method and key.
@@ -2551,15 +2561,21 @@ pub fn serve(
                         clock,
                         mut withdrawn,
                     ),
-                    None => control(
-                        mut schedule,
-                        mut clients,
-                        mut next_client,
-                        mut port,
-                        take call,
-                        root,
-                        path,
-                    ),
+                    None => {
+                        if read_control(call, 1, path) == Some(STOP_PATH) {
+                            let _ = answer(mut port, take call, Failed(Refused))
+                            break
+                        }
+                        control(
+                            mut schedule,
+                            mut clients,
+                            mut next_client,
+                            mut port,
+                            take call,
+                            root,
+                            path,
+                        )
+                    },
                 }
             },
             Connect(addr: addr, ..) => {

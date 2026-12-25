@@ -1940,6 +1940,28 @@ fn bucket_port_refund_holds(clock: Clock, tasks: Tasks) -> bool waits {
     true
 }
 
+// A bucket ends alone. A simulated disk that the law still uses keeps serving
+// after each `bucket.finish`, open handles included, and keeps what it holds.
+@test
+fn bucket_finish_leaves_other_servers_running(clock: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    let (dir, take disk) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 65536, bytes 4194304)
+    let mut log = result.unwrap(host.open(dir, "log", Write))
+    let mut expected: Bytes = list.new()
+    for i in 0u64 .. 3 {
+        let mut spec = bucket.spec(200 + i)
+        spec.server_bytes = 1048576
+        let _ = bucket.finish(bucket.start(tasks, clock, take spec))
+        let line: Bytes = [int.truncate(i)]
+        result.unwrap(host.write(mut log, line))
+        list.append(mut expected, line)
+    }
+    result.unwrap(host.close(take log))
+    let mut kept: Bytes = list.new()
+    result.unwrap(std.file.read(dir, mut kept, "log"))
+    result.unwrap(task.join(take disk))
+    laws_support.holds(kept == expected)
+}
+
 type OpenFinish: send {
     real: Clock,
     tasks: Tasks,

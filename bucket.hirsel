@@ -195,8 +195,10 @@ fn joined[R: send](what: String, take r: Result[R, JoinError]) -> R {
 // disk, so before the stop None means only that the driver waits a real
 // millisecond and asks again. After the stop, clients the law dropped may
 // still be backing off on virtual time; the driver stops stepping only once
-// they are done, since a frozen clock would keep their tasks, and so the
-// server, alive. It then holds the server's port until `finish` releases it.
+// they are done, since a frozen clock would keep their tasks alive. It then
+// stops the server itself: a server left to end at the run's idleness would take
+// every other idle simulated server with it, such as the law's disk. The driver
+// holds the server's port until `finish` releases it.
 fn drive(take input: Driver) waits {
     let Driver(seed, ready: take ready, stop: take stop, real) = take input
     let (initial, time) = std.sim.world.new(seed, 0, 1369353600000)
@@ -210,6 +212,7 @@ fn drive(take input: Driver) waits {
             continue
         }
         if let Ok(()) = channel.try_receive(stop) {
+            sim.stop(network)
             // Keep the server's port until `finish` has joined the server.
             let _ = channel.receive(stop)
             return

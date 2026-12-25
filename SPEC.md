@@ -711,7 +711,9 @@ open; drop it first` instead of waiting on a server and clock the client keeps
 alive. `s3.sim.register_client` and `s3.sim.clients_open` give the same
 registration to any `s3.sim.start_service` endpoint. The driver makes the
 server's port and holds it until `finish` has joined the server, so a
-server that failed has only sealed its port. `finish` then fails with
+server that failed has only sealed its port. The driver stops the server by
+command, so `finish` leaves every other simulated server of the run serving, a
+mounted `std.sim.fs` disk included. `finish` then fails with
 `s3.bucket.finish: the bucket's server failed: ` and the server's primary
 cause as `std.task.causes_text` renders it, and likewise with `clock driver
 failed: ` for a failed driver (`s3.bucket.TASK_FAILED` is the common prefix).
