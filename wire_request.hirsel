@@ -194,12 +194,16 @@ pub fn percent_encode(mut out: String, raw: Bytes, keep_slash: bool) {
 }
 
 pub fn encode_checksum(mut out: Bytes, crc: u32) {
-    let abc = string.as_bytes("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
-    for shift in 0u32 .. 5 {
-        list.push(mut out, abc[int.widen((crc >> (26 - shift * 6)) & 63)])
-    }
-    list.push(mut out, abc[int.widen((crc & 3) << 4)])
-    list.append(mut out, string.as_bytes("=="))
+    let raw: Inline[
+        u8,
+        4,
+    ] = [
+        int.truncate(crc >> 24),
+        int.truncate(crc >> 16),
+        int.truncate(crc >> 8),
+        int.truncate(crc),
+    ]
+    std.base64.encode_bytes(mut out, bytebuf.view_inline(raw, 0, 4))
 }
 
 pub fn fresh_id(random: Random, mut raw: Bytes) -> Inline[u8, 16] {

@@ -23,30 +23,10 @@ pub fn piece(mut out: String, data: Bytes, lo: u64, hi: u64) {
 /// for a malformed escape or decoded bytes that are not UTF-8.
 pub fn decode(mut out: String, text: String) -> bool {
     let raw = string.as_bytes(text)
-    let mut octets: Bytes = list.with_capacity(list.len(raw))
-    let mut i = 0u64
-    while i < list.len(raw) {
-        if raw[i] == b'%' {
-            if i + 2 >= list.len(raw) {
-                return false
-            }
-            let hi = std.hex.digit(raw[i + 1])
-            let lo = std.hex.digit(raw[i + 2])
-            if hi > 15 || lo > 15 {
-                return false
-            }
-            list.push(mut octets, (hi << 4) | lo)
-            i += 3
-        } else {
-            list.push(mut octets, raw[i])
-            i += 1
-        }
+    match std.uri.decode_text(raw, std.http1.Span(start: 0, end: list.len(raw)), mut out) {
+        Ok(_) => true,
+        Error(_) => false,
     }
-    let Some(value) = string.view_utf8(octets) else {
-        return false
-    }
-    string.push(mut out, value)
-    true
 }
 
 pub fn or_else(value: Option[u64], fallback: u64) -> u64 noalloc {
@@ -126,19 +106,7 @@ pub fn body_length(fields: Map[String, String]) -> Option[u64] noalloc {
 
 /// Appends the 64 lower-case hex digits of `digest`, reserved before the first write.
 pub fn hex(mut out: String, digest: Inline[u8, 32]) {
-    string.reserve(mut out, 64)
-    push_words(mut out, digest, 4)
-}
-
-// The first `words` big-endian 8-byte words of digest, sixteen digits each.
-fn push_words(mut out: String, digest: Inline[u8, 32], words: u64) {
-    for w in 0u64 .. words {
-        let mut n = 0u64
-        for j in 0u64 .. 8 {
-            n = (n << 8) | int.widen(digest[8 * w + j])
-        }
-        string.push(mut out, "\(n:016x)")
-    }
+    std.hex.encode_to(mut out, bytebuf.view_inline(digest, 0, 32))
 }
 
 /// Appends the keys of `m` in ascending order after what `out` already holds,
@@ -224,6 +192,7 @@ pub fn metadata(fields: Map[String, String]) -> Map[String, String] {
 pub fn etag(mut out: String, data: Bytes) {
     string.reserve(mut out, 34)
     string.push(mut out, "\"")
-    push_words(mut out, sha256.hash(data), 2)
+    let digest = sha256.hash(data)
+    std.hex.encode_to(mut out, bytebuf.view_inline(digest, 0, 16))
     string.push(mut out, "\"")
 }
