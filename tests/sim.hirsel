@@ -4686,3 +4686,73 @@ fn dead_lane_reaches_its_caller_past_late_replies(tasks: Tasks) -> Result[(), ()
     assert(failed)
     laws_support.holds(told)
 }
+
+@test
+fn multipart_listing_orders_ids_lexically_within_keys(tasks: Tasks) -> Result[(), ()] waits {
+    let (take client, _, take server, take driver) = object_fixture(tasks, 7, "0000000000000", 412)
+    let mut c = take client
+    let end = s3.deadline_after_ms(c, 10000)
+    let keys = ["z", "a", "m", "a", "z", "m", "z", "a", "m", "a", "z"]
+    for key in keys {
+        let _ = result.unwrap(s3.upload(mut c, key, Overwrite, end))
+    }
+    let page = result.unwrap(s3.list_multipart_uploads(mut c, "", None, None, None, 100, end))
+    let order: List[u64] = [10, 2, 4, 8, 3, 6, 9, 1, 11, 5, 7]
+    assert(!page.truncated && list.len(page.uploads) == list.len(order))
+    for i in 0 .. list.len(order) {
+        let id = order[i]
+        assert(page.uploads[i].key == keys[id - 1])
+        assert(page.uploads[i].upload_id == "upload+/=\(id)")
+    }
+    let _ = take c
+    let _ = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    Ok(())
+}
+
+@test
+fn multipart_completion_uses_only_validated_parts_in_order(tasks: Tasks) -> Result[(), ()] waits {
+    let (w, server, driver) = fixture(tasks, 31, sequence("00000000000000"), 412)
+    let id = begin_parts(w, "/parts", "dddddddddddddddddddddddddddddddd")
+    let path = complete_path("/parts", id)
+    let mut encoded = string.new()
+    wire_request.percent_encode(mut encoded, string.as_bytes(id), false)
+    let mut parts: List[String] = list.new()
+    let mut expected = string.new()
+    for (n, ch, size) in [(1u64, 'a', 32768u64), (2u64, 'b', 1u64), (3u64, 'c', 32768u64)] {
+        let mut payload = string.new()
+        string.push_fill(mut payload, ch, size)
+        let saved = plain(w, "PUT", "/parts?partNumber=\(n)&uploadId=\(encoded)", payload)
+        assert(saved.status == 200)
+        let tag = header_value(saved, "etag")
+        list.push(mut parts, "<Part><PartNumber>\(n)</PartNumber><ETag>\(tag)</ETag></Part>")
+        if n != 2 {
+            string.push(mut expected, payload)
+        }
+    }
+    let first = parts[0]
+    let middle = parts[1]
+    let last = parts[2]
+    for (
+        body,
+        code,
+    ) in [
+        ("\(last)\(first)", "InvalidPartOrder"),
+        ("\(first)\(first)", "InvalidPartOrder"),
+        ("\(first)<Part><PartNumber>3</PartNumber><ETag>wrong</ETag></Part>", "InvalidPart"),
+        ("\(first)\(middle)\(last)", "EntityTooLarge"),
+        ("\(first)\(last)<Part>", "MalformedXML"),
+    ] {
+        let xml = "<CompleteMultipartUpload>\(body)</CompleteMultipartUpload>"
+        let failed = plain(w, "POST", path, xml)
+        assert(failed.status == 400)
+        assert(failed.data == string.as_bytes("<Error><Code>\(code)</Code></Error>"))
+    }
+    let xml = "<CompleteMultipartUpload>\(first)\(last)</CompleteMultipartUpload>"
+    assert(plain(w, "POST", path, xml).status == 200)
+    let read = plain(w, "GET", "/parts", "")
+    assert(read.status == 200 && read.data == string.as_bytes(expected))
+    let _ = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    Ok(())
+}

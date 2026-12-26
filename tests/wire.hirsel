@@ -744,3 +744,39 @@ fn content_range_delimiters_and_inclusive_endpoints() -> Result[(), ()] {
     }
     Ok(())
 }
+
+fn check_encoding(raw: Bytes) {
+    let allowed = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~"
+    let hex = b"0123456789ABCDEF"
+    for keep_slash in [false, true] {
+        let mut expected: Bytes = clone(b"prefix=")
+        for b in raw {
+            if list.contains(allowed, b) || (keep_slash && b == b'/') {
+                list.push(mut expected, b)
+            } else {
+                list.push(mut expected, b'%')
+                list.push(mut expected, hex[int.widen(b / 16)])
+                list.push(mut expected, hex[int.widen(b % 16)])
+            }
+        }
+        let mut encoded = string.from("prefix=")
+        wire_request.percent_encode(mut encoded, raw, keep_slash)
+        assert(string.as_bytes(encoded) == expected)
+    }
+}
+
+@test
+fn percent_encoding_matches_octet_oracle() -> Result[(), ()] {
+    check_encoding(b"")
+    let mut raw: Bytes = list.with_capacity(256)
+    for i in 0u64 .. 256 {
+        list.push(mut raw, int.truncate(i))
+    }
+    check_encoding(raw)
+    let mut key = string.new()
+    string.push_fill(mut key, 'a', 8192)
+    check_encoding(string.as_bytes(key))
+    string.push_repeat(mut key, "/.a_B-~+ %/é/", 512)
+    check_encoding(string.as_bytes(key))
+    Ok(())
+}
