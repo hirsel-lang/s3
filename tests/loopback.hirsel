@@ -1,0 +1,113 @@
+fn test_gate(root: Bytes, aws_region: String) -> Gate {
+    loopback_gate(Loopback(
+        bucket: "bucket",
+        access_key: "access",
+        aws_region: clone(aws_region),
+        root: result.unwrap(secret.seal(clone(root), "kdf")),
+        exists_status: 412,
+        max_body: 65536,
+    ))
+}
+
+fn unavailable(
+    key: Secret[Bytes],
+    prefix: Bytes,
+    data: Bytes,
+    uses: String,
+) -> Result[Secret[Bytes], SecretError] {
+    Error(Invalid)
+}
+
+fn set_derivation(mut gate: Gate, derive: aws_sigv4.DeriveKey) {
+    if let Rooted(mut verifier) = gate.signing {
+        verifier.derive = derive
+    }
+}
+
+type SignedPut {
+    stamp: String,
+    signature: String,
+    proof: String
+}
+
+fn check_put(
+    mut gate: Gate,
+    mut bucket: Bucket,
+    clock: Clock,
+    put: SignedPut,
+    body: String,
+    accepted: bool,
+) {
+    let day = string.slice(put.stamp, 0, 8)
+    let scope = "access/\(day)/us-east-1/s3/aws4_request"
+    let auth = "AWS4-HMAC-SHA256 Credential=\(scope), SignedHeaders=host;x-amz-date, Signature=\(put.signature)"
+    let digest = "3a6eb0790f39ac87c94f3856b2dd2c5d110e6811602261a9a923d3bb23adc8b7"
+    let request = "PUT /bucket/object HTTP/1.1\r\nHost: s3.test\r\nContent-Length: 4\r\nx-amz-date: \(put.stamp)\r\nx-amz-content-sha256: \(digest)\r\nAuthorization: \(auth)\r\n\r\n\(body)"
+    let id = list.len(bucket.requests) + 1
+    let mut peer = new_peer(id, Clean, std.sim.world.plan(0), false)
+    peer.incoming = string.into_bytes(take request)
+    let writes = bucket.writes
+    let input = option.unwrap(received(mut gate, mut bucket, mut peer, clock))
+    let decision = decide(gate, mut bucket, take input, Clean, id, false, clock, false)
+    let Some(response) = decision.response else {
+        fail("missing loopback response")
+    }
+    if accepted {
+        assert(response.status == 200 && decision.applied && bucket.writes == writes + 1)
+        assert(option.unwrap(map.get(response.fields, PROOF_FIELD)) == put.proof)
+    } else {
+        assert(response.status == 403 && !decision.applied && bucket.writes == writes)
+        assert(!map.contains(response.fields, PROOF_FIELD))
+    }
+}
+
+// Independent Python hashlib/hmac vectors for PUT /bucket/object with body "data".
+@test
+fn loopback_reuses_only_the_authenticated_utc_day_and_root(clock: Clock) -> Result[(), ()] {
+    let early = SignedPut(
+        stamp: "20261231T235958Z",
+        signature: "d7438b980562b33b005e17c9aace0fadc16fd9bad05fad90e8bea4a737f746bb",
+        proof: "8c1a82df422a227fc63effb3369e1f47d2d99d893b3d39f3b117afd3adf8efb5",
+    )
+    let late = SignedPut(
+        stamp: "20261231T235959Z",
+        signature: "c83d8a5237637faf4c924ca982c4654c7ec343250e2329ab1f0193078fe4358a",
+        proof: "666dadab0b92a8ebed8b031adae3e8827215ca7fbfde225a9f63fff18c41d447",
+    )
+    let midnight = SignedPut(
+        stamp: "20270101T000000Z",
+        signature: "781be5e1f23f8647426da59c6a0a35ef0ecfd2f524f04dc471f66bedb3fe1ef5",
+        proof: "5111da7464d10b139455094c60702b6f6e9805914b23a91883b05e8eee6caa0e",
+    )
+    let rotated = SignedPut(
+        stamp: "20270101T000000Z",
+        signature: "6884d9e4ebf306a408ac5005370f70c4f3a5439b8cc5271ca88de6fc30d064cf",
+        proof: "b3d4f7318d57abe1610530fd9fc3b10912df80b02b7bf4ed2cda6b6a810768d6",
+    )
+    let mut gate = test_gate(b"first-root", "us-east-1")
+    let mut bucket = new_bucket()
+    check_put(mut gate, mut bucket, clock, early, "data", true)
+    set_derivation(mut gate, unavailable)
+    check_put(mut gate, mut bucket, clock, late, "Data", false)
+    check_put(mut gate, mut bucket, clock, late, "data", true)
+    set_derivation(mut gate, signing_keys.derive_key)
+    check_put(mut gate, mut bucket, clock, midnight, "Data", false)
+    set_derivation(mut gate, unavailable)
+    check_put(mut gate, mut bucket, clock, late, "data", true)
+    check_put(mut gate, mut bucket, clock, midnight, "data", false)
+    set_derivation(mut gate, signing_keys.derive_key)
+    check_put(mut gate, mut bucket, clock, midnight, "data", true)
+    set_derivation(mut gate, unavailable)
+    check_put(mut gate, mut bucket, clock, midnight, "data", true)
+    check_put(mut gate, mut bucket, clock, late, "data", false)
+    check_put(mut gate, mut bucket, clock, rotated, "data", false)
+
+    let mut other = test_gate(b"second-root", "us-east-1")
+    let mut second = new_bucket()
+    check_put(mut other, mut second, clock, midnight, "data", false)
+    check_put(mut other, mut second, clock, rotated, "data", true)
+    check_put(mut other, mut second, clock, midnight, "data", false)
+    let mut west = test_gate(b"first-root", "eu-west-1")
+    check_put(mut west, mut second, clock, midnight, "data", false)
+    Ok(())
+}

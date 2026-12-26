@@ -203,9 +203,22 @@ fn scope_region(credential: String) -> String {
 }
 
 /// How a served bucket checks SigV4. `Scoped` takes one fixed credential
-/// scope and its day key. `Rooted` derives the day key from the credential
-/// root for the date each request names, and proves each answer.
-type Signing: send = Scoped(String, Secret[Bytes]) | Rooted(Loopback)
+/// scope and its day key. `Rooted` keeps the last authenticated request's
+/// UTC day key for this service and proves each answer.
+type Signing: send = Scoped(String, Secret[Bytes]) | Rooted(Verifier)
+
+type Verifier: send {
+    service: Loopback,
+    derive: aws_sigv4.DeriveKey,
+    daily: Option[Daily]
+}
+
+type Daily: send {
+    day: String,
+    scope: String,
+    key: Secret[Bytes],
+    prover: Secret[Bytes]
+}
 
 type Gate: send {
     rules: Rules,
@@ -250,21 +263,23 @@ pub fn proof_message(mut out: Bytes, authorization: Bytes) {
 }
 
 fn rooted(
-    service: Loopback,
+    mut verifier: Verifier,
     req: sim_wire.WireRequest,
     raw_target: String,
     body: Bytes,
 ) -> Option[String] {
-    let Some(date) = map.get(req.fields, "x-amz-date") else {
-        return None
-    }
-    let Some(auth) = map.get(req.fields, "authorization") else {
-        return None
-    }
+    let date = map.get(req.fields, "x-amz-date")?
+    let auth = map.get(req.fields, "authorization")?
     if string.byte_len(date) != 16 {
         return None
     }
-    let day = string.slice(date, 0, 8)
+    let day = string.view_utf8(list.slice(string.as_bytes(date), 0, 8))?
+    if let Some(cached) = verifier.daily {
+        if cached.day == day {
+            return verified_proof(cached, req, raw_target, body, auth)
+        }
+    }
+    let service = view verifier.service
     let Ok(
         take key,
     ) = aws_sigv4.scope_signing_key(
@@ -272,25 +287,37 @@ fn rooted(
         day,
         service.aws_region,
         "s3",
-        signing_keys.derive_key,
+        verifier.derive,
     ) else {
-        return None
-    }
-    let mut scope = string.from(service.access_key)
-    string.push_char(mut scope, '/')
-    string.push(mut scope, day)
-    string.push_char(mut scope, '/')
-    string.push(mut scope, service.aws_region)
-    string.push(mut scope, "/s3/aws4_request")
-    if !sim_wire.authenticated(scope, key, req, raw_target, body) {
         return None
     }
     let Ok(take prover) = proof_key(service.root) else {
         return None
     }
+    let candidate = Daily(
+        day: string.from(day),
+        scope: "\(service.access_key)/\(day)/\(service.aws_region)/s3/aws4_request",
+        key: take key,
+        prover: take prover,
+    )
+    let proof = verified_proof(candidate, req, raw_target, body, auth)?
+    verifier.daily = Some(take candidate)
+    Some(take proof)
+}
+
+fn verified_proof(
+    daily: Daily,
+    req: sim_wire.WireRequest,
+    raw_target: String,
+    body: Bytes,
+    auth: String,
+) -> Option[String] {
+    if !sim_wire.authenticated(daily.scope, daily.key, req, raw_target, body) {
+        return None
+    }
     let mut message: Bytes = list.new()
     proof_message(mut message, string.as_bytes(auth))
-    let Ok(tag) = secret.hmac_sha256(prover, message) else {
+    let Ok(tag) = secret.hmac_sha256(daily.prover, message) else {
         return None
     }
     Some(std.sha256.hex_of(tag))
@@ -1533,11 +1560,11 @@ fn request_key(method: String, target: sim_wire.Target) -> RequestKey {
 fn routed_target(gate: Gate, raw: String) -> Option[String] {
     match gate.signing {
         Scoped(_, _) => Some(string.from(raw)),
-        Rooted(service) => path_target(raw, service.bucket),
+        Rooted(verifier) => path_target(raw, verifier.service.bucket),
     }
 }
 
-fn received(gate: Gate, mut bucket: Bucket, mut peer: Peer, clock: Clock) -> Option[Incoming] {
+fn received(mut gate: Gate, mut bucket: Bucket, mut peer: Peer, clock: Clock) -> Option[Incoming] {
     if let Reading = peer.state {
         match std.http1.resume(peer.incoming, mut peer.head, mut peer.cursor) {
             Partial => return None,
@@ -1612,7 +1639,7 @@ fn received(gate: Gate, mut bucket: Bucket, mut peer: Peer, clock: Clock) -> Opt
             credential_scope,
             key,
         ) => (None, sim_wire.authenticated(credential_scope, key, req, raw_target, body)),
-        Rooted(service) => match rooted(service, req, raw_target, body) {
+        Rooted(mut verifier) => match rooted(mut verifier, req, raw_target, body) {
             Some(take text) => (Some(take text), true),
             None => (None, false),
         },
@@ -2387,7 +2414,7 @@ fn arm_transfer(mut schedule: Schedule, peer: Peer, tasks: Tasks, network: Net, 
 
 fn advance(
     config: Config,
-    gate: Gate,
+    mut gate: Gate,
     mut schedule: Schedule,
     mut bucket: Bucket,
     mut peer: Peer,
@@ -2396,7 +2423,7 @@ fn advance(
     clock: Clock,
 ) {
     let before = list.len(bucket.requests)
-    if let Some(take input) = received(gate, mut bucket, mut peer, clock) {
+    if let Some(take input) = received(mut gate, mut bucket, mut peer, clock) {
         enqueue(config, mut schedule, mut peer, take input, tasks, network, clock)
     } else if list.len(bucket.requests) != before {
         let done = bucket.requests[before]
@@ -2407,7 +2434,7 @@ fn advance(
 
 fn wake(
     config: Config,
-    gate: Gate,
+    mut gate: Gate,
     mut schedule: Schedule,
     mut bucket: Bucket,
     mut peers: Map[u64, Peer],
@@ -2464,7 +2491,7 @@ fn wake(
                     if option.is_none(peer.uploading) {
                         advance(
                             config,
-                            gate,
+                            mut gate,
                             mut schedule,
                             mut bucket,
                             mut peer,
@@ -2497,7 +2524,7 @@ pub fn serve(
         assert(tail.tail_ppm <= 1000000)
     }
     let mut port = take served
-    let gate = Gate(
+    let mut gate = Gate(
         rules: Rules(
             exists_status: n.exists_status,
             max_body: n.max_body,
@@ -2554,7 +2581,7 @@ pub fn serve(
             )
             wake(
                 n,
-                gate,
+                mut gate,
                 mut schedule,
                 mut bucket,
                 mut peers,
@@ -2669,7 +2696,7 @@ pub fn serve(
                             if option.is_none(entry.uploading) {
                                 advance(
                                     n,
-                                    gate,
+                                    mut gate,
                                     mut schedule,
                                     mut bucket,
                                     mut entry,
@@ -2721,7 +2748,7 @@ pub fn serve(
         )
         wake(
             n,
-            gate,
+            mut gate,
             mut schedule,
             mut bucket,
             mut peers,
@@ -2810,7 +2837,7 @@ const LOOPBACK_IO_NS: u64 = 30000000000
 
 fn serve_connection(
     request: u64,
-    gate: Gate,
+    mut gate: Gate,
     mut bucket: Bucket,
     take conn: Socket,
     clock: Clock,
@@ -2831,7 +2858,7 @@ fn serve_connection(
         match host.recv_bounded(mut reader, mut peer.incoming, room, until) {
             Ok(0) => return,
             Ok(_) => {
-                if let Some(take prepared) = received(gate, mut bucket, mut peer, clock) {
+                if let Some(take prepared) = received(mut gate, mut bucket, mut peer, clock) {
                     let decision = decide(
                         gate,
                         mut bucket,
@@ -2868,6 +2895,24 @@ fn serve_connection(
     }
 }
 
+fn loopback_gate(take service: Loopback) -> Gate {
+    assert(service.exists_status == 412 || service.exists_status == 304)
+    Gate(
+        rules: Rules(
+            exists_status: service.exists_status,
+            max_body: service.max_body,
+            aws_region: clone(service.aws_region),
+            protection: Protected,
+        ),
+        cut: None,
+        signing: Rooted(Verifier(
+            service: take service,
+            derive: signing_keys.derive_key,
+            daily: None,
+        )),
+    )
+}
+
 /// Serves one bucket to other processes over a loopback listener until the
 /// listener fails. Each connection carries one request; the answer closes it.
 /// Every answer to an authenticated request carries `PROOF_FIELD`.
@@ -2876,22 +2921,12 @@ pub fn serve_loopback(
     take service: Loopback,
     clock: Clock,
 ) -> Report waits {
-    assert(service.exists_status == 412 || service.exists_status == 304)
-    let gate = Gate(
-        rules: Rules(
-            exists_status: service.exists_status,
-            max_body: service.max_body,
-            aws_region: clone(service.aws_region),
-            protection: Protected,
-        ),
-        cut: None,
-        signing: Rooted(take service),
-    )
+    let mut gate = loopback_gate(take service)
     let mut bucket = new_bucket()
     let mut accepted = 0u64
     while let Ok((take conn, _)) = host.accept(mut listener, Never) {
         accepted += 1
-        serve_connection(accepted, gate, mut bucket, take conn, clock)
+        serve_connection(accepted, mut gate, mut bucket, take conn, clock)
     }
     report(take bucket, accepted, 0, list.new(), map.new())
 }

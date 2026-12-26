@@ -67,6 +67,7 @@ pkg_v1.Workspace(
                 ("tests/credentials.hirsel", "s3"),
                 ("tests/lanes.hirsel", "s3"),
                 ("tests/relay.hirsel", "s3"),
+                ("tests/loopback.hirsel", "sim"),
                 ("tests/sim.hirsel", "laws_sim"),
                 ("tests/serve.hirsel", "laws_serve"),
                 ("tests/lifecycle.hirsel", "laws_lifecycle"),
