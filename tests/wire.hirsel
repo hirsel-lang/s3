@@ -653,3 +653,94 @@ fn slow_reads_end_whole_or_at_the_deadline(tasks: Tasks) -> Result[(), ()] waits
     assert(list.len(seen) == 2)
     Ok(())
 }
+
+@test
+fn sorted_keys_preserve_the_prefix_and_append_each_key_once() -> Result[(), ()] {
+    for count in [0u64, 1u64, 2u64, 17u64, 256u64] {
+        let mut keys: Map[String, u64] = map.new()
+        let mut expected: List[String] = list.new()
+        let mut key = string.new()
+        for i in 0u64 .. count {
+            list.push(mut expected, clone(key))
+            string.push(mut key, "é")
+        }
+        for i in 0u64 .. count {
+            map.insert(mut keys, clone(expected[count - i - 1]), i)
+        }
+        let mut result: List[String] = list.new()
+        sim_wire.sorted_keys(mut result, keys)
+        assert(result == expected)
+        let mut prefixed: List[String] = ["z", "a"]
+        sim_wire.sorted_keys(mut prefixed, keys)
+        assert(prefixed[0] == "z" && prefixed[1] == "a")
+        assert(list.slice(prefixed, 2, list.len(prefixed)) == expected)
+    }
+    Ok(())
+}
+
+@test
+fn xml_tag_boundaries_distinguish_incomplete_and_invalid() -> Result[(), ()] {
+    for text in ["<s:Key a:b='\"/> \t'/>", "<s:Key a:b=\"x>y\" id='1'>", "</s:Key >"] {
+        let raw = string.as_bytes(text)
+        for end in 1u64 .. list.len(raw) {
+            let NeedMore = xml_reply.scan_tag(list.slice(raw, 0, end), 0) else {
+                return Error(())
+            }
+        }
+        match xml_reply.scan_tag(raw, 0) {
+            Open(name_start, name_end, local_start, tag_end, self_closing) => {
+                assert(name_start == 1 && name_end == 6 && local_start == 3)
+                assert(tag_end == list.len(raw) && self_closing == (raw[tag_end - 2] == b'/'))
+            },
+            Close(name_start, name_end, local_start, tag_end) => {
+                assert(name_start == 2 && name_end == 7 && local_start == 4)
+                assert(tag_end == list.len(raw))
+            },
+            _ => return Error(()),
+        }
+    }
+    for text in ["<a:b:c>", "</a:b:c>", "<a b:c:d=''>", "<a: >", "</a: >", "<a b: >"] {
+        let MalformedTag = xml_reply.scan_tag(string.as_bytes(text), 0) else {
+            return Error(())
+        }
+    }
+    for quote in ["'", "\""] {
+        let mut value = string.new()
+        for _ in 0u64 .. 65 {
+            for tail in ["", "\(quote)>"] {
+                let text = "<Key id=\(quote)\(value)<\(tail)"
+                let MalformedTag = xml_reply.scan_tag(string.as_bytes(text), 0) else {
+                    return Error(())
+                }
+            }
+            string.push(mut value, "x")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn content_range_delimiters_and_inclusive_endpoints() -> Result[(), ()] {
+    for size in [1u64, 256u64, 10000000000u64, 18446744073709551615u64] {
+        for lo in [0u64, size / 2, size - 1] {
+            for hi in [lo + 1, size] {
+                let text = "bytes \(lo)-\(hi - 1)/\(size)"
+                let Ok(range) = range_reads.content_range(string.as_bytes(text)) else {
+                    return Error(())
+                }
+                assert(range.lo == lo && range.hi == hi && range.size == size)
+            }
+            for bad in [
+                "\(lo)-\(size)/\(size)", "\(lo)/\(lo)/\(size)", "\(lo)-\(lo)-\(size)", "\(lo)--\(lo)/\(size)", "\(lo)-\(lo)//\(size)",
+            ] {
+                let text = "bytes \(bad)"
+                let Error(
+                    Fatal(Malformed),
+                ) = range_reads.content_range(string.as_bytes(text)) else {
+                    return Error(())
+                }
+            }
+        }
+    }
+    Ok(())
+}

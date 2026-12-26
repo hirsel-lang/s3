@@ -17,18 +17,10 @@ pub fn content_range(b: Bytes) -> Result[Range, s3.Error] noalloc {
     if list.len(b) < 11 || list.slice(b, 0, 6) != string.as_bytes("bytes ") {
         return Error(Fatal(Malformed))
     }
-    let mut dash = 6u64
-    while dash < list.len(b) && b[dash] != b'-' {
-        dash += 1
-    }
-    if dash == list.len(b) {
+    let Some(dash) = list.find_byte(b, 6, list.len(b), b'-') else {
         return Error(Fatal(Malformed))
     }
-    let mut slash = dash + 1
-    while slash < list.len(b) && b[slash] != b'/' {
-        slash += 1
-    }
-    if slash == list.len(b) {
+    let Some(slash) = list.find_byte(b, dash + 1, list.len(b), b'/') else {
         return Error(Fatal(Malformed))
     }
     let lo = decimal(b, 6, dash)?

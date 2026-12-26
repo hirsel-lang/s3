@@ -112,15 +112,23 @@ pub fn hex(mut out: String, digest: Inline[u8, 32]) {
 /// Appends the keys of `m` in ascending order after what `out` already holds,
 /// which it leaves in place.
 pub fn sorted_keys[V](mut out: List[String], m: Map[String, V]) {
-    let entry = list.len(out)
     list.reserve(mut out, map.len(m))
-    for (key, _) in m {
-        let mut at = list.len(out)
-        while at > entry && order.compare(out[at - 1], key) == Greater {
-            at -= 1
-        }
-        list.insert(mut out, at, clone(key))
+    if list.is_empty(out) {
+        collect_sorted(mut out, m)
+        return
     }
+    let mut keys: List[String] = list.with_capacity(map.len(m))
+    collect_sorted(mut keys, m)
+    for take key in take keys {
+        list.push(mut out, take key)
+    }
+}
+
+fn collect_sorted[V](mut out: List[String], m: Map[String, V]) {
+    for (key, _) in m {
+        list.push(mut out, clone(key))
+    }
+    std.list.sort(mut out, order.compare)
 }
 
 /// S3 requires an explicit payload digest or UNSIGNED-PAYLOAD.

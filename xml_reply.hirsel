@@ -110,11 +110,10 @@ pkg fn scan_tag(b: Bytes, lt: u64) -> TagScan {
         return MalformedTag
     }
     if next == b'/' {
-        let QNameOk(name_end, local_start) = scan_qname(b, lt + 2) else {
-            return match scan_qname(b, lt + 2) {
-                QNameNeedMore => NeedMore,
-                _ => MalformedTag,
-            }
+        let (name_end, local_start) = match scan_qname(b, lt + 2) {
+            QNameOk(name_end, local_start) => (name_end, local_start),
+            QNameNeedMore => return NeedMore,
+            QNameMalformed => return MalformedTag,
         }
         let mut pos = name_end
         while pos < n && is_xml_ws(b[pos]) {
@@ -128,11 +127,10 @@ pkg fn scan_tag(b: Bytes, lt: u64) -> TagScan {
         }
         return Close(name_start: lt + 2, name_end, local_start, tag_end: pos + 1)
     }
-    let QNameOk(name_end, local_start) = scan_qname(b, lt + 1) else {
-        return match scan_qname(b, lt + 1) {
-            QNameNeedMore => NeedMore,
-            _ => MalformedTag,
-        }
+    let (name_end, local_start) = match scan_qname(b, lt + 1) {
+        QNameOk(name_end, local_start) => (name_end, local_start),
+        QNameNeedMore => return NeedMore,
+        QNameMalformed => return MalformedTag,
     }
     let mut pos = name_end
     loop {
@@ -171,13 +169,11 @@ pkg fn scan_tag(b: Bytes, lt: u64) -> TagScan {
         if !saw_ws {
             return MalformedTag
         }
-        let QNameOk(name_end: attr_end, ..) = scan_qname(b, pos) else {
-            return match scan_qname(b, pos) {
-                QNameNeedMore => NeedMore,
-                _ => MalformedTag,
-            }
+        pos = match scan_qname(b, pos) {
+            QNameOk(name_end, ..) => name_end,
+            QNameNeedMore => return NeedMore,
+            QNameMalformed => return MalformedTag,
         }
-        pos = attr_end
         while pos < n && is_xml_ws(b[pos]) {
             pos += 1
         }
@@ -199,16 +195,17 @@ pkg fn scan_tag(b: Bytes, lt: u64) -> TagScan {
             return MalformedTag
         }
         pos += 1
-        while pos < n && b[pos] != quote {
-            if b[pos] == b'<' {
-                return MalformedTag
-            }
-            pos += 1
+        let end = match list.find_byte(b, pos, n, quote) {
+            Some(at) => at,
+            None => n,
         }
-        if pos >= n {
+        if list.find_byte(b, pos, end, b'<') != None {
+            return MalformedTag
+        }
+        if end == n {
             return NeedMore
         }
-        pos += 1
+        pos = end + 1
     }
 }
 
