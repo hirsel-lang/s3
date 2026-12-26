@@ -168,39 +168,25 @@ pub fn payload_read(op: Operation) -> bool noalloc {
     op == S3Fetch || op == S3FetchRange || op == S3FetchChanged
 }
 
-fn push_ascii(mut out: String, raw: Bytes) {
-    let Some(text) = string.view_utf8(raw) else {
-        fail("expected ASCII in percent encoding")
-    }
-    string.push(mut out, text)
-}
-
 // S3 canonical paths preserve every slash and escape all octets outside the
 // unreserved set, including characters that RFC 3986 allows in path segments.
 pub fn percent_encode(mut out: String, raw: Bytes, keep_slash: bool) {
-    string.reserve(mut out, list.len(raw))
-    let mut start = 0u64
-    for i in 0 .. list.len(raw) {
-        let b = raw[i]
-        if int.is_ascii_alpha(b)
-            || int.is_ascii_digit(b)
-            || b == b'-'
-            || b == b'_'
-            || b == b'.'
-            || b == b'~'
-            || keep_slash && b == b'/' {
-            continue
-        }
-        if start < i {
-            push_ascii(mut out, list.slice(raw, start, i))
-        }
-        let (hi, lo) = std.hex.encode_byte(b, true)
-        let escape: Inline[u8, 3] = [b'%', hi, lo]
-        push_ascii(mut out, bytebuf.view_inline(escape, 0, 3))
-        start = i + 1
+    if !keep_slash {
+        std.uri.encode(mut out, raw, Unreserved)
+        return
     }
-    if start < list.len(raw) {
-        push_ascii(mut out, list.slice(raw, start, list.len(raw)))
+    let end = list.len(raw)
+    string.reserve(mut out, end)
+    let mut start = 0u64
+    while let Some(slash) = list.find_byte(raw, start, end, b'/') {
+        if slash > start {
+            std.uri.encode(mut out, list.slice(raw, start, slash), Unreserved)
+        }
+        string.push_char(mut out, '/')
+        start = slash + 1
+    }
+    if start < end {
+        std.uri.encode(mut out, list.slice(raw, start, end), Unreserved)
     }
 }
 
@@ -462,10 +448,7 @@ pub fn read_meta(head: std.http_client.ResponseHead, size: u64) -> Result[s3.Met
         let mut raw: Bytes = list.new()
         if std.base64.decode(mut raw, value) {
             if list.len(raw) == 8 {
-                let mut n = 0u64
-                for b in raw {
-                    n = (n << 8) | int.widen(b)
-                }
+                let n: u64 = list.word_be(raw, 0)
                 out.crc64 = Some(n)
             }
         }

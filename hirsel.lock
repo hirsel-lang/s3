@@ -14,7 +14,15 @@ pkg_v1.Lock(
                 version: "2.0.7",
                 dir: ".",
             ),
-            edges: ["hirsel.ai/aws_sigv4@1", "std@1"],
+            edges: ["hirsel.ai/aws_sigv4@1", "hirsel.ai/xml@2", "std@1"],
+        )),
+        ("hirsel.ai/xml@2", LockRow(
+            kind: Published(
+                version: "2.0.1",
+                root: "sha256:266f655caaca0df82dda81dbf7665305bc6d8ccbc84d6de1c05ea214fc9758ad",
+                source: Git(url: "https://github.com/hirsel-lang/formats", rev: "7f5c3de21046a33f6993d8d474950e30cd3370f9", dir: Some("packages/xml")),
+            ),
+            edges: [],
         )),
         ("local/s3_real@1", LockRow(
             kind: Member(

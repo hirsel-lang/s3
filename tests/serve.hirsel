@@ -562,8 +562,7 @@ fn flood_store(take job: FloodJob) waits {
     let prover = result.unwrap(sim.proof_key(root()))
     let mut message: Bytes = list.new()
     sim.proof_message(mut message, values[0])
-    let mut proof = string.new()
-    sim_wire.hex(mut proof, result.unwrap(secret.hmac_sha256(prover, message)))
+    let proof = std.sha256.hex_of(result.unwrap(secret.hmac_sha256(prover, message)))
     let mut answer = string.from(
         "HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nETag: \"f\"\r\nx-hirsel-sim-proof: ",
     )

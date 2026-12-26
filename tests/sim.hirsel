@@ -2160,8 +2160,7 @@ fn canned_server(take job: (Listener, Clock, List[(String, String)])) waits {
         }
         let mut message: Bytes = list.new()
         sim.proof_message(mut message, auth)
-        let mut proof = string.new()
-        sim_wire.hex(mut proof, result.unwrap(secret.hmac_sha256(prover, message)))
+        let proof = std.sha256.hex_of(result.unwrap(secret.hmac_sha256(prover, message)))
         let mut reply = string.from(fields)
         string.push(mut reply, "x-hirsel-sim-proof: ")
         string.push(mut reply, proof)
@@ -4645,7 +4644,7 @@ fn dead_lane_reaches_its_caller_past_late_replies(tasks: Tasks) -> Result[(), ()
         _,
         take server,
         take driver,
-    ) = range_service(tasks, s3.LaneConfig(requested_lanes: 4, lane_bytes: 196608), take holds, "")
+    ) = range_service(tasks, s3.LaneConfig(requested_lanes: 4, lane_bytes: 131072), take holds, "")
     let mut client = take base
     store_range_fixture(mut client, "held", b"H")
     let other = task.spawn(

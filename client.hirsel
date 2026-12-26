@@ -793,57 +793,6 @@ fn listing_key(decoded: String, prefix: String) -> Result[Key, Error] noalloc {
     Ok(name)
 }
 
-fn parse_listing_fields(body: String, prefix: String, mut decoded: String) -> Result[Entry, Error] {
-    let Some(raw_key) = xml_reply.xml_field(body, "Key") else {
-        return Error(Fatal(Malformed))
-    }
-    string.clear(mut decoded)
-    xml_reply.decode_xml(mut decoded, raw_key)?
-    let name = listing_key(decoded, prefix)?
-    let Some(raw_size) = xml_reply.xml_field(body, "Size") else {
-        return Error(Fatal(Malformed))
-    }
-    let Some(raw_etag) = xml_reply.xml_field(body, "ETag") else {
-        return Error(Fatal(Malformed))
-    }
-    string.clear(mut decoded)
-    xml_reply.decode_xml(mut decoded, raw_etag)?
-    let size = range_reads.decimal(string.as_bytes(raw_size), 0, string.byte_len(raw_size))?
-    Ok(Entry(key: name, size, etag: wire_request.etag(string.as_bytes(decoded))?))
-}
-
-type ListScratch: send {
-    text: Bytes,
-    decoded: String
-}
-
-fn list_scratch() -> ListScratch {
-    ListScratch(text: list.with_capacity(32768), decoded: string.with_capacity(32768))
-}
-
-fn parse_entry(body: Bytes, prefix: String, mut scratch: ListScratch) -> Result[Entry, Error] {
-    list.clear(mut scratch.text)
-    list.append(mut scratch.text, body)
-    let raw = replace(mut scratch.text, list.new())
-    match string.from_utf8(take raw) {
-        Ok(take text) => {
-            let parsed = parse_listing_fields(text, prefix, mut scratch.decoded)
-            scratch.text = string.into_bytes(take text)
-            take parsed
-        },
-        Error(take rejected) => {
-            scratch.text = take rejected
-            Error(Fatal(Malformed))
-        },
-    }
-}
-
-fn consume(mut buffer: Bytes, n: u64) {
-    let rest = list.len(buffer) - n
-    list.copy_within(mut buffer, n, 0, rest)
-    list.truncate(mut buffer, rest)
-}
-
 fn receive_failure(e: std.http_client.Error) -> Exchange noalloc {
     failure(ResponseBody, e)
 }
@@ -905,56 +854,51 @@ fn relay_collect(
     }
 }
 
-type ListingField: key =
-    Ignore
-    | Contents
-    | CommonPrefix
-    | UploadEntry
-    | Truncated
-    | ContinuationToken
-    | KeyMarker
-    | UploadIdMarker
+const LISTING_TEXT_CAP: u64 = 32768
 
-fn listing_field(local: Bytes, multipart: bool, delimited: bool) -> ListingField noalloc {
-    if local == string.as_bytes("IsTruncated") {
-        return Truncated
-    }
-    if local == string.as_bytes("CommonPrefixes") && (multipart || delimited) {
-        return CommonPrefix
-    }
-    if multipart {
-        if local == string.as_bytes("Upload") {
-            return UploadEntry
-        }
-        if local == string.as_bytes("NextKeyMarker") {
-            return KeyMarker
-        }
-        if local == string.as_bytes("NextUploadIdMarker") {
-            return UploadIdMarker
-        }
-    } else {
-        if local == string.as_bytes("Contents") {
-            return Contents
-        }
-        if delimited && local == string.as_bytes("NextContinuationToken") {
-            return ContinuationToken
-        }
-    }
-    Ignore
+const LISTING_SLICE_BYTES: u64 = 4096
+
+const ERROR_DRAIN_LIMIT: u64 = 32768
+
+fn listing_limits() -> xml.Limits noalloc {
+    xml.Limits(
+        max_bytes: 33554432,
+        max_depth: 64,
+        max_attributes: 128,
+        max_name_bytes: 1024,
+        max_steps: 268435456,
+    )
 }
 
-fn listing_text(body: String) -> Result[String, Error] {
-    let mut decoded = string.new()
-    xml_reply.decode_xml(mut decoded, body)?
-    Ok(take decoded)
+fn listing_xml_error(e: xml.Error) -> Error noalloc {
+    match e {
+        ByteLimit | Resources(_) => TooLarge,
+        _ => Fatal(Malformed),
+    }
 }
 
-fn listing_field_text(body: String, name: String) -> Result[String, Error] {
-    let Some(raw) = xml_reply.xml_field(body, name) else {
-        return Error(Fatal(Malformed))
-    }
-    listing_text(raw)
-}
+type ListingSection: key =
+    SectionNone
+    | SectionContents
+    | SectionCommonPrefix
+    | SectionUpload
+    | SectionError
+
+type ListingCapture: key =
+    CaptureNone
+    | CaptureTruncated
+    | CaptureContinuationToken
+    | CaptureKeyMarker
+    | CaptureUploadIdMarker
+    | CaptureEntryKey
+    | CaptureEntrySize
+    | CaptureEntryETag
+    | CapturePrefix
+    | CaptureUploadKey
+    | CaptureUploadId
+    | CaptureUploadInitiated
+    | CaptureErrorCode
+    | CaptureErrorServerTime
 
 fn relative_listing_key(mut key: String, prefix: String) -> Result[(), Error] {
     if !string.starts_with(key, prefix) || string.byte_len(key) > 1024 {
@@ -964,20 +908,6 @@ fn relative_listing_key(mut key: String, prefix: String) -> Result[(), Error] {
         key = string.from(string.slice(key, string.byte_len(prefix), string.byte_len(key)))
     }
     Ok(())
-}
-
-fn multipart_entry(body: String, prefix: String) -> Result[MultipartUpload, Error] {
-    let mut key = listing_field_text(body, "Key")?
-    relative_listing_key(mut key, prefix)?
-    let upload_id = listing_field_text(body, "UploadId")?
-    if upload_id == "" {
-        return Error(Fatal(Malformed))
-    }
-    let initiated = match xml_reply.xml_field(body, "Initiated") {
-        Some(raw) => Some(listing_text(raw)?),
-        None => None,
-    }
-    Ok(MultipartUpload(key: take key, upload_id: take upload_id, initiated: take initiated))
 }
 
 type ListingPage {
@@ -991,202 +921,392 @@ type ListingPage {
     upload_marker: Option[String]
 }
 
-fn append_listing_field(
-    field: ListingField,
-    body: Bytes,
+type ListingState {
+    multipart: bool,
+    delimited: bool,
     prefix: String,
-    mut page: ListingPage,
+    depth: u64,
+    saw_root: bool,
+    root_closed: bool,
+    section: ListingSection,
+    capture: ListingCapture,
+    capture_depth: u64,
+    error_depth: u64,
+    error_closed: bool,
+    error_code: Option[String],
+    error_server_time: Option[String],
+    text: String,
+    entry_key: Option[Key],
+    entry_size: Option[u64],
+    entry_etag: Option[ETag],
+    common_prefix: Option[String],
+    upload_key: Option[String],
+    upload_id: Option[String],
+    upload_initiated: Option[String],
+    page: ListingPage
+}
+
+fn listing_state(multipart: bool, delimited: bool, prefix: String, limit: u32) -> ListingState {
+    ListingState(
+        multipart,
+        delimited,
+        prefix: clone(prefix),
+        depth: 0,
+        saw_root: false,
+        root_closed: false,
+        section: SectionNone,
+        capture: CaptureNone,
+        capture_depth: 0,
+        error_depth: 0,
+        error_closed: false,
+        error_code: None,
+        error_server_time: None,
+        text: string.new(),
+        entry_key: None,
+        entry_size: None,
+        entry_etag: None,
+        common_prefix: None,
+        upload_key: None,
+        upload_id: None,
+        upload_initiated: None,
+        page: ListingPage(
+            count: 0,
+            limit: int.widen(limit),
+            truncated: None,
+            common_prefixes: list.new(),
+            uploads: list.new(),
+            token: None,
+            key_marker: None,
+            upload_marker: None,
+        ),
+    )
+}
+
+fn begin_capture(mut state: ListingState, field: ListingCapture, depth: u64) {
+    state.capture = field
+    state.capture_depth = depth
+    string.clear(mut state.text)
+}
+
+fn finish_capture(mut state: ListingState) -> Result[(), Error] {
+    let field = state.capture
+    state.capture = CaptureNone
+    let outcome = match field {
+        CaptureTruncated => match state.text {
+            "true" => {
+                state.page.truncated = Some(true)
+                Ok(())
+            },
+            "false" => {
+                state.page.truncated = Some(false)
+                Ok(())
+            },
+            _ => Error(Fatal(Malformed)),
+        },
+        CaptureContinuationToken => {
+            if state.text != "" {
+                state.page.token = Some(clone(state.text))
+            }
+            Ok(())
+        },
+        CaptureKeyMarker => {
+            if state.text != "" {
+                let mut key = clone(state.text)
+                relative_listing_key(mut key, state.prefix)?
+                state.page.key_marker = Some(take key)
+            }
+            Ok(())
+        },
+        CaptureUploadIdMarker => {
+            if state.text != "" {
+                state.page.upload_marker = Some(clone(state.text))
+            }
+            Ok(())
+        },
+        CaptureEntryKey => {
+            state.entry_key = Some(listing_key(state.text, state.prefix)?)
+            Ok(())
+        },
+        CaptureEntrySize => {
+            let raw = string.as_bytes(state.text)
+            state.entry_size = Some(range_reads.decimal(raw, 0, list.len(raw))?)
+            Ok(())
+        },
+        CaptureEntryETag => {
+            state.entry_etag = Some(wire_request.etag(string.as_bytes(state.text))?)
+            Ok(())
+        },
+        CapturePrefix => {
+            let mut key = clone(state.text)
+            relative_listing_key(mut key, state.prefix)?
+            state.common_prefix = Some(take key)
+            Ok(())
+        },
+        CaptureUploadKey => {
+            let mut key = clone(state.text)
+            relative_listing_key(mut key, state.prefix)?
+            state.upload_key = Some(take key)
+            Ok(())
+        },
+        CaptureUploadId => {
+            if state.text == "" {
+                Error(Fatal(Malformed))
+            } else {
+                state.upload_id = Some(clone(state.text))
+                Ok(())
+            }
+        },
+        CaptureUploadInitiated => {
+            state.upload_initiated = Some(clone(state.text))
+            Ok(())
+        },
+        CaptureErrorCode => {
+            state.error_code = Some(clone(state.text))
+            Ok(())
+        },
+        CaptureErrorServerTime => {
+            state.error_server_time = Some(clone(state.text))
+            Ok(())
+        },
+        CaptureNone => Ok(()),
+    }
+    string.clear(mut state.text)
+    take outcome
+}
+
+fn apply_listing_event(
+    mut state: ListingState,
+    event: xml.Event,
     mut entries: List[Entry],
-    mut scratch: ListScratch,
 ) -> Result[(), Error] {
-    if field == Contents || field == CommonPrefix || field == UploadEntry {
-        if page.count == page.limit {
-            return Error(TooLarge)
+    match event {
+        Comment(_) | ProcessingInstruction(_) => Ok(()),
+        Text(chunk) => {
+            if state.capture != CaptureNone {
+                if string.byte_len(state.text) + string.byte_len(chunk) > LISTING_TEXT_CAP {
+                    return Error(TooLarge)
+                }
+                string.push(mut state.text, chunk)
+            }
+            Ok(())
+        },
+        Start(el) => {
+            if state.capture != CaptureNone {
+                return Error(Fatal(Malformed))
+            }
+            state.depth += 1
+            let local = el.name.local
+            if state.depth == 1 {
+                if state.saw_root || state.root_closed {
+                    return Error(Fatal(Malformed))
+                }
+                if local == "Error" {
+                    state.saw_root = true
+                    state.section = SectionError
+                    state.error_depth = 1
+                    return Ok(())
+                }
+                let expected = if state.multipart {
+                    "ListMultipartUploadsResult"
+                } else {
+                    "ListBucketResult"
+                }
+                if local != expected {
+                    return Error(Fatal(Malformed))
+                }
+                state.saw_root = true
+                return Ok(())
+            }
+            if state.section == SectionError {
+                if state.depth == state.error_depth + 1 {
+                    if local == "Code" && state.error_code == None {
+                        begin_capture(mut state, CaptureErrorCode, state.depth)
+                    } else if local == "ServerTime" && state.error_server_time == None {
+                        begin_capture(mut state, CaptureErrorServerTime, state.depth)
+                    }
+                }
+                return Ok(())
+            }
+            if state.error_closed {
+                return Ok(())
+            }
+            if state.depth == 2 {
+                if local == "Error" {
+                    state.section = SectionError
+                    state.error_depth = 2
+                    return Ok(())
+                }
+                if local == "IsTruncated" {
+                    begin_capture(mut state, CaptureTruncated, 2)
+                } else if local == "CommonPrefixes" && (state.multipart || state.delimited) {
+                    if state.page.count == state.page.limit {
+                        return Error(TooLarge)
+                    }
+                    state.page.count += 1
+                    state.section = SectionCommonPrefix
+                    state.common_prefix = None
+                } else if state.multipart {
+                    if local == "Upload" {
+                        if state.page.count == state.page.limit {
+                            return Error(TooLarge)
+                        }
+                        state.page.count += 1
+                        state.section = SectionUpload
+                        state.upload_key = None
+                        state.upload_id = None
+                        state.upload_initiated = None
+                    } else if local == "NextKeyMarker" {
+                        begin_capture(mut state, CaptureKeyMarker, 2)
+                    } else if local == "NextUploadIdMarker" {
+                        begin_capture(mut state, CaptureUploadIdMarker, 2)
+                    }
+                } else {
+                    if local == "Contents" {
+                        if state.page.count == state.page.limit {
+                            return Error(TooLarge)
+                        }
+                        state.page.count += 1
+                        state.section = SectionContents
+                        state.entry_key = None
+                        state.entry_size = None
+                        state.entry_etag = None
+                    } else if state.delimited && local == "NextContinuationToken" {
+                        begin_capture(mut state, CaptureContinuationToken, 2)
+                    }
+                }
+                return Ok(())
+            }
+            if state.depth == 3 {
+                match state.section {
+                    SectionContents => {
+                        if local == "Key" && state.entry_key == None {
+                            begin_capture(mut state, CaptureEntryKey, 3)
+                        } else if local == "Size" && state.entry_size == None {
+                            begin_capture(mut state, CaptureEntrySize, 3)
+                        } else if local == "ETag" && state.entry_etag == None {
+                            begin_capture(mut state, CaptureEntryETag, 3)
+                        }
+                    },
+                    SectionCommonPrefix => {
+                        if local == "Prefix" && state.common_prefix == None {
+                            begin_capture(mut state, CapturePrefix, 3)
+                        }
+                    },
+                    SectionUpload => {
+                        if local == "Key" && state.upload_key == None {
+                            begin_capture(mut state, CaptureUploadKey, 3)
+                        } else if local == "UploadId" && state.upload_id == None {
+                            begin_capture(mut state, CaptureUploadId, 3)
+                        } else if local == "Initiated" && state.upload_initiated == None {
+                            begin_capture(mut state, CaptureUploadInitiated, 3)
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            Ok(())
+        },
+        End(_) => {
+            if state.capture != CaptureNone && state.depth == state.capture_depth {
+                finish_capture(mut state)?
+            }
+            if state.section == SectionError && state.depth == state.error_depth {
+                state.section = SectionNone
+                state.error_closed = true
+            } else if state.depth == 2 {
+                match state.section {
+                    SectionContents => {
+                        let Some(key) = replace(mut state.entry_key, None) else {
+                            return Error(Fatal(Malformed))
+                        }
+                        let Some(size) = replace(mut state.entry_size, None) else {
+                            return Error(Fatal(Malformed))
+                        }
+                        let Some(etag) = replace(mut state.entry_etag, None) else {
+                            return Error(Fatal(Malformed))
+                        }
+                        list.push(mut entries, Entry(key, size, etag))
+                        state.section = SectionNone
+                    },
+                    SectionCommonPrefix => {
+                        let Some(take found) = replace(mut state.common_prefix, None) else {
+                            return Error(Fatal(Malformed))
+                        }
+                        list.push(mut state.page.common_prefixes, take found)
+                        state.section = SectionNone
+                    },
+                    SectionUpload => {
+                        let Some(take key) = replace(mut state.upload_key, None) else {
+                            return Error(Fatal(Malformed))
+                        }
+                        let Some(take upload_id) = replace(mut state.upload_id, None) else {
+                            return Error(Fatal(Malformed))
+                        }
+                        let initiated = replace(mut state.upload_initiated, None)
+                        list.push(
+                            mut state.page.uploads,
+                            MultipartUpload(
+                                key: take key,
+                                upload_id: take upload_id,
+                                initiated: take initiated,
+                            ),
+                        )
+                        state.section = SectionNone
+                    },
+                    _ => {},
+                }
+            } else if state.depth == 1 {
+                state.root_closed = true
+            }
+            state.depth -= 1
+            Ok(())
+        },
+    }
+}
+
+fn feed_listing(
+    mut parser: xml.Stream,
+    mut state: ListingState,
+    chunk: Bytes,
+    mut entries: List[Entry],
+) -> Result[(), Error] {
+    let mut offset = 0u64
+    let total = list.len(chunk)
+    while offset < total {
+        let stop = order.min(offset + LISTING_SLICE_BYTES, total)
+        let events = match xml.feed(mut parser, list.slice(chunk, offset, stop)) {
+            Ok(take batch) => take batch,
+            Error(e) => return Error(listing_xml_error(e)),
         }
-        page.count += 1
-    }
-    if field == Contents {
-        list.push(mut entries, parse_entry(body, prefix, mut scratch)?)
-        return Ok(())
-    }
-    let text = xml_text(body)?
-    match field {
-        CommonPrefix => {
-            let mut key = listing_field_text(text, "Prefix")?
-            relative_listing_key(mut key, prefix)?
-            list.push(mut page.common_prefixes, take key)
-        },
-        UploadEntry => list.push(mut page.uploads, multipart_entry(text, prefix)?),
-        Truncated => {
-            page.truncated = match text {
-                "true" => Some(true),
-                "false" => Some(false),
-                _ => return Error(Fatal(Malformed)),
+        for event in events {
+            apply_listing_event(mut state, event, mut entries)?
+            if state.error_closed {
+                return Ok(())
             }
-        },
-        ContinuationToken => {
-            if text != "" {
-                page.token = Some(listing_text(text)?)
-            }
-        },
-        KeyMarker => {
-            if text != "" {
-                let mut key = listing_text(text)?
-                relative_listing_key(mut key, prefix)?
-                page.key_marker = Some(take key)
-            }
-        },
-        UploadIdMarker => {
-            if text != "" {
-                page.upload_marker = Some(listing_text(text)?)
-            }
-        },
-        _ => return Error(Fatal(Malformed)),
+        }
+        offset = stop
     }
     Ok(())
 }
 
-fn listing(
-    mut c: std.http_client.Connection,
+fn finish_listing_state(
     op: Operation,
-    prefix: String,
-    limit: u32,
-    delimited: bool,
-    mut entries: List[Entry],
-    mut buffer: Bytes,
-    mut probe: Bytes,
-    mut scratch: ListScratch,
-) -> Exchange waits {
-    list.clear(mut buffer)
-    let original = list.len(entries)
-    let multipart = op == S3ListUploads
-    let root = if multipart {
-        b"ListMultipartUploadsResult"
-    } else {
-        b"ListBucketResult"
-    }
-    let mut page = ListingPage(
-        count: 0,
-        limit: int.widen(limit),
-        truncated: None,
-        common_prefixes: list.new(),
-        uploads: list.new(),
-        token: None,
-        key_marker: None,
-        upload_marker: None,
-    )
-    let mut root_qname: Bytes = list.new()
-    let mut closed = false
-    let mut at = 0u64
-    loop {
-        let Some(begin_at) = list.find_byte(buffer, at, list.len(buffer), b'<') else {
-            if list.len(buffer) == list.capacity(buffer) {
-                return Invalid(TooLarge)
-            }
-            list.clear(mut buffer)
-            at = 0
-            match std.http_client.read(mut c, mut buffer) {
-                Ok(0) => break,
-                Ok(_) => continue,
-                Error(e) => return receive_failure(e),
-            }
+    original: u64,
+    take state: ListingState,
+    entries: List[Entry],
+) -> Exchange {
+    if state.error_closed {
+        let response = failure_from_fields(200, state.error_code, state.error_server_time)
+        if list.len(response.code) == 0 {
+            return bad_success(op)
         }
-        match xml_reply.scan_tag(buffer, begin_at) {
-            NeedMore => {
-                consume(mut buffer, begin_at)
-                at = 0
-                if list.len(buffer) == list.capacity(buffer) {
-                    return Invalid(TooLarge)
-                }
-                match std.http_client.read(mut c, mut buffer) {
-                    Ok(0) => return Invalid(Fatal(Malformed)),
-                    Ok(_) => continue,
-                    Error(e) => return receive_failure(e),
-                }
-            },
-            MalformedTag => return Invalid(Fatal(Malformed)),
-            Special(next_at) => {
-                at = next_at
-            },
-            Close(name_start, name_end, local_start, tag_end) => {
-                if list.slice(buffer, local_start, name_end) == root {
-                    if list.len(root_qname) != 0
-                        && list.slice(buffer, name_start, name_end) != root_qname {
-                        return Invalid(Fatal(Malformed))
-                    }
-                    closed = true
-                }
-                at = tag_end
-            },
-            Open(name_start, name_end, local_start, tag_end, self_closing) => {
-                let (field, is_root, embedded_error) = {
-                    let local = list.slice(buffer, local_start, name_end)
-                    (listing_field(local, multipart, delimited), local == root, local == b"Error")
-                }
-                if embedded_error && !closed {
-                    consume(mut buffer, begin_at)
-                    if let Error(e) = collect(mut c, mut buffer, mut probe) {
-                        return receive_failure(e)
-                    }
-                    return interpret_error(op, 200, buffer)
-                }
-                if is_root && !self_closing && list.len(root_qname) == 0 {
-                    root_qname = copy_bytes(list.slice(buffer, name_start, name_end))
-                }
-                if field != Ignore && !closed && list.len(root_qname) != 0 {
-                    if self_closing {
-                        if field == ContinuationToken
-                            || field == KeyMarker
-                            || field == UploadIdMarker {
-                            at = tag_end
-                            continue
-                        }
-                        return Invalid(Fatal(Malformed))
-                    }
-                    let close_result = xml_reply.find_close_tag(
-                        buffer,
-                        tag_end,
-                        list.slice(buffer, name_start, name_end),
-                    )
-                    let Closed(body_end, close_end) = close_result else {
-                        if let MalformedClose = close_result {
-                            return Invalid(Fatal(Malformed))
-                        }
-                        consume(mut buffer, begin_at)
-                        at = 0
-                        if list.len(buffer) == list.capacity(buffer) {
-                            return Invalid(TooLarge)
-                        }
-                        match std.http_client.read(mut c, mut buffer) {
-                            Ok(0) => return Invalid(Fatal(Malformed)),
-                            Ok(_) => continue,
-                            Error(e) => return receive_failure(e),
-                        }
-                    }
-                    let body = list.slice(buffer, tag_end, body_end)
-                    if let Error(
-                        take e,
-                    ) = append_listing_field(
-                        field,
-                        body,
-                        prefix,
-                        mut page,
-                        mut entries,
-                        mut scratch,
-                    ) {
-                        return Invalid(take e)
-                    }
-                    at = close_end
-                } else {
-                    at = tag_end
-                }
-            },
-        }
+        return Refused(take response)
     }
-    let Some(more) = page.truncated else {
+    if !state.saw_root || !state.root_closed {
         return Invalid(Fatal(Malformed))
     }
-    if !closed || list.len(root_qname) == 0 {
+    let ListingState(multipart, delimited, page: take page, ..) = take state
+    let Some(more) = page.truncated else {
         return Invalid(Fatal(Malformed))
     }
     if multipart {
@@ -1228,20 +1348,120 @@ fn listing(
     Received(Listed(Page(truncated: more, after)))
 }
 
-fn status_failure(status: u16, body: Bytes) -> Failure {
-    let mut code: Bytes = list.new()
-    let mut server_time: Option[u64] = None
-    if let Ok(text) = xml_text(body) {
-        if let Some(tag) = xml_reply.xml_field(text, "Code") {
-            code = copy_bytes(string.as_bytes(tag))
-        }
-        if let Some(value) = xml_reply.xml_field(text, "ServerTime") {
-            if let Ok((stamp, _)) = std.time.parse_rfc3339(value) {
-                let seconds = std.time.unix_secs(stamp)
-                if seconds >= 0 {
-                    let sec: u64 = int.narrow(seconds)
-                    server_time = Some(int.saturating_mul(sec, 1000u64))
+pkg fn parse_listing_chunks(
+    op: Operation,
+    prefix: String,
+    limit: u32,
+    delimited: bool,
+    chunks: List[Bytes],
+    mut entries: List[Entry],
+) -> Exchange {
+    let original = list.len(entries)
+    let mut parser = xml.stream(listing_limits())
+    let mut state = listing_state(op == S3ListUploads, delimited, prefix, limit)
+    for chunk in chunks {
+        if !state.error_closed {
+            if let Error(take e) = feed_listing(mut parser, mut state, chunk, mut entries) {
+                if !state.error_closed {
+                    return Invalid(take e)
                 }
+            }
+        }
+    }
+    if !state.error_closed {
+        match xml.finish(mut parser) {
+            Ok(events) => {
+                for event in events {
+                    if let Error(take e) = apply_listing_event(mut state, event, mut entries) {
+                        if !state.error_closed {
+                            return Invalid(take e)
+                        }
+                        break
+                    }
+                }
+            },
+            Error(e) => {
+                if !state.error_closed {
+                    return Invalid(listing_xml_error(e))
+                }
+            },
+        }
+    }
+    finish_listing_state(op, original, take state, entries)
+}
+
+fn listing(
+    mut c: std.http_client.Connection,
+    op: Operation,
+    prefix: String,
+    limit: u32,
+    delimited: bool,
+    mut entries: List[Entry],
+    mut buffer: Bytes,
+) -> Exchange waits {
+    let original = list.len(entries)
+    let mut parser = xml.stream(listing_limits())
+    let mut state = listing_state(op == S3ListUploads, delimited, prefix, limit)
+    let mut drained = 0u64
+    loop {
+        list.clear(mut buffer)
+        match std.http_client.read(mut c, mut buffer) {
+            Ok(0) => break,
+            Ok(_) => {
+                if state.error_closed {
+                    drained = int.saturating_add(drained, list.len(buffer))
+                    if drained > ERROR_DRAIN_LIMIT {
+                        return receive_failure(TooLarge)
+                    }
+                    continue
+                }
+                if let Error(take e) = feed_listing(mut parser, mut state, buffer, mut entries) {
+                    if !state.error_closed {
+                        return Invalid(take e)
+                    }
+                }
+            },
+            Error(e) => return receive_failure(e),
+        }
+    }
+    if !state.error_closed {
+        match xml.finish(mut parser) {
+            Ok(events) => {
+                for event in events {
+                    if let Error(take e) = apply_listing_event(mut state, event, mut entries) {
+                        if !state.error_closed {
+                            return Invalid(take e)
+                        }
+                        break
+                    }
+                }
+            },
+            Error(e) => {
+                if !state.error_closed {
+                    return Invalid(listing_xml_error(e))
+                }
+            },
+        }
+    }
+    finish_listing_state(op, original, take state, entries)
+}
+
+fn failure_from_fields(
+    status: u16,
+    code_text: Option[String],
+    server_time_text: Option[String],
+) -> Failure {
+    let code = match code_text {
+        Some(tag) => copy_bytes(string.as_bytes(tag)),
+        None => list.new(),
+    }
+    let mut server_time: Option[u64] = None
+    if let Some(value) = server_time_text {
+        if let Ok((stamp, _)) = std.time.parse_rfc3339(value) {
+            let seconds = std.time.unix_secs(stamp)
+            if seconds >= 0 {
+                let sec: u64 = int.narrow(seconds)
+                server_time = Some(int.saturating_mul(sec, 1000u64))
             }
         }
     }
@@ -1251,6 +1471,14 @@ fn status_failure(status: u16, body: Bytes) -> Failure {
         status,
         code: take code,
         server_time,
+    )
+}
+
+fn status_failure(status: u16, body: Bytes) -> Failure {
+    failure_from_fields(
+        status,
+        xml_reply.element_text(body, "Code"),
+        xml_reply.element_text(body, "ServerTime"),
     )
 }
 
@@ -1455,20 +1683,9 @@ fn receive_control(
     mut entries: List[Entry],
     mut buffer: Bytes,
     mut probe: Bytes,
-    mut scratch: ListScratch,
 ) -> Exchange waits {
     if (op == S3ListObjects || op == S3ListUploads) && status == 200 {
-        return listing(
-            mut c,
-            op,
-            prefix,
-            list_limit,
-            list_delimited,
-            mut entries,
-            mut buffer,
-            mut probe,
-            mut scratch,
-        )
+        return listing(mut c, op, prefix, list_limit, list_delimited, mut entries, mut buffer)
     }
     list.clear(mut buffer)
     if let Error(e) = collect(mut c, mut buffer, mut probe) {
@@ -1494,17 +1711,13 @@ fn receive_control(
         }
     }
     if op == S3Upload {
-        let Ok(text) = xml_text(buffer) else {
+        let Some(take value) = xml_reply.element_text(buffer, "UploadId") else {
             return Invalid(Fatal(Malformed))
         }
-        let Some(id) = xml_reply.xml_field(text, "UploadId") else {
-            return Invalid(Fatal(Malformed))
-        }
-        let mut value = string.new()
-        return match xml_reply.decode_xml(mut value, id) {
-            Ok(_) if value == "" => Invalid(Fatal(Malformed)),
-            Ok(_) => Received(Initiated(take value)),
-            Error(take e) => Invalid(take e),
+        return if value == "" {
+            Invalid(Fatal(Malformed))
+        } else {
+            Received(Initiated(take value))
         }
     }
     let head = std.http_client.head(c)
@@ -1528,17 +1741,10 @@ fn receive_control(
         return bad_success(op)
     }
     if op == S3Complete || op == S3CompleteConditional {
-        let Ok(text) = xml_text(buffer) else {
+        let Some(tag) = xml_reply.element_text(buffer, "ETag") else {
             return bad_success(op)
         }
-        let Some(tag) = xml_reply.xml_field(text, "ETag") else {
-            return bad_success(op)
-        }
-        let mut decoded = string.new()
-        let Ok(_) = xml_reply.decode_xml(mut decoded, tag) else {
-            return bad_success(op)
-        }
-        info.etag = match wire_request.etag(string.as_bytes(decoded)) {
+        info.etag = match wire_request.etag(string.as_bytes(tag)) {
             Ok(value) => value,
             Error(_) => return bad_success(op),
         }
@@ -2254,7 +2460,6 @@ type Lane: send {
     held: Option[Held],
     wire: WireBuffers,
     control: Bytes,
-    list_parsing: ListScratch,
     probe: Bytes,
     jitter: Bytes,
     skew: i64,
@@ -2466,7 +2671,6 @@ fn exchange_once(
                 to,
                 mut lane.control,
                 mut lane.probe,
-                mut lane.list_parsing,
                 mut seen,
             )
             reclaim_request(mut lane.wire, take wire)
@@ -2524,16 +2728,8 @@ fn proven_answer(
         return false
     }
     let mut tag: Bytes = list.with_capacity(32)
-    for i in 0u64 .. 32 {
-        let hi = std.hex.digit(text[2 * i])
-        if hi == 255 {
-            return false
-        }
-        let lo = std.hex.digit(text[2 * i + 1])
-        if lo == 255 {
-            return false
-        }
-        list.push(mut tag, hi * 16 + lo)
+    if !std.hex.decode(mut tag, text) {
+        return false
     }
     for h in wire.headers {
         if h.name == "authorization" {
@@ -2641,7 +2837,6 @@ fn transact(
     to: u64,
     mut control: Bytes,
     mut probe: Bytes,
-    mut scratch: ListScratch,
     mut seen: AttemptObservation,
 ) -> Exchange waits {
     let uploading = wire_request.uploads_body(op)
@@ -2735,7 +2930,6 @@ fn transact(
         mut job.entries,
         mut control,
         mut probe,
-        mut scratch,
     )
 }
 
@@ -3119,7 +3313,6 @@ fn lane_loop(take setup: LaneStart) waits {
         held: None,
         wire: wire_buffers(),
         control: list.with_capacity(32768),
-        list_parsing: list_scratch(),
         probe: list.with_capacity(1),
         jitter: list.with_capacity(8),
         skew: 0,

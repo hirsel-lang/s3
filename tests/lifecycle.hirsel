@@ -862,3 +862,64 @@ fn lifecycle_classifies_the_host_it_connects_to(clock: Clock) -> Result[(), ()] 
     }
     Ok(())
 }
+
+@test
+fn lifecycle_xml_class_level_boundaries() -> Result[(), ()] {
+    let valid =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><LifecycleConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Rule><ID>r&amp;1</ID><Status>Enabled</Status></Rule></LifecycleConfiguration>"
+    let mut with_bom: Bytes = clone(b"\xef\xbb\xbf")
+    list.append(mut with_bom, string.as_bytes(valid))
+    let Ok(root) = lifecycle_xml.document(with_bom) else {
+        fail("UTF-8 BOM + valid lifecycle XML was rejected")
+    }
+    assert(root.name == "LifecycleConfiguration" && list.len(root.children) == 1)
+    let raw = string.as_bytes(valid)
+    for cut in 0u64 .. list.len(raw) {
+        let Error(MalformedPolicy) = lifecycle_xml.document(list.slice(raw, 0, cut)) else {
+            fail("truncated lifecycle XML was accepted")
+        }
+    }
+    let Ok(
+        _,
+    ) = lifecycle_xml.document(b"<a><b><c><d><e><f><g><h>ok</h></g></f></e></d></c></b></a>") else {
+        fail("depth 8 lifecycle XML was rejected")
+    }
+    let Error(
+        PolicyLimit,
+    ) = lifecycle_xml.document(
+        b"<a><b><c><d><e><f><g><h><i>deep</i></h></g></f></e></d></c></b></a>",
+    ) else {
+        fail("depth 9 lifecycle XML did not report PolicyLimit")
+    }
+    for (
+        sample,
+        expect_unknown,
+    ) in [
+        (b"<LifecycleConfiguration xmlns=\"http://example.invalid/\"/>", true),
+        (b"<LifecycleConfiguration attr=\"1\"/>", true),
+        (b"<LifecycleConfiguration><Rule id=\"1\"/></LifecycleConfiguration>", true),
+        (
+            b"<s3:LifecycleConfiguration xmlns:s3=\"http://s3.amazonaws.com/doc/2006-03-01/\"/>",
+            true,
+        ),
+        (b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><!-- c --><LifecycleConfiguration/>", false),
+        (b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><?pi x?><LifecycleConfiguration/>", false),
+        (b"<LifecycleConfiguration><![CDATA[x]]></LifecycleConfiguration>", false),
+        (b"<!DOCTYPE x><LifecycleConfiguration/>", false),
+        (b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><LifecycleConfiguration/>", false),
+        (b"<LifecycleConfiguration>text<Rule/></LifecycleConfiguration>", false),
+        (b"\xff\xfe<LifecycleConfiguration/>", false),
+    ] {
+        let actual = lifecycle_xml.document(sample)
+        if expect_unknown {
+            let Error(UnknownPolicyField) = actual else {
+                fail("expected UnknownPolicyField for lifecycle XML boundary")
+            }
+        } else {
+            let Error(MalformedPolicy) = actual else {
+                fail("expected MalformedPolicy for lifecycle XML boundary")
+            }
+        }
+    }
+    Ok(())
+}

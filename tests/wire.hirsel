@@ -678,42 +678,85 @@ fn sorted_keys_preserve_the_prefix_and_append_each_key_once() -> Result[(), ()] 
     Ok(())
 }
 
+fn find_bytes_oracle(haystack: Bytes, begin_at: u64, needle: Bytes) -> Option[u64] {
+    let n = list.len(haystack)
+    let m = list.len(needle)
+    if begin_at > n || m > n - begin_at {
+        return None
+    }
+    if m == 0 {
+        return Some(begin_at)
+    }
+    for i in begin_at .. n - m + 1 {
+        if list.slice(haystack, i, i + m) == needle {
+            return Some(i)
+        }
+    }
+    None
+}
+
 @test
-fn xml_tag_boundaries_distinguish_incomplete_and_invalid() -> Result[(), ()] {
-    for text in ["<s:Key a:b='\"/> \t'/>", "<s:Key a:b=\"x>y\" id='1'>", "</s:Key >"] {
+fn xml_reply_and_fragment_behavioral_laws() -> Result[(), ()] {
+    for value in ["", "plain", "a&b<c>d\"e'f", "slash/key?x=1&y=2", "utf8-ሴ-αβγ"] {
+        let mut doc = string.from("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Wrap>")
+        sim_wire.element(mut doc, "Key", value)
+        string.push(mut doc, "</Wrap>")
+        assert(xml_reply.xml_field(doc, "Key") == Some(clone(value)))
+        assert(xml_reply.has_element(string.as_bytes(doc), b"Key"))
+        assert(!xml_reply.has_element(string.as_bytes(doc), b"Error"))
+    }
+    for text in [
+        "<s:Key xmlns:s=\"urn:t\" a:b='\"/> \t' xmlns:a=\"urn:a\"/>",
+        "<s:Key xmlns:s=\"urn:t\" a:b=\"x>y\" xmlns:a=\"urn:a\" id='1'>ok</s:Key >",
+    ] {
         let raw = string.as_bytes(text)
-        for end in 1u64 .. list.len(raw) {
-            let NeedMore = xml_reply.scan_tag(list.slice(raw, 0, end), 0) else {
-                return Error(())
+        for end in 0u64 .. list.len(raw) {
+            let prefix = string.from_utf8(clone(list.slice(raw, 0, end)))
+            if let Ok(s) = prefix {
+                assert(xml_reply.xml_field(s, "Key") == None)
             }
+            assert(!xml_reply.has_element(list.slice(raw, 0, end), b"Key"))
         }
-        match xml_reply.scan_tag(raw, 0) {
-            Open(name_start, name_end, local_start, tag_end, self_closing) => {
-                assert(name_start == 1 && name_end == 6 && local_start == 3)
-                assert(tag_end == list.len(raw) && self_closing == (raw[tag_end - 2] == b'/'))
-            },
-            Close(name_start, name_end, local_start, tag_end) => {
-                assert(name_start == 2 && name_end == 7 && local_start == 4)
-                assert(tag_end == list.len(raw))
-            },
-            _ => return Error(()),
-        }
+        assert(xml_reply.xml_field(text, "Key") != None)
+        assert(xml_reply.has_element(raw, b"Key"))
     }
-    for text in ["<a:b:c>", "</a:b:c>", "<a b:c:d=''>", "<a: >", "</a: >", "<a b: >"] {
-        let MalformedTag = xml_reply.scan_tag(string.as_bytes(text), 0) else {
-            return Error(())
-        }
+    assert(xml_reply.xml_field("<Key><Child/></Key>", "Key") == None)
+    assert(xml_reply.has_element(b"<Key><Child/></Key>", b"Key"))
+    for bad in [
+        "<a:b:c/>",
+        "<a b:c:d=''/>",
+        "<a: />",
+        "<a b: />",
+        "<!DOCTYPE x><Key>v</Key>",
+        "<s:Key>unbound</s:Key>",
+        "<Key id=\"x<\">v</Key>",
+        "<Key id='x<'>v</Key>",
+    ] {
+        assert(xml_reply.xml_field(bad, "Key") == None)
+        assert(!xml_reply.has_element(string.as_bytes(bad), b"Key"))
     }
-    for quote in ["'", "\""] {
-        let mut value = string.new()
-        for _ in 0u64 .. 65 {
-            for tail in ["", "\(quote)>"] {
-                let text = "<Key id=\(quote)\(value)<\(tail)"
-                let MalformedTag = xml_reply.scan_tag(string.as_bytes(text), 0) else {
-                    return Error(())
-                }
-            }
-            string.push(mut value, "x")
+    let mut long_haystack: Bytes = list.new()
+    for _ in 0u64 .. 40 {
+        list.append(mut long_haystack, b"ab")
+    }
+    list.append(mut long_haystack, b"abcde")
+    for (
+        haystack,
+        needle,
+    ) in [
+        (clone(b""), clone(b"")),
+        (clone(b""), clone(b"a")),
+        (clone(b"aaaaab"), clone(b"aab")),
+        (clone(b"ababa"), clone(b"aba")),
+        (clone(long_haystack), clone(b"abcde")),
+        (clone(long_haystack), clone(b"ab")),
+        (clone(long_haystack), clone(b"zzzz")),
+    ] {
+        for begin_at in 0u64 .. list.len(haystack) + 3 {
+            assert(
+                xml_reply.fragment(haystack, begin_at, needle)
+                    == find_bytes_oracle(haystack, begin_at, needle),
+            )
         }
     }
     Ok(())

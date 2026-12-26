@@ -293,9 +293,7 @@ fn rooted(
     let Ok(tag) = secret.hmac_sha256(prover, message) else {
         return None
     }
-    let mut text = string.new()
-    sim_wire.hex(mut text, tag)
-    Some(take text)
+    Some(std.sha256.hex_of(tag))
 }
 
 const PORT_HEADER_BYTES: u64 = 32
@@ -1019,76 +1017,103 @@ fn put_part(mut upload: Upload, n: u64, take body: Bytes) -> Response {
     take response
 }
 
-fn consume(s: String, mut at: u64, wanted: String) -> bool noalloc {
-    while at < string.byte_len(s)
-        && list.contains(string.as_bytes(" \t\r\n"), string.as_bytes(s)[at]) {
-        at += 1
+fn only_xml_space(text: String) -> bool noalloc {
+    for ch in string.as_bytes(text) {
+        if ch != b' ' && ch != b'\t' && ch != b'\r' && ch != b'\n' {
+            return false
+        }
     }
-    if string.find(s, at, wanted) != Some(at) {
-        return false
-    }
-    at += string.byte_len(wanted)
     true
 }
 
-fn tag_value(
-    s: String,
-    mut at: u64,
-    open: String,
-    close: String,
-) -> Option[View[String]] in s noalloc {
-    if !consume(s, mut at, open) {
-        return None
+fn leaf_text(nodes: List[xml.Node], index: u64) -> Option[String] {
+    let mut out = string.new()
+    let mut child = nodes[index].first_child
+    while let Some(ci) = child {
+        match nodes[ci].content {
+            Characters(chunk) => string.push(mut out, chunk),
+            _ => return None,
+        }
+        child = nodes[ci].next_sibling
     }
-    let end = string.find(s, at, close)?
-    let value = string.slice(s, at, end)
-    at = end + string.byte_len(close)
-    Some(value)
+    Some(take out)
 }
 
 fn gather(upload: Upload, raw: Bytes, max_body: u64) -> Result[Bytes, String] {
-    let Some(s) = string.view_utf8(raw) else {
+    let Ok(doc) = xml.parse(clone(raw), xml_reply.reply_limits(list.len(raw))) else {
         return Error(string.from("MalformedXML"))
     }
-    let mut at = 0u64
-    if !consume(s, mut at, "<CompleteMultipartUpload>") {
+    let nodes = xml.nodes(doc)
+    let root_index = xml.root(doc)
+    let Tag(root) = nodes[root_index].content else {
+        return Error(string.from("MalformedXML"))
+    }
+    if root.name.local != "CompleteMultipartUpload" {
         return Error(string.from("MalformedXML"))
     }
     let mut previous = 0u64
     let mut total = 0u64
     let mut selected: List[u64] = list.new()
-    while consume(s, mut at, "<Part>") {
-        let Some(number) = tag_value(s, mut at, "<PartNumber>", "</PartNumber>") else {
-            return Error(string.from("MalformedXML"))
+    let mut child = nodes[root_index].first_child
+    while let Some(ci) = child {
+        match nodes[ci].content {
+            Characters(text) => if !only_xml_space(text) {
+                return Error(string.from("MalformedXML"))
+            },
+            Tag(part) if part.name.local == "Part" => {
+                let mut part_number: Option[String] = None
+                let mut part_etag: Option[String] = None
+                let mut field = nodes[ci].first_child
+                while let Some(fi) = field {
+                    match nodes[fi].content {
+                        Characters(text) => if !only_xml_space(text) {
+                            return Error(string.from("MalformedXML"))
+                        },
+                        Tag(f) if f.name.local == "PartNumber" && part_number == None => {
+                            let Some(take v) = leaf_text(nodes, fi) else {
+                                return Error(string.from("MalformedXML"))
+                            }
+                            part_number = Some(take v)
+                        },
+                        Tag(f) if f.name.local == "ETag" && part_etag == None => {
+                            let Some(take v) = leaf_text(nodes, fi) else {
+                                return Error(string.from("MalformedXML"))
+                            }
+                            part_etag = Some(take v)
+                        },
+                        Remark(_) | InstructionNode(_) => {},
+                        _ => return Error(string.from("MalformedXML")),
+                    }
+                    field = nodes[fi].next_sibling
+                }
+                let (Some(number), Some(expected)) = (take part_number, take part_etag) else {
+                    return Error(string.from("MalformedXML"))
+                }
+                let Some(n) = sim_wire.u64_field(number) else {
+                    return Error(string.from("InvalidPart"))
+                }
+                if n <= previous {
+                    return Error(string.from("InvalidPartOrder"))
+                }
+                let Some(saved) = map.get(upload.parts, n) else {
+                    return Error(string.from("InvalidPart"))
+                }
+                if expected != saved.etag {
+                    return Error(string.from("InvalidPart"))
+                }
+                if list.len(saved.data) > max_body - total {
+                    return Error(string.from("EntityTooLarge"))
+                }
+                total += list.len(saved.data)
+                list.push(mut selected, n)
+                previous = n
+            },
+            Remark(_) | InstructionNode(_) => {},
+            _ => return Error(string.from("MalformedXML")),
         }
-        let Some(n) = sim_wire.u64_field(number) else {
-            return Error(string.from("InvalidPart"))
-        }
-        let Some(expected) = tag_value(s, mut at, "<ETag>", "</ETag>") else {
-            return Error(string.from("MalformedXML"))
-        }
-        if !consume(s, mut at, "</Part>") {
-            return Error(string.from("MalformedXML"))
-        }
-        if n <= previous {
-            return Error(string.from("InvalidPartOrder"))
-        }
-        let Some(saved) = map.get(upload.parts, n) else {
-            return Error(string.from("InvalidPart"))
-        }
-        if expected != saved.etag {
-            return Error(string.from("InvalidPart"))
-        }
-        if list.len(saved.data) > max_body - total {
-            return Error(string.from("EntityTooLarge"))
-        }
-        total += list.len(saved.data)
-        list.push(mut selected, n)
-        previous = n
+        child = nodes[ci].next_sibling
     }
-    if previous == 0
-        || !consume(s, mut at, "</CompleteMultipartUpload>")
-        || at != string.byte_len(s) {
+    if previous == 0 {
         return Error(string.from("MalformedXML"))
     }
     let mut data: Bytes = list.with_capacity(total)

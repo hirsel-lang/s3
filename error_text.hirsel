@@ -84,24 +84,19 @@ fn push_reason(mut out: String, r: Reason) {
 // S3 codes are identifiers, and the rest of an error body (Message,
 // AWSAccessKeyId, StringToSign, CanonicalRequest) never reaches the text.
 fn push_s3_code(mut out: String, body: Bytes) {
-    let FoundElement(body_start, body_end, ..) = xml_reply.find_element(body, 0, b"Code") else {
+    let Some(code) = xml_reply.element_text(body, "Code") else {
         return
     }
-    let len = body_end - body_start
+    let octets = string.as_bytes(code)
+    let len = list.len(octets)
     if len == 0 || len > S3_CODE_MAX {
         return
     }
-    let mut at = body_start
-    while at < body_end {
-        let b = body[at]
+    for b in octets {
         let alnum = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9')
         if !alnum {
             return
         }
-        at += 1
-    }
-    let Some(code) = string.view_utf8(list.slice(body, body_start, body_end)) else {
-        return
     }
     string.push(mut out, ", ")
     string.push(mut out, code)

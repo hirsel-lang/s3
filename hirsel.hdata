@@ -35,11 +35,30 @@ pkg_v1.Workspace(
                     package: "hirsel.ai/aws_sigv4",
                     major: 1,
                     root: "sha256:8d73dc17e3960daa161782080e92dcfec28ae64ee912c328b5818ea433734118",
-                    locator: Git(url: "https://github.com/hirsel-lang/aws_sigv4", rev: "8a58401647efe6968e26ae4fb0e255d95a379d7c", reference: None, dir: None),
+                    locator: Git(
+                        url: "https://github.com/hirsel-lang/aws_sigv4",
+                        rev: "8a58401647efe6968e26ae4fb0e255d95a379d7c",
+                        reference: None,
+                        dir: None,
+                    ),
                     authority: [],
                 ),
             ),
             ("std", Toolchain(package: "std", major: 1, authority: [])),
+            (
+                "xml",
+                Published(
+                    package: "hirsel.ai/xml",
+                    major: 2,
+                    root: "sha256:266f655caaca0df82dda81dbf7665305bc6d8ccbc84d6de1c05ea214fc9758ad",
+                    locator: Git(
+                        url: "https://github.com/hirsel-lang/formats",
+                        rev: "7f5c3de21046a33f6993d8d474950e30cd3370f9",
+                        dir: Some("packages/xml"),
+                    ),
+                    authority: [],
+                ),
+            ),
         ],
         tests: Some(Tests(
             sources: [
@@ -55,11 +74,17 @@ pkg_v1.Workspace(
                 ("tests/error_text.hirsel", "laws_error_text"),
             ],
             root_limit: Some(536870912),
-            grants: [Clock, Tasks, Cred(parameter: "credential", source: "sealed:reservation", policy: "kdf")],
-            runs: [(
-                "hirsel.ai/s3@2/s3/start_admits_its_reservation",
-                TestRun(sealed_creds: Some([("credential", "tests/reservation.json")])),
-            )],
+            grants: [
+                Clock,
+                Tasks,
+                Cred(parameter: "credential", source: "sealed:reservation", policy: "kdf"),
+            ],
+            runs: [
+                (
+                    "hirsel.ai/s3@2/s3/start_admits_its_reservation",
+                    TestRun(sealed_creds: Some([("credential", "tests/reservation.json")])),
+                ),
+            ],
         )),
     )),
 )
