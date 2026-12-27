@@ -120,6 +120,15 @@ jobs:
         hirsel.ai/s3@2/s3/start_admits_its_reservation
         hirsel.ai/s3@2/s3/xml10_character_references
         hirsel.ai/s3@2/s3/xml_field_and_parsers_handle_attributes_self_closing_and_namespaces
+        hirsel.ai/s3@2/laws_lifecycle/lifecycle_xml_class_level_boundaries
+        hirsel.ai/s3@2/laws_sim/multipart_completion_uses_only_validated_parts_in_order
+        hirsel.ai/s3@2/laws_sim/multipart_listing_orders_ids_lexically_within_keys
+        hirsel.ai/s3@2/laws_wire/content_range_delimiters_and_inclusive_endpoints
+        hirsel.ai/s3@2/laws_wire/percent_encoding_matches_octet_oracle
+        hirsel.ai/s3@2/laws_wire/sorted_keys_preserve_the_prefix_and_append_each_key_once
+        hirsel.ai/s3@2/laws_wire/xml_reply_and_fragment_behavioral_laws
+        hirsel.ai/s3@2/s3/streaming_listing_chunk_invariance_and_adversarial_xml
+        hirsel.ai/s3@2/sim/loopback_reuses_only_the_authenticated_utc_day_and_root
       floors: |-
         {". --grant Clock --grant Tasks --grant 'Cred:credential=sealed:reservation kdf'":94}
       corpus: |-
