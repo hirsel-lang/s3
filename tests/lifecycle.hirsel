@@ -192,7 +192,7 @@ fn authenticated_owner(
         match std.http1.request(wire, mut head) {
             Complete => break,
             Partial => (),
-            _ => fail("invalid lifecycle request"),
+            std.http1.Bad | std.http1.TooLarge => fail("invalid lifecycle request"),
         }
         let room = 4096 - list.len(wire)
         assert(room > 0)
@@ -275,7 +275,20 @@ fn peer(take job: PeerJob) waits {
             match host.send_pair(mut output, list.slice(data, at, list.len(data)), b"", until) {
                 // A head refusal can close before the fixture finishes sending the body.
                 Error(Reset) => break,
-                Error(_) => fail("fixture could not send response \(i)"),
+                Error(
+                    Denied
+                        | Refused
+                        | Unreachable
+                        | InUse
+                        | TimedOut
+                        | Aborted
+                        | Other(..)
+                        | Tls(..)
+                        | BoundNotListening(..)
+                        | Oversize(..)
+                        | Exhausted
+                        | NoSpace,
+                ) => fail("fixture could not send response \(i)"),
                 Ok(sent) => {
                     assert(sent > 0)
                     at += sent
@@ -752,7 +765,52 @@ fn endpoint_class(
         (Error(MissingOwner), Ok(_)) => "aws",
         (Ok(_), Error(UnexpectedOwner)) => "other",
         (Error(UnsupportedBinding), Error(UnsupportedBinding)) => "refused",
-        _ => "inconsistent",
+        (
+            Ok(..)
+                | Error(
+                    lifecycle_reader.UnsupportedBinding
+                        | lifecycle_reader.MissingOwner
+                        | lifecycle_reader.UnexpectedOwner
+                        | lifecycle_reader.InvalidOwner
+                        | lifecycle_reader.InvalidPrefix
+                        | lifecycle_reader.ExpiredCredential
+                        | lifecycle_reader.SigningFailed
+                        | lifecycle_reader.DeadlinePassed
+                        | lifecycle_reader.ResolveFailure(..)
+                        | lifecycle_reader.HttpFailure(..)
+                        | lifecycle_reader.ResponseTooLarge
+                        | lifecycle_reader.InvalidResponse
+                        | lifecycle_reader.AmbiguousAbsence
+                        | lifecycle_reader.BucketMissing
+                        | lifecycle_reader.UnsupportedOperation
+                        | lifecycle_reader.UnexpectedStatus(..)
+                        | lifecycle_reader.MalformedPolicy
+                        | lifecycle_reader.UnknownPolicyField
+                        | lifecycle_reader.PolicyLimit,
+                ),
+            Ok(..)
+                | Error(
+                    lifecycle_reader.UnsupportedBinding
+                        | lifecycle_reader.MissingOwner
+                        | lifecycle_reader.UnexpectedOwner
+                        | lifecycle_reader.InvalidOwner
+                        | lifecycle_reader.InvalidPrefix
+                        | lifecycle_reader.ExpiredCredential
+                        | lifecycle_reader.SigningFailed
+                        | lifecycle_reader.DeadlinePassed
+                        | lifecycle_reader.ResolveFailure(..)
+                        | lifecycle_reader.HttpFailure(..)
+                        | lifecycle_reader.ResponseTooLarge
+                        | lifecycle_reader.InvalidResponse
+                        | lifecycle_reader.AmbiguousAbsence
+                        | lifecycle_reader.BucketMissing
+                        | lifecycle_reader.UnsupportedOperation
+                        | lifecycle_reader.UnexpectedStatus(..)
+                        | lifecycle_reader.MalformedPolicy
+                        | lifecycle_reader.UnknownPolicyField
+                        | lifecycle_reader.PolicyLimit,
+                )
+        ) => "inconsistent",
     }
 }
 

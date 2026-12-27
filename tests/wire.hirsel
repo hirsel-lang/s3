@@ -64,11 +64,11 @@ fn read_request(mut input: ReadHalf, until: Until) -> Option[Seen] waits {
         match std.http1.request(wire, mut head) {
             Complete => break,
             Partial => {},
-            _ => fail("the client sent a malformed request"),
+            std.http1.Bad | std.http1.TooLarge => fail("the client sent a malformed request"),
         }
         match host.recv_bounded(mut input, mut wire, 65536 - list.len(wire), until) {
             Ok(n) if n != 0 => {},
-            _ => return None,
+            Ok(..) | Error(..) => return None,
         }
     }
     let fields = option.unwrap(sim_wire.parse_headers(wire, head))
@@ -76,7 +76,7 @@ fn read_request(mut input: ReadHalf, until: Until) -> Option[Seen] waits {
     while list.len(wire) < end {
         match host.recv_bounded(mut input, mut wire, end - list.len(wire), until) {
             Ok(n) if n != 0 => {},
-            _ => return None,
+            Ok(..) | Error(..) => return None,
         }
     }
     let mut line = string.from("")
@@ -394,7 +394,9 @@ fn ending(outcome: Result[s3.Created, s3.Error]) -> Ending {
         Ok(Created(_)) => Stored,
         Ok(Exists) => Existed,
         Error(Uncertain(_)) => Unsure,
-        Error(_) => Refused,
+        Error(
+            s3.Fatal(..) | s3.Retriable(..) | s3.TooLarge | s3.NotFound | s3.Precondition,
+        ) => Refused,
     }
 }
 
@@ -592,7 +594,84 @@ fn refusals_are_never_successes(tasks: Tasks) -> Result[(), ()] waits {
                         Error(Fatal(Status(c, _))),
                         Error(Fatal(Status(d, _))),
                     ) => assert(a == status && b == status && c == status && d == status),
-                    _ => fail("a redirect was not reported"),
+                    (
+                        Ok(..)
+                            | Error(
+                                s3.Fatal(
+                                    s3.Status(..)
+                                        | s3.Net(..)
+                                        | s3.Http(..)
+                                        | s3.CredentialRefresh(..)
+                                        | s3.Source(..)
+                                        | s3.Malformed
+                                        | s3.Deadline
+                                        | s3.Cancelled
+                                        | s3.Lanes,
+                                )
+                                    | s3.Retriable(..)
+                                    | s3.Uncertain(..)
+                                    | s3.TooLarge
+                                    | s3.NotFound
+                                    | s3.Precondition,
+                            ),
+                        Ok(..)
+                            | Error(
+                                s3.Fatal(
+                                    s3.Status(..)
+                                        | s3.Net(..)
+                                        | s3.Http(..)
+                                        | s3.CredentialRefresh(..)
+                                        | s3.Source(..)
+                                        | s3.Malformed
+                                        | s3.Deadline
+                                        | s3.Cancelled
+                                        | s3.Lanes,
+                                )
+                                    | s3.Retriable(..)
+                                    | s3.Uncertain(..)
+                                    | s3.TooLarge
+                                    | s3.NotFound
+                                    | s3.Precondition,
+                            ),
+                        Ok(..)
+                            | Error(
+                                s3.Fatal(
+                                    s3.Status(..)
+                                        | s3.Net(..)
+                                        | s3.Http(..)
+                                        | s3.CredentialRefresh(..)
+                                        | s3.Source(..)
+                                        | s3.Malformed
+                                        | s3.Deadline
+                                        | s3.Cancelled
+                                        | s3.Lanes,
+                                )
+                                    | s3.Retriable(..)
+                                    | s3.Uncertain(..)
+                                    | s3.TooLarge
+                                    | s3.NotFound
+                                    | s3.Precondition,
+                            ),
+                        Ok(..)
+                            | Error(
+                                s3.Fatal(
+                                    s3.Status(..)
+                                        | s3.Net(..)
+                                        | s3.Http(..)
+                                        | s3.CredentialRefresh(..)
+                                        | s3.Source(..)
+                                        | s3.Malformed
+                                        | s3.Deadline
+                                        | s3.Cancelled
+                                        | s3.Lanes,
+                                )
+                                    | s3.Retriable(..)
+                                    | s3.Uncertain(..)
+                                    | s3.TooLarge
+                                    | s3.NotFound
+                                    | s3.Precondition,
+                            )
+                    ) => fail("a redirect was not reported"),
                 }
             },
         )

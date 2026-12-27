@@ -172,7 +172,10 @@ fn link_op(op: Operation) -> u8 noalloc {
         S3Head => 14,
         S3ListUploads => 15,
         S3EraseVersion => 16,
-        _ => 0,
+        wire_request.S3Open
+            | wire_request.S3GetBucketLocation
+            | wire_request.S3GetBucketVersioning
+            | wire_request.S3GetBucketLifecycle => 0,
     }
 }
 
@@ -804,7 +807,7 @@ pub fn link_urgent(control: PoolControl, link: LinkId, urgent: bool) -> bool {
     match channel.try_send(control.admission, Mark(link, urgent)) {
         Ok(()) => true,
         Error(Full(_)) => false,
-        Error(_) => true,
+        Error(Closed(..)) => true,
     }
 }
 
@@ -816,7 +819,7 @@ pub fn end_link(control: PoolControl, link: LinkId) -> bool {
     match channel.try_send(control.admission, Close(link)) {
         Ok(()) => true,
         Error(Full(_)) => false,
-        Error(_) => true,
+        Error(Closed(..)) => true,
     }
 }
 
@@ -1087,7 +1090,7 @@ resource type Flight: send {
                     let _ = channel.try_send(back, false)
                 },
                 Ok(Chunk(_)) => {},
-                _ => break,
+                Ok(Finished(..) | LaneFailed(..)) | Error(..) => break,
             }
         }
     }
@@ -1117,11 +1120,23 @@ fn server_receive(mut wire: ServerWire) -> Option[LinkCall] waits {
                     }
                     Some(Chunk(take block))
                 },
-                take other => {
+                Call(take value) => {
                     if raw_len != 0 {
                         return None
                     }
-                    Some(take other)
+                    Some(Call(take value))
+                },
+                Pin(value) => {
+                    if raw_len != 0 {
+                        return None
+                    }
+                    Some(Pin(value))
+                },
+                Unpin => {
+                    if raw_len != 0 {
+                        return None
+                    }
+                    Some(Unpin)
                 },
             }
         },
@@ -1138,7 +1153,9 @@ fn server_send(mut wire: ServerWire, take reply: LinkReply) -> bool waits {
             let codec: std.codec.Codec[LinkReply] = std.codec.of()
             let (record, raw): (LinkReply, Bytes) = match take reply {
                 Data(take data) => (Data(list.new()), take data),
-                take other => (take other, list.new()),
+                Pull(offset, length) => (Pull(offset, length), list.new()),
+                Listed(key, size, take etag) => (Listed(key, size, take etag), list.new()),
+                Done(take outcome) => (Done(take outcome), list.new()),
             }
             let Ok(body_len) = std.codec.encoded_len(codec, record) else {
                 return false
@@ -1170,7 +1187,7 @@ fn link_loop(take setup: (LinkServer, ServerWire)) waits {
                 Ok(()) => true,
                 Error(_) => false,
             },
-            _ => false,
+            None | Some(s3.Call(..) | s3.Chunk(..) | s3.Pin(..) | s3.Unpin) => false,
         }
         if !keep {
             break
@@ -1258,7 +1275,7 @@ fn serve_call(mut s: LinkServer, mut w: ServerWire, take request: LinkRequest) -
                             Some(Chunk(take data)) => {
                                 block = Some(take data)
                             },
-                            _ => {
+                            None | Some(s3.Call(..) | s3.Chunk(..) | s3.Pin(..) | s3.Unpin) => {
                                 reachable = false
                             },
                         }
@@ -1285,7 +1302,8 @@ fn serve_call(mut s: LinkServer, mut w: ServerWire, take request: LinkRequest) -
                 let _ = take in_flight
                 return reachable && finish_call(mut w, take reply)
             },
-            _ => {
+            Ok(s3.Finished(..) | s3.LaneFailed(..) | s3.Pull(..) | s3.Chunk(..) | s3.Again(..))
+                | Error(..) => {
                 in_flight.events = None
                 let _ = take in_flight
                 return reachable && reply_done(mut w, Failed(link_failure(Uncertain(Cancelled))))
@@ -1312,7 +1330,14 @@ fn finish_call(mut w: ServerWire, take reply: Reply) -> bool waits {
         Ok(NotModified) => Unchanged,
         Ok(Listed(page)) => Paged(page.truncated),
         Ok(Initiated(take id)) => Begun(take id),
-        Ok(_) => Failed(link_failure(Fatal(Malformed))),
+        Ok(
+            s3.Headed(..)
+                | s3.Handed(..)
+                | s3.BucketSetting(..)
+                | s3.BucketDocument(..)
+                | s3.Delimited(..)
+                | s3.Pending(..),
+        ) => Failed(link_failure(Fatal(Malformed))),
         Error(take e) => Failed(link_failure(e)),
     }
     reply_done(mut w, take outcome)
@@ -1462,7 +1487,19 @@ fn link_query(op: Operation, query: String, page: u32, mut names: List[String]) 
         S3Part => ["partNumber", "uploadId", "", ""],
         S3Complete | S3CompleteConditional | S3Abort => ["uploadId", "", "", ""],
         S3ListObjects => ["list-type", "max-keys", "prefix", "start-after"],
-        _ => ["", "", "", ""],
+        wire_request.S3Open
+            | wire_request.S3Fetch
+            | wire_request.S3FetchRange
+            | wire_request.S3FetchChanged
+            | wire_request.S3Put
+            | wire_request.S3PutConditional
+            | wire_request.S3PutIf
+            | wire_request.S3Erase
+            | wire_request.S3Head
+            | wire_request.S3ListUploads
+            | wire_request.S3GetBucketLocation
+            | wire_request.S3GetBucketVersioning
+            | wire_request.S3GetBucketLifecycle => ["", "", "", ""],
     }
     let mut out = string.with_capacity(string.byte_len(query) + 16)
     let text = string.as_bytes(query)
@@ -1810,7 +1847,9 @@ fn relay_send(mut wire: RelayWire, take call: LinkCall, raw: Bytes) -> bool wait
                     list.append(mut block, raw)
                     Chunk(take block)
                 },
-                take other => take other,
+                Call(take request) => Call(take request),
+                Pin(wait_ns) => Pin(wait_ns),
+                Unpin => Unpin,
             }
             match conn.send(calls, take item) {
                 Ok(()) => true,
@@ -1850,7 +1889,9 @@ fn relay_receive(
                 }
                 Some(Data(list.new()))
             },
-            Ok(take other) => Some(take other),
+            Ok(Pull(offset, length)) => Some(Pull(offset, length)),
+            Ok(Listed(key, size, take etag)) => Some(Listed(key, size, take etag)),
+            Ok(Done(take outcome)) => Some(Done(take outcome)),
             Error(Closed) => None,
             Error(Capacity(_)) => fail("relayed lane cannot hold a link reply"),
         },
@@ -1890,7 +1931,21 @@ fn relay_pin(mut wire: RelayWire, wait_ns: u64) -> Result[(), Error] waits {
         Some(Done(Pinned)) => Ok(()),
         Some(Done(Failed(take f))) => Error(from_link(take f)),
         None => Error(Retriable(Cancelled)),
-        _ => Error(Fatal(Malformed)),
+        None
+            | Some(
+                s3.Pull(..)
+                    | s3.Data(..)
+                    | s3.Listed(..)
+                    | s3.Done(
+                        s3.Stored(..)
+                            | s3.Kept
+                            | s3.Unchanged
+                            | s3.Paged(..)
+                            | s3.Begun(..)
+                            | s3.Pinned
+                            | s3.Failed(..),
+                    ),
+            ) => Error(Fatal(Malformed)),
     }
 }
 
@@ -1946,7 +2001,7 @@ fn relay_job(mut wire: RelayWire, clock: Clock, mut job: Job) -> Result[Value, E
     let codec: std.codec.Codec[LinkCall] = std.codec.of()
     match std.codec.encoded_len(codec, call) {
         Ok(n) if n <= LINK_RECORD_BYTES => {},
-        _ => return Error(TooLarge),
+        Ok(..) | Error(..) => return Error(TooLarge),
     }
     let lost: Error = if body
         || job.op == S3Erase
@@ -1982,7 +2037,7 @@ fn relay_job(mut wire: RelayWire, clock: Clock, mut job: Job) -> Result[Value, E
                                 local = Some(take e)
                                 list.new()
                             },
-                            Error(_) => {
+                            Error(s3.Received(..) | s3.Refused(..)) => {
                                 local = Some(Fatal(Source(ReadFailed)))
                                 list.new()
                             },

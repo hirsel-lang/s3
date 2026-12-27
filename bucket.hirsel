@@ -165,7 +165,20 @@ pub fn finish(take b: Bucket) -> sim.Report waits {
     match sim.clients_open(endpoint) {
         Ok(false) | Error(Reset) => (),
         Ok(true) => fail(OPEN_CLIENT),
-        Error(_) => fail("s3.bucket.finish: the bucket's server did not answer the client query"),
+        Error(
+            Denied
+                | Refused
+                | Unreachable
+                | InUse
+                | TimedOut
+                | Aborted
+                | Other(..)
+                | Tls(..)
+                | BoundNotListening(..)
+                | Oversize(..)
+                | Exhausted
+                | NoSpace,
+        ) => fail("s3.bucket.finish: the bucket's server did not answer the client query"),
     }
     let _ = channel.send(stop, ())
     let report = joined("server", task.join(take server))

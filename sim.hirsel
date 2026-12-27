@@ -455,7 +455,17 @@ pub fn clients_open(e: Endpoint) -> Result[bool, NetError] waits {
     match host.connect_unix(e.network, "clients", CLIENTS_PATH, Never) {
         Error(Refused) => Ok(false),
         Error(InUse) => Ok(true),
-        Error(problem) => Error(problem),
+        Error(Denied) => Error(Denied),
+        Error(Unreachable) => Error(Unreachable),
+        Error(Reset) => Error(Reset),
+        Error(TimedOut) => Error(TimedOut),
+        Error(Aborted) => Error(Aborted),
+        Error(Exhausted) => Error(Exhausted),
+        Error(NoSpace) => Error(NoSpace),
+        Error(Other(code)) => Error(Other(code)),
+        Error(Tls(e)) => Error(Tls(e)),
+        Error(BoundNotListening(e)) => Error(BoundNotListening(e)),
+        Error(Oversize(max)) => Error(Oversize(max)),
         Ok(_) => Error(Denied),
     }
 }
@@ -477,7 +487,18 @@ pub fn requested(e: Endpoint, method: String, key: String, nth: u64) -> Result[(
     string.push(mut name, key)
     match host.connect_unix(e.network, name, REQUESTED_PATH, Never) {
         Error(Refused) => Ok(()),
-        Error(problem) => Error(problem),
+        Error(Denied) => Error(Denied),
+        Error(Unreachable) => Error(Unreachable),
+        Error(InUse) => Error(InUse),
+        Error(Reset) => Error(Reset),
+        Error(TimedOut) => Error(TimedOut),
+        Error(Aborted) => Error(Aborted),
+        Error(Exhausted) => Error(Exhausted),
+        Error(NoSpace) => Error(NoSpace),
+        Error(Other(code)) => Error(Other(code)),
+        Error(Tls(e)) => Error(Tls(e)),
+        Error(BoundNotListening(e)) => Error(BoundNotListening(e)),
+        Error(Oversize(max)) => Error(Oversize(max)),
         Ok(_) => Error(Denied),
     }
 }
@@ -544,7 +565,28 @@ fn conditional_failure(
             return Some(error(409, "ConditionalRequestConflict"))
         },
         (IgnoreConditions, _) => return None,
-        _ => (),
+        (
+            Clean
+                | ResetBeforeBody
+                | ResetAfterBody
+                | Stall(..)
+                | InternalError
+                | SlowDown
+                | CompleteError
+                | CompleteExpired
+                | MalformedComplete
+                | CutResponse(..)
+                | RequireResume(..)
+                | Conflict
+                | DeleteConflict
+                | IgnoreConditions
+                | MissingTag
+                | WeakTag
+                | WrongTag
+                | WrongRange
+                | ShortRange,
+            _
+        ) => (),
     }
     let old = map.get(bucket.objects, req.target.key)
     // A key with no current object, or whose current version is a delete
@@ -800,7 +842,17 @@ fn list_uploads(uploads: Map[String, Upload], query: Map[String, String]) -> Res
 fn keeps_versions(rules: Rules) -> bool noalloc {
     match rules.protection {
         VersioningSuspended | VersioningOff => false,
-        _ => true,
+        Protected
+            | NoNoncurrentRule
+            | NoncurrentDays(..)
+            | NewerNoncurrentVersions(..)
+            | KeepsDeleteMarkers
+            | TaggedRule
+            | ExpiresCurrent
+            | InspectionDenied
+            | InspectionUnknown
+            | MayPurge
+            | Answers(..) => true,
     }
 }
 
@@ -944,11 +996,33 @@ fn lifecycle_document(protection: Protection) -> String {
     let mut filter = string.from("<Prefix></Prefix>")
     let markers = match protection {
         KeepsDeleteMarkers => "false",
-        _ => "true",
+        Protected
+            | VersioningSuspended
+            | VersioningOff
+            | NoNoncurrentRule
+            | NoncurrentDays(..)
+            | NewerNoncurrentVersions(..)
+            | TaggedRule
+            | ExpiresCurrent
+            | InspectionDenied
+            | InspectionUnknown
+            | MayPurge
+            | Answers(..) => "true",
     }
     let tagged = match protection {
         TaggedRule => true,
-        _ => false,
+        Protected
+            | VersioningSuspended
+            | VersioningOff
+            | NoNoncurrentRule
+            | NoncurrentDays(..)
+            | NewerNoncurrentVersions(..)
+            | KeepsDeleteMarkers
+            | ExpiresCurrent
+            | InspectionDenied
+            | InspectionUnknown
+            | MayPurge
+            | Answers(..) => false,
     }
     if !tagged {
         string.push(mut actions, "<Expiration><ExpiredObjectDeleteMarker>")
@@ -963,7 +1037,16 @@ fn lifecycle_document(protection: Protection) -> String {
         NoNoncurrentRule => (),
         NoncurrentDays(n) => noncurrent_xml(mut actions, n, None),
         NewerNoncurrentVersions(n) => noncurrent_xml(mut actions, 7, Some(n)),
-        _ => noncurrent_xml(mut actions, 7, None),
+        Protected
+            | VersioningSuspended
+            | VersioningOff
+            | KeepsDeleteMarkers
+            | TaggedRule
+            | ExpiresCurrent
+            | InspectionDenied
+            | InspectionUnknown
+            | MayPurge
+            | Answers(..) => noncurrent_xml(mut actions, 7, None),
     }
     let mut xml = string.from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><LifecycleConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
@@ -987,7 +1070,16 @@ fn inspection(rules: Rules, versioning: bool) -> Response {
         InspectionUnknown => return error(501, "NotImplemented"),
         Answers(versioning: given, ..) if versioning => return reply(given.status, given.body),
         Answers(lifecycle: given, ..) => return reply(given.status, given.body),
-        _ => (),
+        Protected
+            | VersioningSuspended
+            | VersioningOff
+            | NoNoncurrentRule
+            | NoncurrentDays(..)
+            | NewerNoncurrentVersions(..)
+            | KeepsDeleteMarkers
+            | TaggedRule
+            | ExpiresCurrent
+            | MayPurge => (),
     }
     if !versioning {
         return reply(200, lifecycle_document(rules.protection))
@@ -1001,7 +1093,19 @@ fn inspection(rules: Rules, versioning: bool) -> Response {
             mut xml,
             "><Status>Suspended</Status></VersioningConfiguration>",
         ),
-        _ => string.push(mut xml, "><Status>Enabled</Status></VersioningConfiguration>"),
+        Protected
+            | NoNoncurrentRule
+            | NoncurrentDays(..)
+            | NewerNoncurrentVersions(..)
+            | KeepsDeleteMarkers
+            | TaggedRule
+            | ExpiresCurrent
+            | InspectionDenied
+            | InspectionUnknown
+            | MayPurge
+            | Answers(
+                ..,
+            ) => string.push(mut xml, "><Status>Enabled</Status></VersioningConfiguration>"),
     }
     reply(200, xml)
 }
@@ -1059,7 +1163,7 @@ fn leaf_text(nodes: List[xml.Node], index: u64) -> Option[String] {
     while let Some(ci) = child {
         match nodes[ci].content {
             Characters(chunk) => string.push(mut out, chunk),
-            _ => return None,
+            xml.Tag(..) | xml.Remark(..) | xml.InstructionNode(..) => return None,
         }
         child = nodes[ci].next_sibling
     }
@@ -1109,7 +1213,7 @@ fn gather(upload: Upload, raw: Bytes, max_body: u64) -> Result[Bytes, String] {
                             part_etag = Some(take v)
                         },
                         Remark(_) | InstructionNode(_) => {},
-                        _ => return Error(string.from("MalformedXML")),
+                        xml.Tag(..) => return Error(string.from("MalformedXML")),
                     }
                     field = nodes[fi].next_sibling
                 }
@@ -1136,7 +1240,7 @@ fn gather(upload: Upload, raw: Bytes, max_body: u64) -> Result[Bytes, String] {
                 previous = n
             },
             Remark(_) | InstructionNode(_) => {},
-            _ => return Error(string.from("MalformedXML")),
+            xml.Tag(..) => return Error(string.from("MalformedXML")),
         }
         child = nodes[ci].next_sibling
     }
@@ -1282,7 +1386,23 @@ fn dispatch(
     match fault {
         InternalError => return error(500, "InternalError"),
         SlowDown => return error(503, "SlowDown"),
-        _ => ()
+        Clean
+            | ResetBeforeBody
+            | ResetAfterBody
+            | Stall(..)
+            | CompleteError
+            | CompleteExpired
+            | MalformedComplete
+            | CutResponse(..)
+            | RequireResume(..)
+            | Conflict
+            | DeleteConflict
+            | IgnoreConditions
+            | MissingTag
+            | WeakTag
+            | WrongTag
+            | WrongRange
+            | ShortRange => ()
     }
     if let Some(raw) = map.get(req.target.query, "uploadId") {
         let mut id = string.new()
@@ -1569,7 +1689,7 @@ fn received(mut gate: Gate, mut bucket: Bucket, mut peer: Peer, clock: Clock) ->
         match std.http1.resume(peer.incoming, mut peer.head, mut peer.cursor) {
             Partial => return None,
             Complete => (),
-            _ => {
+            std.http1.Bad | std.http1.TooLarge => {
                 respond(mut peer, error(400, "MalformedRequest"), false)
                 return None
             }
@@ -1751,7 +1871,21 @@ fn decide(
             ShortRange => {
                 let _ = list.pop(mut response.body)
             },
-            _ => (),
+            Clean
+                | ResetBeforeBody
+                | ResetAfterBody
+                | Stall(..)
+                | InternalError
+                | SlowDown
+                | CompleteError
+                | CompleteExpired
+                | MalformedComplete
+                | CutResponse(..)
+                | RequireResume(..)
+                | Conflict
+                | DeleteConflict
+                | IgnoreConditions
+                | WrongRange => (),
         }
     }
     let status = response.status
@@ -1797,7 +1931,7 @@ fn matches_closed(state: ReadState) -> bool noalloc {
     match state {
         Sending => true,
         ResetPeer => true,
-        _ => false
+        Reading | Body(..) | Parked => false
     }
 }
 
@@ -1845,7 +1979,7 @@ fn recv(
     let mut c = take call
     match peer.state {
         Sending => (),
-        _ => return answer(mut served, take c, Failed(Reset))
+        Reading | Body(..) | Parked | ResetPeer => return answer(mut served, take c, Failed(Reset))
     }
     if let CutResponse(_) = peer.fault {
         if peer.sent == list.len(peer.outgoing) {
@@ -1918,7 +2052,44 @@ fn transfer(
             }
             None
         },
-        _ => None,
+        Connect(..)
+            | Resolve(..)
+            | Listen(..)
+            | Accept(..)
+            | Send(..)
+            | Handshake(..)
+            | SendSecret(..)
+            | Released(..)
+            | ConnectUnix(..)
+            | ListenUnix(..)
+            | AcceptUnix(..)
+            | OpenDatagram
+            | BindDatagram(..)
+            | ConnectDatagram(..)
+            | SendDatagram(..)
+            | SendTo(..)
+            | RecvDatagram(..)
+            | Ready(..)
+            | LocalAddr(..)
+            | PeerAddr(..)
+            | UdpOpen(..)
+            | UdpBind(..)
+            | UdpRecv(..)
+            | UdpSend(..)
+            | UdpLocal(..)
+            | Hello(..)
+            | Serve(..)
+            | Verify(..)
+            | UdpTryRecv(..)
+            | Present(..)
+            | ConnectWith(..)
+            | ListenWith(..)
+            | TcpSetOption(..)
+            | TcpQuickAck(..)
+            | TcpOptions(..)
+            | TcpInfo(..)
+            | RecvStamped(..)
+            | SendStamped(..) => None,
     }
 }
 
@@ -1994,7 +2165,41 @@ fn operate(
             }
             true
         },
-        _ => answer(mut served, take call, Failed(Denied))
+        Connect(..)
+            | Resolve(..)
+            | Listen(..)
+            | Accept(..)
+            | Handshake(..)
+            | SendSecret(..)
+            | ConnectUnix(..)
+            | ListenUnix(..)
+            | AcceptUnix(..)
+            | OpenDatagram
+            | BindDatagram(..)
+            | ConnectDatagram(..)
+            | SendDatagram(..)
+            | SendTo(..)
+            | RecvDatagram(..)
+            | LocalAddr(..)
+            | PeerAddr(..)
+            | UdpOpen(..)
+            | UdpBind(..)
+            | UdpRecv(..)
+            | UdpSend(..)
+            | UdpLocal(..)
+            | Hello(..)
+            | Serve(..)
+            | Verify(..)
+            | UdpTryRecv(..)
+            | Present(..)
+            | ConnectWith(..)
+            | ListenWith(..)
+            | TcpSetOption(..)
+            | TcpQuickAck(..)
+            | TcpOptions(..)
+            | TcpInfo(..)
+            | RecvStamped(..)
+            | SendStamped(..) => answer(mut served, take call, Failed(Denied))
     }
 }
 
@@ -2002,7 +2207,43 @@ fn is_read(op: NetOp) -> bool noalloc {
     match op {
         Recv(..) => true,
         Ready(..) => true,
-        _ => false,
+        Connect(..)
+            | Resolve(..)
+            | Listen(..)
+            | Accept(..)
+            | Send(..)
+            | Handshake(..)
+            | SendSecret(..)
+            | Released(..)
+            | ConnectUnix(..)
+            | ListenUnix(..)
+            | AcceptUnix(..)
+            | OpenDatagram
+            | BindDatagram(..)
+            | ConnectDatagram(..)
+            | SendDatagram(..)
+            | SendTo(..)
+            | RecvDatagram(..)
+            | LocalAddr(..)
+            | PeerAddr(..)
+            | UdpOpen(..)
+            | UdpBind(..)
+            | UdpRecv(..)
+            | UdpSend(..)
+            | UdpLocal(..)
+            | Hello(..)
+            | Serve(..)
+            | Verify(..)
+            | UdpTryRecv(..)
+            | Present(..)
+            | ConnectWith(..)
+            | ListenWith(..)
+            | TcpSetOption(..)
+            | TcpQuickAck(..)
+            | TcpOptions(..)
+            | TcpInfo(..)
+            | RecvStamped(..)
+            | SendStamped(..) => false,
     }
 }
 
@@ -2016,7 +2257,7 @@ fn stalled(peer: Peer, clock: Clock) -> bool noalloc {
 fn is_parked(state: ReadState) -> bool noalloc {
     match state {
         Parked => true,
-        _ => false
+        Reading | Body(..) | Sending | ResetPeer => false
     }
 }
 
@@ -2024,7 +2265,43 @@ fn name_operation(op: NetOp) -> bool noalloc {
     match op {
         Resolve(..) => true,
         Handshake(..) => true,
-        _ => false
+        Connect(..)
+            | Listen(..)
+            | Accept(..)
+            | Recv(..)
+            | Send(..)
+            | SendSecret(..)
+            | Released(..)
+            | ConnectUnix(..)
+            | ListenUnix(..)
+            | AcceptUnix(..)
+            | OpenDatagram
+            | BindDatagram(..)
+            | ConnectDatagram(..)
+            | SendDatagram(..)
+            | SendTo(..)
+            | RecvDatagram(..)
+            | Ready(..)
+            | LocalAddr(..)
+            | PeerAddr(..)
+            | UdpOpen(..)
+            | UdpBind(..)
+            | UdpRecv(..)
+            | UdpSend(..)
+            | UdpLocal(..)
+            | Hello(..)
+            | Serve(..)
+            | Verify(..)
+            | UdpTryRecv(..)
+            | Present(..)
+            | ConnectWith(..)
+            | ListenWith(..)
+            | TcpSetOption(..)
+            | TcpQuickAck(..)
+            | TcpOptions(..)
+            | TcpInfo(..)
+            | RecvStamped(..)
+            | SendStamped(..) => false
     }
 }
 
@@ -2034,7 +2311,41 @@ fn socket(op: NetOp) -> Option[u64] noalloc {
         Recv(socket: id, ..) => Some(id),
         Ready(socket: id) => Some(id),
         Released(id: id, ..) => Some(id),
-        _ => None
+        Connect(..)
+            | Resolve(..)
+            | Listen(..)
+            | Accept(..)
+            | Handshake(..)
+            | SendSecret(..)
+            | ConnectUnix(..)
+            | ListenUnix(..)
+            | AcceptUnix(..)
+            | OpenDatagram
+            | BindDatagram(..)
+            | ConnectDatagram(..)
+            | SendDatagram(..)
+            | SendTo(..)
+            | RecvDatagram(..)
+            | LocalAddr(..)
+            | PeerAddr(..)
+            | UdpOpen(..)
+            | UdpBind(..)
+            | UdpRecv(..)
+            | UdpSend(..)
+            | UdpLocal(..)
+            | Hello(..)
+            | Serve(..)
+            | Verify(..)
+            | UdpTryRecv(..)
+            | Present(..)
+            | ConnectWith(..)
+            | ListenWith(..)
+            | TcpSetOption(..)
+            | TcpQuickAck(..)
+            | TcpOptions(..)
+            | TcpInfo(..)
+            | RecvStamped(..)
+            | SendStamped(..) => None
     }
 }
 
@@ -2230,7 +2541,7 @@ fn control(
                 let _ = answer(mut port, take call, Failed(Denied))
             }
         },
-        _ => {
+        None | Some(..) => {
             let _ = answer(mut port, take call, Failed(Denied))
         },
     }
@@ -2353,7 +2664,7 @@ fn flush(
                     head: input.target.method == "HEAD",
                 )
             },
-            _ => {
+            Apply | ApplyLoseReply | CutWire(..) => {
                 let target = RequestKey(
                     method: clone(input.target.method),
                     key: clone(input.target.key),
@@ -2364,7 +2675,7 @@ fn flush(
                         true
                     },
                     ApplyLoseReply => true,
-                    _ => false
+                    Apply | Drop | DenyAccess | CutWire(..) => false
                 }
                 let resolved = decide(gate, mut bucket, take input, fault, id, spare, clock, lose)
                 if resolved.applied {
@@ -2561,7 +2872,44 @@ pub fn serve(
                     c == id
                 },
             ),
-            _ => None,
+            Connect(..)
+                | Resolve(..)
+                | Listen(..)
+                | Accept(..)
+                | Recv(..)
+                | Send(..)
+                | Handshake(..)
+                | SendSecret(..)
+                | ConnectUnix(..)
+                | ListenUnix(..)
+                | AcceptUnix(..)
+                | OpenDatagram
+                | BindDatagram(..)
+                | ConnectDatagram(..)
+                | SendDatagram(..)
+                | SendTo(..)
+                | RecvDatagram(..)
+                | Ready(..)
+                | LocalAddr(..)
+                | PeerAddr(..)
+                | UdpOpen(..)
+                | UdpBind(..)
+                | UdpRecv(..)
+                | UdpSend(..)
+                | UdpLocal(..)
+                | Hello(..)
+                | Serve(..)
+                | Verify(..)
+                | UdpTryRecv(..)
+                | Present(..)
+                | ConnectWith(..)
+                | ListenWith(..)
+                | TcpSetOption(..)
+                | TcpQuickAck(..)
+                | TcpOptions(..)
+                | TcpInfo(..)
+                | RecvStamped(..)
+                | SendStamped(..) => None,
         }
         if let Some(i) = registered {
             // A client registration ends with its socket; the call needs no reply.
@@ -2675,7 +3023,43 @@ pub fn serve(
                     dns_changed = true
                 }
             },
-            _ => {
+            Resolve(..)
+                | Listen(..)
+                | Accept(..)
+                | Recv(..)
+                | Send(..)
+                | Handshake(..)
+                | SendSecret(..)
+                | Released(..)
+                | ListenUnix(..)
+                | AcceptUnix(..)
+                | OpenDatagram
+                | BindDatagram(..)
+                | ConnectDatagram(..)
+                | SendDatagram(..)
+                | SendTo(..)
+                | RecvDatagram(..)
+                | Ready(..)
+                | LocalAddr(..)
+                | PeerAddr(..)
+                | UdpOpen(..)
+                | UdpBind(..)
+                | UdpRecv(..)
+                | UdpSend(..)
+                | UdpLocal(..)
+                | Hello(..)
+                | Serve(..)
+                | Verify(..)
+                | UdpTryRecv(..)
+                | Present(..)
+                | ConnectWith(..)
+                | ListenWith(..)
+                | TcpSetOption(..)
+                | TcpQuickAck(..)
+                | TcpOptions(..)
+                | TcpInfo(..)
+                | RecvStamped(..)
+                | SendStamped(..) => {
                 if let Some(id) = socket(op) {
                     if let Some(take found) = map.remove(mut peers, id) {
                         let mut entry = take found

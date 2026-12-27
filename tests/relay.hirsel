@@ -325,7 +325,16 @@ fn hostile_call(
 fn was_refused(heard: Heard) -> bool noalloc {
     match heard.outcome {
         Some(Failed(f)) => f.class == 0 && f.reason == 5,
-        _ => false,
+        None
+            | Some(
+                s3.Stored(..)
+                    | s3.Kept
+                    | s3.Unchanged
+                    | s3.Paged(..)
+                    | s3.Begun(..)
+                    | s3.Pinned
+                    | s3.Failed(..),
+            ) => false,
     }
 }
 
@@ -361,7 +370,20 @@ fn matrix_call(code: u8, root: String) -> LinkRequest {
                 S3Part => "partNumber=1&uploadId=u",
                 S3Complete | S3CompleteConditional | S3Abort => "uploadId=u",
                 S3EraseVersion => "versionId=v1",
-                _ => "",
+                wire_request.S3Open
+                    | wire_request.S3Fetch
+                    | wire_request.S3FetchRange
+                    | wire_request.S3FetchChanged
+                    | wire_request.S3Put
+                    | wire_request.S3PutConditional
+                    | wire_request.S3PutIf
+                    | wire_request.S3ListObjects
+                    | wire_request.S3Erase
+                    | wire_request.S3Head
+                    | wire_request.S3ListUploads
+                    | wire_request.S3GetBucketLocation
+                    | wire_request.S3GetBucketVersioning
+                    | wire_request.S3GetBucketLifecycle => "",
             },
         )
     }
@@ -428,7 +450,25 @@ fn relayed_link_reaches_only_its_root(tasks: Tasks) -> Result[(), String] waits 
         let (replies, _) = result.unwrap(link_replies())
         match serve_link(mut f.pool, LinkTerms(grants: take grants, pin_ns: 0), take replies) {
             Error(Fatal(Malformed)) => {},
-            _ => refusal(mut problems, "overlapping or bad roots served, case ", b),
+            Ok(..)
+                | Error(
+                    s3.Fatal(
+                        s3.Status(..)
+                            | s3.Net(..)
+                            | s3.Http(..)
+                            | s3.CredentialRefresh(..)
+                            | s3.Source(..)
+                            | s3.Malformed
+                            | s3.Deadline
+                            | s3.Cancelled
+                            | s3.Lanes,
+                    )
+                        | s3.Retriable(..)
+                        | s3.Uncertain(..)
+                        | s3.TooLarge
+                        | s3.NotFound
+                        | s3.Precondition,
+                ) => refusal(mut problems, "overlapping or bad roots served, case ", b),
         }
         b += 1
     }
@@ -717,7 +757,25 @@ fn malformed_named_grants_are_refused(tasks: Tasks) -> Result[(), String] waits 
         let (replies, _) = result.unwrap(link_replies())
         match serve_link(mut f.pool, take terms, take replies) {
             Error(Fatal(Malformed)) => {},
-            _ => refusal(mut problems, "a malformed named grant was served, case ", i),
+            Ok(..)
+                | Error(
+                    s3.Fatal(
+                        s3.Status(..)
+                            | s3.Net(..)
+                            | s3.Http(..)
+                            | s3.CredentialRefresh(..)
+                            | s3.Source(..)
+                            | s3.Malformed
+                            | s3.Deadline
+                            | s3.Cancelled
+                            | s3.Lanes,
+                    )
+                        | s3.Retriable(..)
+                        | s3.Uncertain(..)
+                        | s3.TooLarge
+                        | s3.NotFound
+                        | s3.Precondition,
+                ) => refusal(mut problems, "a malformed named grant was served, case ", i),
         }
         i += 1
     }
@@ -780,7 +838,7 @@ fn slow_fetch(
                 read.outcome = Some(take outcome)
                 break
             },
-            _ => break,
+            Ok(s3.Pull(..) | s3.Data(..) | s3.Listed(..) | s3.Done(..)) | Error(..) => break,
         }
     }
     take read
@@ -789,7 +847,16 @@ fn slow_fetch(
 fn whole(read: SlowRead, body: Bytes) -> bool noalloc {
     match read.outcome {
         Some(Stored(_)) => read.data == body,
-        _ => false,
+        None
+            | Some(
+                s3.Stored(..)
+                    | s3.Kept
+                    | s3.Unchanged
+                    | s3.Paged(..)
+                    | s3.Begun(..)
+                    | s3.Pinned
+                    | s3.Failed(..),
+            ) => false,
     }
 }
 
@@ -858,7 +925,16 @@ fn slow_link_reader_gets_the_whole_reply(tasks: Tasks) -> Result[(), String] wai
             let late = slow_fetch(f.clock, calls, inbox, "/place/long", 3000000, 100)
             match late.outcome {
                 Some(Failed(_)) => {},
-                _ => refusal(mut problems, "a late read did not end as failed: ", case),
+                None
+                    | Some(
+                        s3.Stored(..)
+                            | s3.Kept
+                            | s3.Unchanged
+                            | s3.Paged(..)
+                            | s3.Begun(..)
+                            | s3.Pinned
+                            | s3.Failed(..),
+                    ) => refusal(mut problems, "a late read did not end as failed: ", case),
             }
         }
         if case >= 2 {
@@ -938,12 +1014,48 @@ fn pin_and_reserve(tasks: Tasks) -> Result[(), String] waits {
     }
     match pin_lane(mut b, after_ms(f.clock, 50)) {
         Error(Retriable(Lanes)) => {},
-        _ => refusal(mut problems, "B's pin was not refused with Lanes: ", 0),
+        Ok(..)
+            | Error(
+                s3.Fatal(..)
+                    | s3.Retriable(
+                        s3.Status(..)
+                            | s3.Net(..)
+                            | s3.Http(..)
+                            | s3.CredentialRefresh(..)
+                            | s3.Source(..)
+                            | s3.Malformed
+                            | s3.Deadline
+                            | s3.Cancelled
+                            | s3.Lanes,
+                    )
+                    | s3.Uncertain(..)
+                    | s3.TooLarge
+                    | s3.NotFound
+                    | s3.Precondition,
+            ) => refusal(mut problems, "B's pin was not refused with Lanes: ", 0),
     }
     let (early, _) = store(mut b, "b-early", as_body("b"), after_ms(f.clock, 50))
     match early {
         Error(Retriable(Lanes)) => {},
-        _ => refusal(mut problems, "B's PUT inside A's term was not refused with Lanes: ", 0),
+        Ok(..)
+            | Error(
+                s3.Fatal(..)
+                    | s3.Retriable(
+                        s3.Status(..)
+                            | s3.Net(..)
+                            | s3.Http(..)
+                            | s3.CredentialRefresh(..)
+                            | s3.Source(..)
+                            | s3.Malformed
+                            | s3.Deadline
+                            | s3.Cancelled
+                            | s3.Lanes,
+                    )
+                    | s3.Uncertain(..)
+                    | s3.TooLarge
+                    | s3.NotFound
+                    | s3.Precondition,
+            ) => refusal(mut problems, "B's PUT inside A's term was not refused with Lanes: ", 0),
     }
     if !link_urgent(control, c_link, true) {
         refusal(mut problems, "the admission inbox was full: ", 0)
@@ -1233,7 +1345,7 @@ fn run_kinds(take k: Kinds) -> String waits {
         mut problems,
         match store_no_clobber_source(mut c, "src", take source, deadline) {
             Ok(Created(_)) => true,
-            _ => false,
+            Ok(s3.Created(..) | s3.Exists) | Error(..) => false,
         },
         "create-only PUT from a source",
     )
@@ -1260,7 +1372,7 @@ fn run_kinds(take k: Kinds) -> String waits {
         mut problems,
         match changed {
             Ok(None) => true,
-            _ => false,
+            Ok(None | Some(..)) | Error(..) => false,
         },
         "conditional GET",
     )
@@ -1278,7 +1390,7 @@ fn run_kinds(take k: Kinds) -> String waits {
         mut problems,
         match replaced {
             Ok(Applied(_)) => true,
-            _ => false,
+            Ok(s3.Applied(..) | s3.Mismatch) | Error(..) => false,
         },
         "If-Match PUT",
     )
@@ -1298,7 +1410,15 @@ fn run_kinds(take k: Kinds) -> String waits {
     )
     let changed = match stale {
         Error(Precondition) => list.len(rejected) == 0,
-        _ => false,
+        Ok(..)
+            | Error(
+                s3.Fatal(..)
+                    | s3.Retriable(..)
+                    | s3.Uncertain(..)
+                    | s3.TooLarge
+                    | s3.NotFound
+                    | s3.Precondition,
+            ) => false,
     }
     note(mut problems, changed, "stale range")
     note(mut problems, result.is_ok((erase(mut c, "src", deadline))), "DELETE")
@@ -1331,7 +1451,7 @@ fn run_kinds(take k: Kinds) -> String waits {
     let (created, _) = store_no_clobber(mut c, "reg", filled(100, 5), deadline)
     let reg_tag = match created {
         Ok(Created(meta)) => meta.etag,
-        _ => {
+        Ok(s3.Created(..) | s3.Exists) | Error(..) => {
             note(mut problems, false, "stream create-only PUT")
             wire_request.empty_tag()
         },
@@ -1358,7 +1478,7 @@ fn run_kinds(take k: Kinds) -> String waits {
         mut problems,
         match swapped {
             Ok(Applied(_)) => true,
-            _ => false,
+            Ok(s3.Applied(..) | s3.Mismatch) | Error(..) => false,
         },
         "stream If-Match PUT",
     )

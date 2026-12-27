@@ -751,7 +751,19 @@ fn failure(phase: Phase, e: std.http_client.Error) -> Exchange noalloc {
     let reason: Reason = match e {
         Deadline => Deadline,
         Cancelled => Cancelled,
-        _ => Http(e),
+        std.http_client.InvalidRequest
+            | std.http_client.State
+            | std.http_client.NoSpace
+            | std.http_client.Connect(..)
+            | std.http_client.Write(..)
+            | std.http_client.Receive(..)
+            | std.http_client.MalformedHead
+            | std.http_client.UnsupportedSwitch
+            | std.http_client.BodyFraming
+            | std.http_client.TooLarge
+            | std.http_client.TargetTooLarge
+            | std.http_client.FieldsTooLarge
+            | std.http_client.PrematureEof => Http(e),
     }
     match e {
         InvalidRequest => Invalid(Fatal(take reason)),
@@ -759,7 +771,16 @@ fn failure(phase: Phase, e: std.http_client.Error) -> Exchange noalloc {
         NoSpace => Invalid(Fatal(take reason)),
         UnsupportedSwitch => Invalid(Fatal(take reason)),
         TooLarge => Invalid(TooLarge),
-        _ => Refused(Failure(
+        std.http_client.Connect(..)
+            | std.http_client.Write(..)
+            | std.http_client.Receive(..)
+            | std.http_client.MalformedHead
+            | std.http_client.BodyFraming
+            | std.http_client.TargetTooLarge
+            | std.http_client.FieldsTooLarge
+            | std.http_client.Deadline
+            | std.http_client.Cancelled
+            | std.http_client.PrematureEof => Refused(Failure(
             phase,
             reason: take reason,
             status: 0,
@@ -873,7 +894,18 @@ fn listing_limits() -> xml.Limits noalloc {
 fn listing_xml_error(e: xml.Error) -> Error noalloc {
     match e {
         ByteLimit | Resources(_) => TooLarge,
-        _ => Fatal(Malformed),
+        xml.Syntax
+            | xml.BadEncoding
+            | xml.UnsupportedEncoding
+            | xml.BadCharacter
+            | xml.BadNamespace
+            | xml.UnknownEntity
+            | xml.DtdForbidden
+            | xml.DepthLimit
+            | xml.AttributeLimit
+            | xml.NameLimit
+            | xml.StepLimit
+            | xml.ParserFailed => Fatal(Malformed),
     }
 }
 
@@ -1201,7 +1233,7 @@ fn apply_listing_event(
                             begin_capture(mut state, CaptureUploadInitiated, 3)
                         }
                     },
-                    _ => {},
+                    SectionNone | SectionError => {},
                 }
             }
             Ok(())
@@ -1253,7 +1285,7 @@ fn apply_listing_event(
                         )
                         state.section = SectionNone
                     },
-                    _ => {},
+                    SectionNone | SectionError => {},
                 }
             } else if state.depth == 1 {
                 state.root_closed = true
@@ -1955,7 +1987,7 @@ fn peer_priority(peer: Peer, failed_families: u8) -> u8 noalloc {
     // A peer's own failure outranks any family penalty.
     let address_penalty = match peer.health {
         ConnectFailed => 2u8,
-        _ => 0u8,
+        Untried | Working => 0u8,
     }
     let family_penalty = if failed_families & family_mask(peer.ip) != 0 {
         1u8
@@ -2515,7 +2547,7 @@ fn connect_pool(
         }
         let address = match channel.receive(lease) {
             Ok(Address(Some(addr))) => addr,
-            _ => return Error(take last),
+            Ok(Address(None | Some(..)) | Rotate(..)) | Error(..) => return Error(take last),
         }
         match connect_to(n, server, address, clock, end) {
             Ok(take stream) => {
@@ -2563,7 +2595,7 @@ fn exchange(
     let result = exchange_once(mut lane, mut job, op, mut progress, crc, mut seen)
     let successful = match result {
         Received(_) => true,
-        _ => false,
+        Refused(..) | Invalid(..) => false,
     }
     wire_request.count_attempt(
         mut lane.counts.rows[wire_request.request_index(kind)],
@@ -2695,7 +2727,7 @@ fn exchange_once(
             }
             int.saturating_mul(n, 1000000000u64) / elapsed
         },
-        _ => 0,
+        Received(..) | Refused(..) | Invalid(..) => 0,
     }
     let reusable = std.http_client.reusable(h.connection)
     let mut rotate = false
@@ -2774,7 +2806,7 @@ fn pull_body(
         Ok(Ok(take data)) if list.len(data) <= length => Ok(take data),
         Ok(Ok(_)) => Error(Invalid(Fatal(Source(Overlong)))),
         Error(Empty) => Error(Invalid(Retriable(Deadline))),
-        _ => Error(Invalid(Fatal(Source(ReadFailed)))),
+        Ok(Ok(..) | Error(..)) | Error(Empty | Closed) => Error(Invalid(Fatal(Source(ReadFailed)))),
     }
 }
 
@@ -2870,7 +2902,67 @@ fn transact(
                 Error(
                     Write(Reset),
                 ) if !secure && op == S3PutIf => return failure(BeforeRequest, Write(Reset)),
-                Error(e) => return failure(RequestSent, e),
+                Error(InvalidRequest) => return failure(RequestSent, InvalidRequest),
+                Error(State) => return failure(RequestSent, State),
+                Error(NoSpace) => return failure(RequestSent, NoSpace),
+                Error(MalformedHead) => return failure(RequestSent, MalformedHead),
+                Error(UnsupportedSwitch) => return failure(RequestSent, UnsupportedSwitch),
+                Error(BodyFraming) => return failure(RequestSent, BodyFraming),
+                Error(TooLarge) => return failure(RequestSent, TooLarge),
+                Error(TargetTooLarge) => return failure(RequestSent, TargetTooLarge),
+                Error(FieldsTooLarge) => return failure(RequestSent, FieldsTooLarge),
+                Error(Deadline) => return failure(RequestSent, Deadline),
+                Error(Cancelled) => return failure(RequestSent, Cancelled),
+                Error(PrematureEof) => return failure(RequestSent, PrematureEof),
+                Error(Connect(Denied)) => return failure(RequestSent, Connect(Denied)),
+                Error(Connect(Refused)) => return failure(RequestSent, Connect(Refused)),
+                Error(Connect(Unreachable)) => return failure(RequestSent, Connect(Unreachable)),
+                Error(Connect(InUse)) => return failure(RequestSent, Connect(InUse)),
+                Error(Connect(Reset)) => return failure(RequestSent, Connect(Reset)),
+                Error(Connect(TimedOut)) => return failure(RequestSent, Connect(TimedOut)),
+                Error(Connect(Aborted)) => return failure(RequestSent, Connect(Aborted)),
+                Error(Connect(Exhausted)) => return failure(RequestSent, Connect(Exhausted)),
+                Error(Connect(NoSpace)) => return failure(RequestSent, Connect(NoSpace)),
+                Error(Connect(Other(code))) => return failure(RequestSent, Connect(Other(code))),
+                Error(Connect(Tls(e))) => return failure(RequestSent, Connect(Tls(e))),
+                Error(
+                    Connect(BoundNotListening(e)),
+                ) => return failure(RequestSent, Connect(BoundNotListening(e))),
+                Error(
+                    Connect(Oversize(max)),
+                ) => return failure(RequestSent, Connect(Oversize(max))),
+                Error(Write(Denied)) => return failure(RequestSent, Write(Denied)),
+                Error(Write(Refused)) => return failure(RequestSent, Write(Refused)),
+                Error(Write(Unreachable)) => return failure(RequestSent, Write(Unreachable)),
+                Error(Write(InUse)) => return failure(RequestSent, Write(InUse)),
+                Error(Write(Reset)) => return failure(RequestSent, Write(Reset)),
+                Error(Write(TimedOut)) => return failure(RequestSent, Write(TimedOut)),
+                Error(Write(Aborted)) => return failure(RequestSent, Write(Aborted)),
+                Error(Write(Exhausted)) => return failure(RequestSent, Write(Exhausted)),
+                Error(Write(NoSpace)) => return failure(RequestSent, Write(NoSpace)),
+                Error(Write(Other(code))) => return failure(RequestSent, Write(Other(code))),
+                Error(Write(Tls(e))) => return failure(RequestSent, Write(Tls(e))),
+                Error(
+                    Write(BoundNotListening(e)),
+                ) => return failure(RequestSent, Write(BoundNotListening(e))),
+                Error(Write(Oversize(max))) => return failure(RequestSent, Write(Oversize(max))),
+                Error(Receive(Denied)) => return failure(RequestSent, Receive(Denied)),
+                Error(Receive(Refused)) => return failure(RequestSent, Receive(Refused)),
+                Error(Receive(Unreachable)) => return failure(RequestSent, Receive(Unreachable)),
+                Error(Receive(InUse)) => return failure(RequestSent, Receive(InUse)),
+                Error(Receive(Reset)) => return failure(RequestSent, Receive(Reset)),
+                Error(Receive(TimedOut)) => return failure(RequestSent, Receive(TimedOut)),
+                Error(Receive(Aborted)) => return failure(RequestSent, Receive(Aborted)),
+                Error(Receive(Exhausted)) => return failure(RequestSent, Receive(Exhausted)),
+                Error(Receive(NoSpace)) => return failure(RequestSent, Receive(NoSpace)),
+                Error(Receive(Other(code))) => return failure(RequestSent, Receive(Other(code))),
+                Error(Receive(Tls(e))) => return failure(RequestSent, Receive(Tls(e))),
+                Error(
+                    Receive(BoundNotListening(e)),
+                ) => return failure(RequestSent, Receive(BoundNotListening(e))),
+                Error(
+                    Receive(Oversize(max)),
+                ) => return failure(RequestSent, Receive(Oversize(max))),
                 Ok(()) => (),
             }
         }
@@ -2980,10 +3072,30 @@ fn resolve_write(
                 Missing => Reissue,
                 Retry => Undecided,
                 Throttle => Undecided,
-                _ => Doubtful,
+                wire_request.Accept
+                    | wire_request.Resolve
+                    | wire_request.AlreadyExists
+                    | wire_request.Changed
+                    | wire_request.Refresh
+                    | wire_request.CorrectSkew
+                    | wire_request.Reject => Doubtful,
             }
         },
-        _ => Doubtful,
+        Received(
+            Headed(..)
+                | Handed(..)
+                | Object(..)
+                | Existing
+                | NotModified
+                | BucketSetting(..)
+                | BucketDocument(..)
+                | Listed(..)
+                | Initiated(..)
+                | Delimited(..)
+                | Pending(..),
+        )
+            | Refused(..)
+            | Invalid(..) => Doubtful,
     }
 }
 
@@ -3009,8 +3121,12 @@ fn retry(mut lane: Lane, mut job: Job) -> Result[Value, Error] waits {
     let result = retry_job(mut lane, mut job, mut uncertain)
     latest.publish(lane.report, arc.new(lane.counts))
     match (take result, take uncertain) {
-        (Error(_), Some(take reason)) => Error(Uncertain(take reason)),
-        (other, _) => take other,
+        (
+            Error(Fatal(..) | Retriable(..) | Uncertain(..) | TooLarge | NotFound | Precondition),
+            Some(take reason),
+        ) => Error(Uncertain(take reason)),
+        (Ok(take value), None | Some(..)) => Ok(take value),
+        (Error(take e), None) => Error(take e),
     }
 }
 
@@ -3548,7 +3664,8 @@ fn ask(o: Opener, take job: Job) -> Result[Value, Error] waits {
     match channel.receive_until(answer, At(o.clock, deadline)) {
         Ok(Finished(Reply(result: take result, ..))) => take result,
         Error(Empty) => Error(Retriable(Deadline)),
-        _ => Error(Retriable(Cancelled)),
+        Ok(Finished(..) | LaneFailed(..) | Pull(..) | Chunk(..) | Again(..))
+            | Error(Empty | Closed) => Error(Retriable(Cancelled)),
     }
 }
 
@@ -3575,8 +3692,54 @@ pub fn open(
     match ask(o, take job) {
         Ok(Handed(part, take upstream)) => Ok(Ready(part, take upstream)),
         Error(Fatal(Status(416, _))) => Ok(Unsatisfiable),
-        Ok(_) => Error(Fatal(Malformed)),
-        Error(take e) => Error(take e),
+        Ok(
+            Headed(..)
+                | Object(..)
+                | Existing
+                | NotModified
+                | BucketSetting(..)
+                | BucketDocument(..)
+                | Listed(..)
+                | Initiated(..)
+                | Delimited(..)
+                | Pending(..),
+        ) => Error(Fatal(Malformed)),
+        Error(Fatal(Status(code, take body))) => Error(Fatal(Status(code, take body))),
+        Error(Fatal(Net(take net))) => Error(Fatal(Net(take net))),
+        Error(Fatal(Http(take http))) => Error(Fatal(Http(take http))),
+        Error(
+            Fatal(CredentialRefresh(take refresh)),
+        ) => Error(Fatal(CredentialRefresh(take refresh))),
+        Error(Fatal(Source(take source))) => Error(Fatal(Source(take source))),
+        Error(Fatal(Malformed)) => Error(Fatal(Malformed)),
+        Error(Fatal(Deadline)) => Error(Fatal(Deadline)),
+        Error(Fatal(Cancelled)) => Error(Fatal(Cancelled)),
+        Error(Fatal(Lanes)) => Error(Fatal(Lanes)),
+        Error(Retriable(Status(code, take body))) => Error(Retriable(Status(code, take body))),
+        Error(Retriable(Net(take net))) => Error(Retriable(Net(take net))),
+        Error(Retriable(Http(take http))) => Error(Retriable(Http(take http))),
+        Error(
+            Retriable(CredentialRefresh(take refresh)),
+        ) => Error(Retriable(CredentialRefresh(take refresh))),
+        Error(Retriable(Source(take source))) => Error(Retriable(Source(take source))),
+        Error(Retriable(Malformed)) => Error(Retriable(Malformed)),
+        Error(Retriable(Deadline)) => Error(Retriable(Deadline)),
+        Error(Retriable(Cancelled)) => Error(Retriable(Cancelled)),
+        Error(Retriable(Lanes)) => Error(Retriable(Lanes)),
+        Error(Uncertain(Status(code, take body))) => Error(Uncertain(Status(code, take body))),
+        Error(Uncertain(Net(take net))) => Error(Uncertain(Net(take net))),
+        Error(Uncertain(Http(take http))) => Error(Uncertain(Http(take http))),
+        Error(
+            Uncertain(CredentialRefresh(take refresh)),
+        ) => Error(Uncertain(CredentialRefresh(take refresh))),
+        Error(Uncertain(Source(take source))) => Error(Uncertain(Source(take source))),
+        Error(Uncertain(Malformed)) => Error(Uncertain(Malformed)),
+        Error(Uncertain(Deadline)) => Error(Uncertain(Deadline)),
+        Error(Uncertain(Cancelled)) => Error(Uncertain(Cancelled)),
+        Error(Uncertain(Lanes)) => Error(Uncertain(Lanes)),
+        Error(TooLarge) => Error(TooLarge),
+        Error(NotFound) => Error(NotFound),
+        Error(Precondition) => Error(Precondition),
     }
 }
 
@@ -4044,7 +4207,8 @@ fn submit(
 fn receive(output: Receiver[LaneEvent]) -> Reply waits noalloc {
     match channel.receive(output) {
         Ok(Finished(take reply)) => take reply,
-        _ => fail("object lane failed while owning a request"),
+        Ok(Finished(..) | LaneFailed(..) | Pull(..) | Chunk(..) | Again(..))
+            | Error(..) => fail("object lane failed while owning a request"),
     }
 }
 
@@ -4076,7 +4240,7 @@ fn receive_ticket(
                     fail("object lane failed while owning a request")
                 }
             },
-            Ok(_) => {},
+            Ok(Pull(..) | Chunk(..) | Again(..)) => {},
             Error(_) => fail("object lane failed while owning a request"),
         }
     }
@@ -4087,7 +4251,21 @@ fn bulk_job(job: Job) -> bool noalloc {
         S3Part | S3Upload | S3Complete => true,
         S3FetchRange => job.hi - job.lo >= PART_SIZED,
         S3Fetch => int.saturating_sub(list.capacity(job.data), list.len(job.data)) >= PART_SIZED,
-        _ => body_length(job) >= PART_SIZED,
+        wire_request.S3Open
+            | wire_request.S3FetchChanged
+            | wire_request.S3Put
+            | wire_request.S3PutConditional
+            | wire_request.S3PutIf
+            | wire_request.S3ListObjects
+            | wire_request.S3Erase
+            | wire_request.S3CompleteConditional
+            | wire_request.S3Abort
+            | wire_request.S3Head
+            | wire_request.S3ListUploads
+            | wire_request.S3GetBucketLocation
+            | wire_request.S3GetBucketVersioning
+            | wire_request.S3GetBucketLifecycle
+            | wire_request.S3EraseVersion => body_length(job) >= PART_SIZED,
     }
 }
 
@@ -4156,7 +4334,15 @@ fn as_created(take result: Result[Value, Error]) -> Result[Created, Error] noall
     match result? {
         Object(take value) => Ok(Created(take value)),
         Existing => Ok(Exists),
-        _ => Error(Fatal(Malformed)),
+        Headed(..)
+            | Handed(..)
+            | NotModified
+            | BucketSetting(..)
+            | BucketDocument(..)
+            | Listed(..)
+            | Initiated(..)
+            | Delimited(..)
+            | Pending(..) => Error(Fatal(Malformed)),
     }
 }
 
@@ -4235,7 +4421,20 @@ pub fn fetch_if_changed(
         Ok(Object(take meta)) => Ok(Some(take meta)),
         Ok(NotModified) => Ok(None),
         Error(take problem) => Error(take problem),
-        _ => Error(Fatal(Malformed)),
+        Ok(
+            Headed(..)
+                | Handed(..)
+                | Object(..)
+                | Existing
+                | NotModified
+                | BucketSetting(..)
+                | BucketDocument(..)
+                | Listed(..)
+                | Initiated(..)
+                | Delimited(..)
+                | Pending(..),
+        )
+            | Error(..) => Error(Fatal(Malformed)),
     }
     (take extracted, take data)
 }
@@ -4254,7 +4453,20 @@ fn read_bucket_setting(
     match take received {
         Ok(BucketSetting(take value)) => Ok(take value),
         Error(take problem) => Error(take problem),
-        _ => Error(Fatal(Malformed)),
+        Ok(
+            Headed(..)
+                | Handed(..)
+                | Object(..)
+                | Existing
+                | NotModified
+                | BucketSetting(..)
+                | BucketDocument(..)
+                | Listed(..)
+                | Initiated(..)
+                | Delimited(..)
+                | Pending(..),
+        )
+            | Error(..) => Error(Fatal(Malformed)),
     }
 }
 
@@ -4276,7 +4488,20 @@ fn read_bucket_document(
     match take received {
         Ok(BucketDocument(status, take body)) => Ok((status, take body)),
         Error(take problem) => Error(take problem),
-        _ => Error(Fatal(Malformed)),
+        Ok(
+            Headed(..)
+                | Handed(..)
+                | Object(..)
+                | Existing
+                | NotModified
+                | BucketSetting(..)
+                | BucketDocument(..)
+                | Listed(..)
+                | Initiated(..)
+                | Delimited(..)
+                | Pending(..),
+        )
+            | Error(..) => Error(Fatal(Malformed)),
     }
 }
 
@@ -4457,7 +4682,8 @@ fn finish_read_range(
                 Finished(Reply(result: take result, data: take data, ..)),
             ) => (as_meta(take result), take data),
             Error(Empty) => (Error(Retriable(Deadline)), list.new()),
-            _ => (Error(Retriable(Cancelled)), list.new()),
+            Ok(Finished(..) | LaneFailed(..) | Pull(..) | Chunk(..) | Again(..))
+                | Error(Empty | Closed) => (Error(Retriable(Cancelled)), list.new()),
         },
     }
 }
@@ -4544,7 +4770,9 @@ fn try_lane(
             Error((take returned, Retriable(Lanes)))
         },
         Error(Closed(Work(take returned, _))) => Error((take returned, Retriable(Cancelled))),
-        Error(_) => fail("object client submitted an invalid lane message"),
+        Error(
+            Full(Work(..) | Reap | Hold(..) | Unhold) | Closed(Work(..) | Reap | Hold(..) | Unhold),
+        ) => fail("object client submitted an invalid lane message"),
     }
 }
 
@@ -4570,7 +4798,89 @@ fn admit_lane(
                 job = take returned
                 host.sleep_until(clock, order.min(deadline, int.saturating_add(now, 1000000)))
             },
-            take settled => return take settled,
+            Ok(index) => return Ok(index),
+            Error(
+                (take returned, Fatal(Status(code, take body))),
+            ) => return Error((take returned, Fatal(Status(code, take body)))),
+            Error(
+                (take returned, Fatal(Net(take net))),
+            ) => return Error((take returned, Fatal(Net(take net)))),
+            Error(
+                (take returned, Fatal(Http(take http))),
+            ) => return Error((take returned, Fatal(Http(take http)))),
+            Error(
+                (take returned, Fatal(CredentialRefresh(take refresh))),
+            ) => return Error((take returned, Fatal(CredentialRefresh(take refresh)))),
+            Error(
+                (take returned, Fatal(Source(take source))),
+            ) => return Error((take returned, Fatal(Source(take source)))),
+            Error(
+                (take returned, Fatal(Malformed)),
+            ) => return Error((take returned, Fatal(Malformed))),
+            Error(
+                (take returned, Fatal(Deadline)),
+            ) => return Error((take returned, Fatal(Deadline))),
+            Error(
+                (take returned, Fatal(Cancelled)),
+            ) => return Error((take returned, Fatal(Cancelled))),
+            Error((take returned, Fatal(Lanes))) => return Error((take returned, Fatal(Lanes))),
+            Error(
+                (take returned, Retriable(Status(code, take body))),
+            ) => return Error((take returned, Retriable(Status(code, take body)))),
+            Error(
+                (take returned, Retriable(Net(take net))),
+            ) => return Error((take returned, Retriable(Net(take net)))),
+            Error(
+                (take returned, Retriable(Http(take http))),
+            ) => return Error((take returned, Retriable(Http(take http)))),
+            Error(
+                (take returned, Retriable(CredentialRefresh(take refresh))),
+            ) => return Error((take returned, Retriable(CredentialRefresh(take refresh)))),
+            Error(
+                (take returned, Retriable(Source(take source))),
+            ) => return Error((take returned, Retriable(Source(take source)))),
+            Error(
+                (take returned, Retriable(Malformed)),
+            ) => return Error((take returned, Retriable(Malformed))),
+            Error(
+                (take returned, Retriable(Deadline)),
+            ) => return Error((take returned, Retriable(Deadline))),
+            Error(
+                (take returned, Retriable(Cancelled)),
+            ) => return Error((take returned, Retriable(Cancelled))),
+            Error(
+                (take returned, Retriable(Lanes)),
+            ) => return Error((take returned, Retriable(Lanes))),
+            Error(
+                (take returned, Uncertain(Status(code, take body))),
+            ) => return Error((take returned, Uncertain(Status(code, take body)))),
+            Error(
+                (take returned, Uncertain(Net(take net))),
+            ) => return Error((take returned, Uncertain(Net(take net)))),
+            Error(
+                (take returned, Uncertain(Http(take http))),
+            ) => return Error((take returned, Uncertain(Http(take http)))),
+            Error(
+                (take returned, Uncertain(CredentialRefresh(take refresh))),
+            ) => return Error((take returned, Uncertain(CredentialRefresh(take refresh)))),
+            Error(
+                (take returned, Uncertain(Source(take source))),
+            ) => return Error((take returned, Uncertain(Source(take source)))),
+            Error(
+                (take returned, Uncertain(Malformed)),
+            ) => return Error((take returned, Uncertain(Malformed))),
+            Error(
+                (take returned, Uncertain(Deadline)),
+            ) => return Error((take returned, Uncertain(Deadline))),
+            Error(
+                (take returned, Uncertain(Cancelled)),
+            ) => return Error((take returned, Uncertain(Cancelled))),
+            Error(
+                (take returned, Uncertain(Lanes)),
+            ) => return Error((take returned, Uncertain(Lanes))),
+            Error((take returned, TooLarge)) => return Error((take returned, TooLarge)),
+            Error((take returned, NotFound)) => return Error((take returned, NotFound)),
+            Error((take returned, Precondition)) => return Error((take returned, Precondition)),
         }
     }
 }
@@ -4623,7 +4933,27 @@ fn try_lanes(
                 job = take returned
                 blocked = true
             },
-            Error((take returned, _)) => {
+            Error(
+                (
+                    take returned,
+                    Fatal(..)
+                        | Retriable(
+                            Status(..)
+                                | Net(..)
+                                | Http(..)
+                                | CredentialRefresh(..)
+                                | Source(..)
+                                | Malformed
+                                | Deadline
+                                | Cancelled
+                                | Lanes,
+                        )
+                        | Uncertain(..)
+                        | TooLarge
+                        | NotFound
+                        | Precondition,
+                ),
+            ) => {
                 job = take returned
             },
         }
@@ -4660,7 +4990,89 @@ fn admit_class(
                 job = take returned
                 host.sleep_until(clock, order.min(deadline, int.saturating_add(now, 1000000)))
             },
-            take settled => return take settled,
+            Ok(index) => return Ok(index),
+            Error(
+                (take returned, Fatal(Status(code, take body))),
+            ) => return Error((take returned, Fatal(Status(code, take body)))),
+            Error(
+                (take returned, Fatal(Net(take net))),
+            ) => return Error((take returned, Fatal(Net(take net)))),
+            Error(
+                (take returned, Fatal(Http(take http))),
+            ) => return Error((take returned, Fatal(Http(take http)))),
+            Error(
+                (take returned, Fatal(CredentialRefresh(take refresh))),
+            ) => return Error((take returned, Fatal(CredentialRefresh(take refresh)))),
+            Error(
+                (take returned, Fatal(Source(take source))),
+            ) => return Error((take returned, Fatal(Source(take source)))),
+            Error(
+                (take returned, Fatal(Malformed)),
+            ) => return Error((take returned, Fatal(Malformed))),
+            Error(
+                (take returned, Fatal(Deadline)),
+            ) => return Error((take returned, Fatal(Deadline))),
+            Error(
+                (take returned, Fatal(Cancelled)),
+            ) => return Error((take returned, Fatal(Cancelled))),
+            Error((take returned, Fatal(Lanes))) => return Error((take returned, Fatal(Lanes))),
+            Error(
+                (take returned, Retriable(Status(code, take body))),
+            ) => return Error((take returned, Retriable(Status(code, take body)))),
+            Error(
+                (take returned, Retriable(Net(take net))),
+            ) => return Error((take returned, Retriable(Net(take net)))),
+            Error(
+                (take returned, Retriable(Http(take http))),
+            ) => return Error((take returned, Retriable(Http(take http)))),
+            Error(
+                (take returned, Retriable(CredentialRefresh(take refresh))),
+            ) => return Error((take returned, Retriable(CredentialRefresh(take refresh)))),
+            Error(
+                (take returned, Retriable(Source(take source))),
+            ) => return Error((take returned, Retriable(Source(take source)))),
+            Error(
+                (take returned, Retriable(Malformed)),
+            ) => return Error((take returned, Retriable(Malformed))),
+            Error(
+                (take returned, Retriable(Deadline)),
+            ) => return Error((take returned, Retriable(Deadline))),
+            Error(
+                (take returned, Retriable(Cancelled)),
+            ) => return Error((take returned, Retriable(Cancelled))),
+            Error(
+                (take returned, Retriable(Lanes)),
+            ) => return Error((take returned, Retriable(Lanes))),
+            Error(
+                (take returned, Uncertain(Status(code, take body))),
+            ) => return Error((take returned, Uncertain(Status(code, take body)))),
+            Error(
+                (take returned, Uncertain(Net(take net))),
+            ) => return Error((take returned, Uncertain(Net(take net)))),
+            Error(
+                (take returned, Uncertain(Http(take http))),
+            ) => return Error((take returned, Uncertain(Http(take http)))),
+            Error(
+                (take returned, Uncertain(CredentialRefresh(take refresh))),
+            ) => return Error((take returned, Uncertain(CredentialRefresh(take refresh)))),
+            Error(
+                (take returned, Uncertain(Source(take source))),
+            ) => return Error((take returned, Uncertain(Source(take source)))),
+            Error(
+                (take returned, Uncertain(Malformed)),
+            ) => return Error((take returned, Uncertain(Malformed))),
+            Error(
+                (take returned, Uncertain(Deadline)),
+            ) => return Error((take returned, Uncertain(Deadline))),
+            Error(
+                (take returned, Uncertain(Cancelled)),
+            ) => return Error((take returned, Uncertain(Cancelled))),
+            Error(
+                (take returned, Uncertain(Lanes)),
+            ) => return Error((take returned, Uncertain(Lanes))),
+            Error((take returned, TooLarge)) => return Error((take returned, TooLarge)),
+            Error((take returned, NotFound)) => return Error((take returned, NotFound)),
+            Error((take returned, Precondition)) => return Error((take returned, Precondition)),
         }
     }
 }
@@ -4847,7 +5259,8 @@ pub fn read_range_joined(
                 Ok(
                     Finished(Reply(result: take result, data: take data, ..)),
                 ) => (as_meta(take result), take data),
-                _ => (Error(Retriable(Cancelled)), list.new()),
+                Ok(Finished(..) | LaneFailed(..) | Pull(..) | Chunk(..) | Again(..))
+                    | Error(..) => (Error(Retriable(Cancelled)), list.new()),
             }
         },
     }
@@ -4869,7 +5282,7 @@ fn finish_ranges(input: List[GetRange], mut rows: List[(Result[Meta, Error], Byt
     for i in 0u64 .. list.len(input) {
         let success = match rows[i] {
             (Ok(_), _) => true,
-            _ => false,
+            (Ok(..) | Error(..), _) => false,
         }
         if success && input[i].revision != Latest {
             let (_, take data) = list.set(mut rows, i, (Error(Precondition), list.new()))
@@ -4952,9 +5365,177 @@ pub fn read_ranges(
                     }
                     break
                 },
-                Error(take problem) => {
+                Error(Fatal(Status(code, take body))) => {
                     let data = replace(mut input[next].buffer, list.new())
-                    let _ = list.set(mut results, next, (Error(take problem), take data))
+                    let _ = list.set(
+                        mut results,
+                        next,
+                        (Error(Fatal(Status(code, take body))), take data),
+                    )
+                },
+                Error(Fatal(Net(take net))) => {
+                    let data = replace(mut input[next].buffer, list.new())
+                    let _ = list.set(mut results, next, (Error(Fatal(Net(take net))), take data))
+                },
+                Error(Fatal(Http(take http))) => {
+                    let data = replace(mut input[next].buffer, list.new())
+                    let _ = list.set(mut results, next, (Error(Fatal(Http(take http))), take data))
+                },
+                Error(Fatal(CredentialRefresh(take refresh))) => {
+                    let data = replace(mut input[next].buffer, list.new())
+                    let _ = list.set(
+                        mut results,
+                        next,
+                        (Error(Fatal(CredentialRefresh(take refresh))), take data),
+                    )
+                },
+                Error(Fatal(Source(take source))) => {
+                    let data = replace(mut input[next].buffer, list.new())
+                    let _ = list.set(
+                        mut results,
+                        next,
+                        (Error(Fatal(Source(take source))), take data),
+                    )
+                },
+                Error(Fatal(Malformed)) => {
+                    let data = replace(mut input[next].buffer, list.new())
+                    let _ = list.set(mut results, next, (Error(Fatal(Malformed)), take data))
+                },
+                Error(Fatal(Deadline)) => {
+                    let data = replace(mut input[next].buffer, list.new())
+                    let _ = list.set(mut results, next, (Error(Fatal(Deadline)), take data))
+                },
+                Error(Fatal(Cancelled)) => {
+                    let data = replace(mut input[next].buffer, list.new())
+                    let _ = list.set(mut results, next, (Error(Fatal(Cancelled)), take data))
+                },
+                Error(Fatal(Lanes)) => {
+                    let data = replace(mut input[next].buffer, list.new())
+                    let _ = list.set(mut results, next, (Error(Fatal(Lanes)), take data))
+                },
+                Error(Retriable(Status(code, take body))) => {
+                    let data = replace(mut input[next].buffer, list.new())
+                    let _ = list.set(
+                        mut results,
+                        next,
+                        (Error(Retriable(Status(code, take body))), take data),
+                    )
+                },
+                Error(Retriable(Net(take net))) => {
+                    let data = replace(mut input[next].buffer, list.new())
+                    let _ = list.set(
+                        mut results,
+                        next,
+                        (Error(Retriable(Net(take net))), take data),
+                    )
+                },
+                Error(Retriable(Http(take http))) => {
+                    let data = replace(mut input[next].buffer, list.new())
+                    let _ = list.set(
+                        mut results,
+                        next,
+                        (Error(Retriable(Http(take http))), take data),
+                    )
+                },
+                Error(Retriable(CredentialRefresh(take refresh))) => {
+                    let data = replace(mut input[next].buffer, list.new())
+                    let _ = list.set(
+                        mut results,
+                        next,
+                        (Error(Retriable(CredentialRefresh(take refresh))), take data),
+                    )
+                },
+                Error(Retriable(Source(take source))) => {
+                    let data = replace(mut input[next].buffer, list.new())
+                    let _ = list.set(
+                        mut results,
+                        next,
+                        (Error(Retriable(Source(take source))), take data),
+                    )
+                },
+                Error(Retriable(Malformed)) => {
+                    let data = replace(mut input[next].buffer, list.new())
+                    let _ = list.set(mut results, next, (Error(Retriable(Malformed)), take data))
+                },
+                Error(Retriable(Deadline)) => {
+                    let data = replace(mut input[next].buffer, list.new())
+                    let _ = list.set(mut results, next, (Error(Retriable(Deadline)), take data))
+                },
+                Error(Retriable(Cancelled)) => {
+                    let data = replace(mut input[next].buffer, list.new())
+                    let _ = list.set(mut results, next, (Error(Retriable(Cancelled)), take data))
+                },
+                Error(Retriable(Lanes)) => {
+                    let data = replace(mut input[next].buffer, list.new())
+                    let _ = list.set(mut results, next, (Error(Retriable(Lanes)), take data))
+                },
+                Error(Uncertain(Status(code, take body))) => {
+                    let data = replace(mut input[next].buffer, list.new())
+                    let _ = list.set(
+                        mut results,
+                        next,
+                        (Error(Uncertain(Status(code, take body))), take data),
+                    )
+                },
+                Error(Uncertain(Net(take net))) => {
+                    let data = replace(mut input[next].buffer, list.new())
+                    let _ = list.set(
+                        mut results,
+                        next,
+                        (Error(Uncertain(Net(take net))), take data),
+                    )
+                },
+                Error(Uncertain(Http(take http))) => {
+                    let data = replace(mut input[next].buffer, list.new())
+                    let _ = list.set(
+                        mut results,
+                        next,
+                        (Error(Uncertain(Http(take http))), take data),
+                    )
+                },
+                Error(Uncertain(CredentialRefresh(take refresh))) => {
+                    let data = replace(mut input[next].buffer, list.new())
+                    let _ = list.set(
+                        mut results,
+                        next,
+                        (Error(Uncertain(CredentialRefresh(take refresh))), take data),
+                    )
+                },
+                Error(Uncertain(Source(take source))) => {
+                    let data = replace(mut input[next].buffer, list.new())
+                    let _ = list.set(
+                        mut results,
+                        next,
+                        (Error(Uncertain(Source(take source))), take data),
+                    )
+                },
+                Error(Uncertain(Malformed)) => {
+                    let data = replace(mut input[next].buffer, list.new())
+                    let _ = list.set(mut results, next, (Error(Uncertain(Malformed)), take data))
+                },
+                Error(Uncertain(Deadline)) => {
+                    let data = replace(mut input[next].buffer, list.new())
+                    let _ = list.set(mut results, next, (Error(Uncertain(Deadline)), take data))
+                },
+                Error(Uncertain(Cancelled)) => {
+                    let data = replace(mut input[next].buffer, list.new())
+                    let _ = list.set(mut results, next, (Error(Uncertain(Cancelled)), take data))
+                },
+                Error(Uncertain(Lanes)) => {
+                    let data = replace(mut input[next].buffer, list.new())
+                    let _ = list.set(mut results, next, (Error(Uncertain(Lanes)), take data))
+                },
+                Error(TooLarge) => {
+                    let data = replace(mut input[next].buffer, list.new())
+                    let _ = list.set(mut results, next, (Error(TooLarge), take data))
+                },
+                Error(NotFound) => {
+                    let data = replace(mut input[next].buffer, list.new())
+                    let _ = list.set(mut results, next, (Error(NotFound), take data))
+                },
+                Error(Precondition) => {
+                    let data = replace(mut input[next].buffer, list.new())
+                    let _ = list.set(mut results, next, (Error(Precondition), take data))
                 },
             }
             next += 1
@@ -5156,6 +5737,22 @@ fn client_admit(
     Ok((lane, take rx))
 }
 
+fn isolated_reply(index: u64, put: bool, take why: Reason) -> Reply {
+    let problem: Error = if put {
+        Uncertain(take why)
+    } else {
+        Retriable(take why)
+    }
+    Reply(
+        lane: index,
+        ticket: 0,
+        path: string.new(),
+        result: Error(problem),
+        data: list.new(),
+        entries: list.new(),
+    )
+}
+
 fn run_isolated(mut c: Client, mut isolated: IsolatedRequest, take request: Job) -> Reply waits {
     let deadline = request.deadline
     let put = request.op == S3PutIf
@@ -5164,30 +5761,31 @@ fn run_isolated(mut c: Client, mut isolated: IsolatedRequest, take request: Job)
             (index, take output),
         ) => match channel.receive_until(output, At(c.requests.clock, deadline)) {
             Ok(Finished(take arrived)) => take arrived,
-            other => {
-                let why: Reason = match other {
-                    Error(Empty) => Deadline,
-                    _ => Cancelled,
-                }
-                let problem: Error = if put {
-                    Uncertain(take why)
-                } else {
-                    Retriable(take why)
-                }
-                Reply(
-                    lane: index,
-                    ticket: 0,
-                    path: string.new(),
-                    result: Error(take problem),
-                    data: list.new(),
-                    entries: list.new(),
-                )
-            },
+            Ok(
+                LaneFailed(..) | Pull(..) | Chunk(..) | Again(..),
+            ) => isolated_reply(index, put, Cancelled),
+            Error(Empty) => isolated_reply(index, put, Deadline),
+            Error(Closed) => isolated_reply(index, put, Cancelled),
         },
         Error((take returned, take problem)) => rejected_reply(take returned, 0, take problem),
     }
-    isolated.path = replace(mut reply.path, string.new())
-    take reply
+    let Reply(
+        lane: lane,
+        ticket: ticket,
+        path: take old_path,
+        result: take result,
+        data: take data,
+        entries: take entries,
+    ) = take reply
+    isolated.path = take old_path
+    Reply(
+        lane: lane,
+        ticket: ticket,
+        path: string.new(),
+        result: take result,
+        data: take data,
+        entries: take entries,
+    )
 }
 
 /// A GET with a private reply, usable during cancellation cleanup.
@@ -5270,7 +5868,20 @@ fn conditional_reply(take reply: Reply) -> (Result[Conditional, Error], Bytes) n
         Ok(Object(take meta)) => Ok(Applied(take meta)),
         Ok(Existing) => Ok(Mismatch),
         Error(take e) => Error(take e),
-        _ => Error(Fatal(Malformed)),
+        Ok(
+            Headed(..)
+                | Handed(..)
+                | Object(..)
+                | Existing
+                | NotModified
+                | BucketSetting(..)
+                | BucketDocument(..)
+                | Listed(..)
+                | Initiated(..)
+                | Delimited(..)
+                | Pending(..),
+        )
+            | Error(..) => Error(Fatal(Malformed)),
     }
     (take outcome, take data)
 }
@@ -5357,7 +5968,16 @@ pub fn list_delimited(
     )?
     match take result {
         Delimited(take page) => Ok(take page),
-        _ => Error(Fatal(Malformed)),
+        Headed(..)
+            | Handed(..)
+            | Object(..)
+            | Existing
+            | NotModified
+            | BucketSetting(..)
+            | BucketDocument(..)
+            | Listed(..)
+            | Initiated(..)
+            | Pending(..) => Error(Fatal(Malformed)),
     }
 }
 
@@ -5447,7 +6067,20 @@ pub fn upload(
             parts: list.new(),
         )),
         Error(take e) => Error(take e),
-        _ => Error(Fatal(Malformed)),
+        Ok(
+            Headed(..)
+                | Handed(..)
+                | Object(..)
+                | Existing
+                | NotModified
+                | BucketSetting(..)
+                | BucketDocument(..)
+                | Listed(..)
+                | Initiated(..)
+                | Delimited(..)
+                | Pending(..),
+        )
+            | Error(..) => Error(Fatal(Malformed)),
     }
 }
 
@@ -5626,7 +6259,7 @@ pub fn pending_uploads_page(
             true,
             Some(take key),
         ) => Ok(Some(UploadCursor(key: take key, id: take next_upload_id_marker))),
-        _ => Ok(None),
+        (_, None | Some(..)) => Ok(None),
     }
 }
 
@@ -5843,7 +6476,43 @@ fn complete_upload(
             meta.size = size
             Ok(Created(take meta))
         },
-        other => take other,
+        Ok(Exists) => Ok(Exists),
+        Error(Fatal(Status(code, take body))) => Error(Fatal(Status(code, take body))),
+        Error(Fatal(Net(take net))) => Error(Fatal(Net(take net))),
+        Error(Fatal(Http(take http))) => Error(Fatal(Http(take http))),
+        Error(
+            Fatal(CredentialRefresh(take refresh)),
+        ) => Error(Fatal(CredentialRefresh(take refresh))),
+        Error(Fatal(Source(take source))) => Error(Fatal(Source(take source))),
+        Error(Fatal(Malformed)) => Error(Fatal(Malformed)),
+        Error(Fatal(Deadline)) => Error(Fatal(Deadline)),
+        Error(Fatal(Cancelled)) => Error(Fatal(Cancelled)),
+        Error(Fatal(Lanes)) => Error(Fatal(Lanes)),
+        Error(Retriable(Status(code, take body))) => Error(Retriable(Status(code, take body))),
+        Error(Retriable(Net(take net))) => Error(Retriable(Net(take net))),
+        Error(Retriable(Http(take http))) => Error(Retriable(Http(take http))),
+        Error(
+            Retriable(CredentialRefresh(take refresh)),
+        ) => Error(Retriable(CredentialRefresh(take refresh))),
+        Error(Retriable(Source(take source))) => Error(Retriable(Source(take source))),
+        Error(Retriable(Malformed)) => Error(Retriable(Malformed)),
+        Error(Retriable(Deadline)) => Error(Retriable(Deadline)),
+        Error(Retriable(Cancelled)) => Error(Retriable(Cancelled)),
+        Error(Retriable(Lanes)) => Error(Retriable(Lanes)),
+        Error(Uncertain(Status(code, take body))) => Error(Uncertain(Status(code, take body))),
+        Error(Uncertain(Net(take net))) => Error(Uncertain(Net(take net))),
+        Error(Uncertain(Http(take http))) => Error(Uncertain(Http(take http))),
+        Error(
+            Uncertain(CredentialRefresh(take refresh)),
+        ) => Error(Uncertain(CredentialRefresh(take refresh))),
+        Error(Uncertain(Source(take source))) => Error(Uncertain(Source(take source))),
+        Error(Uncertain(Malformed)) => Error(Uncertain(Malformed)),
+        Error(Uncertain(Deadline)) => Error(Uncertain(Deadline)),
+        Error(Uncertain(Cancelled)) => Error(Uncertain(Cancelled)),
+        Error(Uncertain(Lanes)) => Error(Uncertain(Lanes)),
+        Error(TooLarge) => Error(TooLarge),
+        Error(NotFound) => Error(NotFound),
+        Error(Precondition) => Error(Precondition),
     }
 }
 
@@ -5957,6 +6626,50 @@ pub fn fetch_parts(
             }
             (Error(Precondition), take buffers)
         },
-        Error(take e) => (Error(take e), take buffers),
+        Error(
+            Fatal(Status(code, take body)),
+        ) => (Error(Fatal(Status(code, take body))), take buffers),
+        Error(Fatal(Net(take net))) => (Error(Fatal(Net(take net))), take buffers),
+        Error(Fatal(Http(take http))) => (Error(Fatal(Http(take http))), take buffers),
+        Error(
+            Fatal(CredentialRefresh(take refresh)),
+        ) => (Error(Fatal(CredentialRefresh(take refresh))), take buffers),
+        Error(Fatal(Source(take source))) => (Error(Fatal(Source(take source))), take buffers),
+        Error(Fatal(Malformed)) => (Error(Fatal(Malformed)), take buffers),
+        Error(Fatal(Deadline)) => (Error(Fatal(Deadline)), take buffers),
+        Error(Fatal(Cancelled)) => (Error(Fatal(Cancelled)), take buffers),
+        Error(Fatal(Lanes)) => (Error(Fatal(Lanes)), take buffers),
+        Error(
+            Retriable(Status(code, take body)),
+        ) => (Error(Retriable(Status(code, take body))), take buffers),
+        Error(Retriable(Net(take net))) => (Error(Retriable(Net(take net))), take buffers),
+        Error(Retriable(Http(take http))) => (Error(Retriable(Http(take http))), take buffers),
+        Error(
+            Retriable(CredentialRefresh(take refresh)),
+        ) => (Error(Retriable(CredentialRefresh(take refresh))), take buffers),
+        Error(
+            Retriable(Source(take source)),
+        ) => (Error(Retriable(Source(take source))), take buffers),
+        Error(Retriable(Malformed)) => (Error(Retriable(Malformed)), take buffers),
+        Error(Retriable(Deadline)) => (Error(Retriable(Deadline)), take buffers),
+        Error(Retriable(Cancelled)) => (Error(Retriable(Cancelled)), take buffers),
+        Error(Retriable(Lanes)) => (Error(Retriable(Lanes)), take buffers),
+        Error(
+            Uncertain(Status(code, take body)),
+        ) => (Error(Uncertain(Status(code, take body))), take buffers),
+        Error(Uncertain(Net(take net))) => (Error(Uncertain(Net(take net))), take buffers),
+        Error(Uncertain(Http(take http))) => (Error(Uncertain(Http(take http))), take buffers),
+        Error(
+            Uncertain(CredentialRefresh(take refresh)),
+        ) => (Error(Uncertain(CredentialRefresh(take refresh))), take buffers),
+        Error(
+            Uncertain(Source(take source)),
+        ) => (Error(Uncertain(Source(take source))), take buffers),
+        Error(Uncertain(Malformed)) => (Error(Uncertain(Malformed)), take buffers),
+        Error(Uncertain(Deadline)) => (Error(Uncertain(Deadline)), take buffers),
+        Error(Uncertain(Cancelled)) => (Error(Uncertain(Cancelled)), take buffers),
+        Error(Uncertain(Lanes)) => (Error(Uncertain(Lanes)), take buffers),
+        Error(TooLarge) => (Error(TooLarge), take buffers),
+        Error(NotFound) => (Error(NotFound), take buffers),
     }
 }

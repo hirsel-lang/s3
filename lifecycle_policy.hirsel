@@ -258,7 +258,12 @@ fn valid_actions(actions: List[Action], tagged: bool, has_filter: bool) -> bool 
             RemoveDeleteMarker(..) | AbortIncompleteMultipart(..) if tagged => return false,
             ExpireNoncurrent(newer_versions: Some(_), ..)
                 | TransitionNoncurrent(newer_versions: Some(_), ..) if !has_filter => return false,
-            _ => (),
+            ExpireCurrent(..)
+                | ExpireNoncurrent(days: _, newer_versions: None | Some(..))
+                | RemoveDeleteMarker(..)
+                | AbortIncompleteMultipart(..)
+                | TransitionCurrent(..)
+                | TransitionNoncurrent(days: _, newer_versions: None | Some(..), storage: _) => (),
         }
     }
     true
@@ -384,6 +389,6 @@ pkg fn absence(body: Bytes, bucket: String, aws_region: String) -> Result[(), Re
     match map.get(fields, "Code") {
         Some(code) if code == "NoSuchLifecycleConfiguration" => Ok(()),
         Some(code) if code == "NoSuchBucket" => Error(BucketMissing),
-        _ => Error(AmbiguousAbsence),
+        None | Some(..) => Error(AmbiguousAbsence),
     }
 }

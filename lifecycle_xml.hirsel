@@ -126,7 +126,16 @@ pkg fn document(octets: Bytes) -> Result[Element, Reason] {
         Error(
             ByteLimit | DepthLimit | AttributeLimit | NameLimit | StepLimit | Resources(_),
         ) => return Error(PolicyLimit),
-        Error(_) => return Error(MalformedPolicy),
+        Error(
+            xml.Syntax
+                | xml.BadEncoding
+                | xml.UnsupportedEncoding
+                | xml.BadCharacter
+                | xml.BadNamespace
+                | xml.UnknownEntity
+                | xml.DtdForbidden
+                | xml.ParserFailed,
+        ) => return Error(MalformedPolicy),
     }
     let nodes = xml.nodes(doc)
     let root_index = xml.root(doc)

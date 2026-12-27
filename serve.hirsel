@@ -34,7 +34,7 @@ fn wanted(req: std.http.Request) -> std.http_range.Want noalloc {
     }
     match std.http.field(req, string.as_bytes("if-range")) {
         Some(tag) if list.len(tag) == 0 || tag[0] != b'"' => Whole,
-        _ => want,
+        None | Some(..) => want,
     }
 }
 
@@ -52,12 +52,18 @@ fn failure(e: s3.Error) -> u16 noalloc {
         Fatal(r) => r,
         Retriable(r) => r,
         Uncertain(r) => r,
-        _ => return 502,
+        s3.TooLarge | s3.Precondition => return 502,
     }
     match reason {
         Deadline => 504,
         Http(h) => std.http_client.gateway_status(h),
-        _ => 502,
+        s3.Status(..)
+            | s3.Net(..)
+            | s3.CredentialRefresh(..)
+            | s3.Source(..)
+            | s3.Malformed
+            | s3.Cancelled
+            | s3.Lanes => 502,
     }
 }
 

@@ -139,7 +139,18 @@ fn send(n: Net, verb: String, address: Addr) -> Result[(), NetError] waits {
     string.push(mut text, "\(address.port)")
     match host.connect_unix(n, text, NODE_PATH, Never) {
         Error(Refused) => Ok(()),
-        Error(e) => Error(e),
+        Error(Denied) => Error(Denied),
+        Error(Unreachable) => Error(Unreachable),
+        Error(InUse) => Error(InUse),
+        Error(Reset) => Error(Reset),
+        Error(TimedOut) => Error(TimedOut),
+        Error(Aborted) => Error(Aborted),
+        Error(Exhausted) => Error(Exhausted),
+        Error(NoSpace) => Error(NoSpace),
+        Error(Other(code)) => Error(Other(code)),
+        Error(Tls(e)) => Error(Tls(e)),
+        Error(BoundNotListening(e)) => Error(BoundNotListening(e)),
+        Error(Oversize(max)) => Error(Oversize(max)),
         Ok(take socket) => {
             let _ = take socket
             Error(Denied)

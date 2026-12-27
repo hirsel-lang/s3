@@ -382,13 +382,13 @@ fn wire_semantics(tasks: Tasks) -> bool waits {
     let first = result.unwrap(host.resolve(w.network, host_name, mut addresses, until))
     let old = match addresses[0] {
         V4(127, 0, 0, 2) => true,
-        _ => false
+        V4(..) | V6(..) => false
     }
     list.clear(mut addresses)
     let second = result.unwrap(host.resolve(w.network, host_name, mut addresses, until))
     let new_address = match addresses[0] {
         V4(127, 0, 0, 1) => true,
-        _ => false
+        V4(..) | V6(..) => false
     }
     let req = signed_request(w, "HEAD", "/match", list.new(), string.as_bytes(""))
     let tls_failed = match std.http_client.https(
@@ -403,7 +403,58 @@ fn wire_semantics(tasks: Tasks) -> bool waits {
         1000,
     ) {
         Error(Connect(Tls(Certificate(NameMismatch)))) => true,
-        _ => false
+        Ok(..)
+            | Error(
+                std.http_client.InvalidRequest
+                    | std.http_client.State
+                    | std.http_client.NoSpace
+                    | std.http_client.Connect(
+                        Denied
+                            | Refused
+                            | Unreachable
+                            | InUse
+                            | Reset
+                            | TimedOut
+                            | Aborted
+                            | Other(..)
+                            | Tls(
+                                Certificate(
+                                    UnknownIssuer
+                                        | NameMismatch
+                                        | Expired
+                                        | NotYetValid
+                                        | Invalid
+                                        | Absent,
+                                )
+                                    | Name
+                                    | Alpn
+                                    | Roots
+                                    | Protocol(..)
+                                    | Closed
+                                    | Truncated
+                                    | Chain
+                                    | Key
+                                    | Settings(..)
+                                    | Unrequested
+                                    | UnsupportedProfile,
+                            )
+                            | BoundNotListening(..)
+                            | Oversize(..)
+                            | Exhausted
+                            | NoSpace,
+                    )
+                    | std.http_client.Write(..)
+                    | std.http_client.Receive(..)
+                    | std.http_client.MalformedHead
+                    | std.http_client.UnsupportedSwitch
+                    | std.http_client.BodyFraming
+                    | std.http_client.TooLarge
+                    | std.http_client.TargetTooLarge
+                    | std.http_client.FieldsTooLarge
+                    | std.http_client.Deadline
+                    | std.http_client.Cancelled
+                    | std.http_client.PrematureEof,
+            ) => false
     }
     let written = plain(w, "PUT", "/match", "old")
     let mut fields: List[Field] = list.new()
@@ -1181,7 +1232,25 @@ fn abort_multipart_upload_propagates_access_denied(tasks: Tasks) -> Result[(), (
             result.unwrap(task.join(take server))
             match denied {
                 Error(Fatal(Status(403, code))) => code == b"AccessDenied",
-                _ => false,
+                Ok(..)
+                    | Error(
+                        s3.Fatal(
+                            s3.Status(..)
+                                | s3.Net(..)
+                                | s3.Http(..)
+                                | s3.CredentialRefresh(..)
+                                | s3.Source(..)
+                                | s3.Malformed
+                                | s3.Deadline
+                                | s3.Cancelled
+                                | s3.Lanes,
+                        )
+                            | s3.Retriable(..)
+                            | s3.Uncertain(..)
+                            | s3.TooLarge
+                            | s3.NotFound
+                            | s3.Precondition,
+                    ) => false,
             }
         },
     )
@@ -1482,7 +1551,21 @@ fn conditional_head_put_holds(tasks: Tasks) -> bool waits {
                 && observed.writes == 3
                 && has_saved(observed, "head", "third")
         },
-        _ => false,
+        (
+            Ok(..)
+                | Error(
+                    s3.Fatal(..)
+                        | s3.Retriable(..)
+                        | s3.Uncertain(..)
+                        | s3.TooLarge
+                        | s3.NotFound
+                        | s3.Precondition,
+                ),
+            Ok(s3.Applied(..) | s3.Mismatch) | Error(..),
+            Ok(s3.Applied(..) | s3.Mismatch) | Error(..),
+            Ok(s3.Applied(..) | s3.Mismatch) | Error(..),
+            Ok(s3.Applied(..) | s3.Mismatch) | Error(..)
+        ) => false,
     }
 }
 
@@ -1793,7 +1876,7 @@ fn crash_drops_in_flight_put_holds(tasks: Tasks) -> bool waits {
     let cut = sim_node.cut(a.network, a.address)
     let crashed = match (cut, std.sim.node.crash(take node)) {
         (Ok(()), Ok(())) => true,
-        _ => false,
+        (Ok(..) | Error(..), Ok(..) | Error(..)) => false,
     }
     let written = s3_call(b, "PUT", "/b")
     let missing = s3_call(b, "GET", "/a")
@@ -2020,13 +2103,20 @@ fn bucket_finish_refuses_open_client(clock: Clock, tasks: Tasks) -> Result[(), (
             for cause in causes {
                 named = match cause.kind {
                     Fail(text) => text == bucket.OPEN_CLIENT,
-                    _ => false,
+                    Overflow
+                        | Bounds
+                        | Division
+                        | Unwrap
+                        | Cancelled
+                        | Capacity(..)
+                        | OutOfTime(..)
+                        | Stack => false,
                 }
                 break
             }
             named
         },
-        _ => false,
+        Ok(..) | Error(Failed(..) | Cancelled(..)) => false,
     }
     let closed = task.spawn(
         tasks,
@@ -2036,7 +2126,7 @@ fn bucket_finish_refuses_open_client(clock: Clock, tasks: Tasks) -> Result[(), (
     )
     let ended = match task.join(take closed) {
         Ok(writes) => writes == 0,
-        _ => false,
+        Error(..) => false,
     }
     laws_support.holds(refused && ended)
 }
@@ -2483,16 +2573,52 @@ fn client_listing_xml_attributes_prefixes_and_malformed(tasks: Tasks) -> Result[
             list.clear(mut entries)
             let embedded_ok = match s3.list(mut client, mut entries, "", "", 8, deadline) {
                 Error(Fatal(Status(200, code))) => code == b"AccessDenied",
-                _ => false,
+                Ok(..)
+                    | Error(
+                        s3.Fatal(
+                            s3.Status(..)
+                                | s3.Net(..)
+                                | s3.Http(..)
+                                | s3.CredentialRefresh(..)
+                                | s3.Source(..)
+                                | s3.Malformed
+                                | s3.Deadline
+                                | s3.Cancelled
+                                | s3.Lanes,
+                        )
+                            | s3.Retriable(..)
+                            | s3.Uncertain(..)
+                            | s3.TooLarge
+                            | s3.NotFound
+                            | s3.Precondition,
+                    ) => false,
             }
             list.clear(mut entries)
             let trunc_ok = match s3.list(mut client, mut entries, "", "", 8, deadline) {
                 Error(Fatal(Malformed)) => true,
-                _ => false,
+                Ok(..)
+                    | Error(
+                        s3.Fatal(
+                            s3.Status(..)
+                                | s3.Net(..)
+                                | s3.Http(..)
+                                | s3.CredentialRefresh(..)
+                                | s3.Source(..)
+                                | s3.Malformed
+                                | s3.Deadline
+                                | s3.Cancelled
+                                | s3.Lanes,
+                        )
+                            | s3.Retriable(..)
+                            | s3.Uncertain(..)
+                            | s3.TooLarge
+                            | s3.NotFound
+                            | s3.Precondition,
+                    ) => false,
             }
             let loc_ok = match s3.bucket_location(mut client, deadline) {
                 Ok(loc) => loc == "",
-                _ => false,
+                Error(..) => false,
             }
             let _ = take client
             let _ = task.cancel_join(take server)
@@ -2798,7 +2924,113 @@ fn fixed_source_put_cannot_commit_without_exact_eof(tasks: Tasks) -> Result[(), 
             Error(Fatal(Source(ChecksumMismatch))),
             Error(Fatal(Source(Overlong))),
         ) => (),
-        _ => return Error("source errors must be explicit and terminal"),
+        (
+            Ok(..)
+                | Error(
+                    s3.Fatal(
+                        s3.Status(..)
+                            | s3.Net(..)
+                            | s3.Http(..)
+                            | s3.CredentialRefresh(..)
+                            | s3.Source(
+                                s3.ReadFailed | s3.Short | s3.Overlong | s3.ChecksumMismatch,
+                            )
+                            | s3.Malformed
+                            | s3.Deadline
+                            | s3.Cancelled
+                            | s3.Lanes,
+                    )
+                        | s3.Retriable(..)
+                        | s3.Uncertain(..)
+                        | s3.TooLarge
+                        | s3.NotFound
+                        | s3.Precondition,
+                ),
+            Ok(..)
+                | Error(
+                    s3.Fatal(
+                        s3.Status(..)
+                            | s3.Net(..)
+                            | s3.Http(..)
+                            | s3.CredentialRefresh(..)
+                            | s3.Source(
+                                s3.ReadFailed | s3.Short | s3.Overlong | s3.ChecksumMismatch,
+                            )
+                            | s3.Malformed
+                            | s3.Deadline
+                            | s3.Cancelled
+                            | s3.Lanes,
+                    )
+                        | s3.Retriable(..)
+                        | s3.Uncertain(..)
+                        | s3.TooLarge
+                        | s3.NotFound
+                        | s3.Precondition,
+                ),
+            Ok(..)
+                | Error(
+                    s3.Fatal(
+                        s3.Status(..)
+                            | s3.Net(..)
+                            | s3.Http(..)
+                            | s3.CredentialRefresh(..)
+                            | s3.Source(
+                                s3.ReadFailed | s3.Short | s3.Overlong | s3.ChecksumMismatch,
+                            )
+                            | s3.Malformed
+                            | s3.Deadline
+                            | s3.Cancelled
+                            | s3.Lanes,
+                    )
+                        | s3.Retriable(..)
+                        | s3.Uncertain(..)
+                        | s3.TooLarge
+                        | s3.NotFound
+                        | s3.Precondition,
+                ),
+            Ok(..)
+                | Error(
+                    s3.Fatal(
+                        s3.Status(..)
+                            | s3.Net(..)
+                            | s3.Http(..)
+                            | s3.CredentialRefresh(..)
+                            | s3.Source(
+                                s3.ReadFailed | s3.Short | s3.Overlong | s3.ChecksumMismatch,
+                            )
+                            | s3.Malformed
+                            | s3.Deadline
+                            | s3.Cancelled
+                            | s3.Lanes,
+                    )
+                        | s3.Retriable(..)
+                        | s3.Uncertain(..)
+                        | s3.TooLarge
+                        | s3.NotFound
+                        | s3.Precondition,
+                ),
+            Ok(..)
+                | Error(
+                    s3.Fatal(
+                        s3.Status(..)
+                            | s3.Net(..)
+                            | s3.Http(..)
+                            | s3.CredentialRefresh(..)
+                            | s3.Source(
+                                s3.ReadFailed | s3.Short | s3.Overlong | s3.ChecksumMismatch,
+                            )
+                            | s3.Malformed
+                            | s3.Deadline
+                            | s3.Cancelled
+                            | s3.Lanes,
+                    )
+                        | s3.Retriable(..)
+                        | s3.Uncertain(..)
+                        | s3.TooLarge
+                        | s3.NotFound
+                        | s3.Precondition,
+                )
+        ) => return Error("source errors must be explicit and terminal"),
     }
     for key in ["short", "long", "failed", "checksum", "not-empty"] {
         if map.contains(observed.objects, key) {
@@ -2838,13 +3070,20 @@ fn bucket_finish_reports_a_failed_server(clock: Clock, tasks: Tasks) -> Result[(
                         text,
                         "s3.bucket.finish: the bucket's server failed: Capacity: ",
                     ),
-                    _ => false,
+                    Overflow
+                        | Bounds
+                        | Division
+                        | Unwrap
+                        | Cancelled
+                        | Capacity(..)
+                        | OutOfTime(..)
+                        | Stack => false,
                 }
                 break
             }
             named
         },
-        _ => false,
+        Ok(..) | Error(Failed(..) | Cancelled(..)) => false,
     }
     laws_support.holds(reported)
 }
@@ -3181,7 +3420,25 @@ fn sim_versioned_put_and_delete_round_trip(clock: Clock, tasks: Tasks) -> Result
     }
     let refused = match s3.erase_version(mut c, "k", v1, deadline) {
         Error(Fatal(Status(403, _))) => true,
-        _ => false,
+        Ok(..)
+            | Error(
+                s3.Fatal(
+                    s3.Status(..)
+                        | s3.Net(..)
+                        | s3.Http(..)
+                        | s3.CredentialRefresh(..)
+                        | s3.Source(..)
+                        | s3.Malformed
+                        | s3.Deadline
+                        | s3.Cancelled
+                        | s3.Lanes,
+                )
+                    | s3.Retriable(..)
+                    | s3.Uncertain(..)
+                    | s3.TooLarge
+                    | s3.NotFound
+                    | s3.Precondition,
+            ) => false,
     }
     let erased = result.is_ok(s3.erase(mut c, "k", deadline))
     let _ = take c
@@ -3206,7 +3463,15 @@ fn sim_versioned_put_and_delete_round_trip(clock: Clock, tasks: Tasks) -> Result
     let purge = result.is_ok(s3.erase_version(mut pc, "k", purged, deadline))
     let again = match s3.erase_version(mut pc, "k", purged, deadline) {
         Error(NotFound) => true,
-        _ => false,
+        Ok(..)
+            | Error(
+                s3.Fatal(..)
+                    | s3.Retriable(..)
+                    | s3.Uncertain(..)
+                    | s3.TooLarge
+                    | s3.NotFound
+                    | s3.Precondition,
+            ) => false,
     }
     let _ = take pc
     let after_purge = bucket.finish(take p)
@@ -3616,7 +3881,8 @@ fn bh_read_http_req(mut input: ReadHalf, method: Bytes, path: Bytes, until: Unti
         match std.http1.request(wire, mut head) {
             Complete => break,
             Partial => {},
-            _ => fail("malformed HTTP request on simulated black-hole peer"),
+            std.http1.Bad
+                | std.http1.TooLarge => fail("malformed HTTP request on simulated black-hole peer"),
         }
         let room = list.capacity(wire) - list.len(wire)
         assert(room > 0)
@@ -3639,7 +3905,22 @@ fn bh_send_http(mut output: WriteHalf, wire: Bytes, until: Until) waits {
 fn bh_no_pending(mut listener: Listener, c: Clock) -> bool waits {
     match host.accept(mut listener, At(c, host.mono_ns(c) + 1)) {
         Error(TimedOut) => true,
-        _ => false,
+        Ok(..)
+            | Error(
+                Denied
+                    | Refused
+                    | Unreachable
+                    | InUse
+                    | Reset
+                    | TimedOut
+                    | Aborted
+                    | Other(..)
+                    | Tls(..)
+                    | BoundNotListening(..)
+                    | Oversize(..)
+                    | Exhausted
+                    | NoSpace,
+            ) => false,
     }
 }
 
@@ -3899,7 +4180,25 @@ fn run_s3_black_hole_case(tasks: Tasks, use_no_clobber: bool, abort_early: bool)
         assert(returned == b"nc-body")
         match take put_res {
             Error(Uncertain(Deadline)) => assert(!abort_early && host.mono_ns(c) == deadline),
-            _ => fail("expected Uncertain(Deadline) for black-holed store_no_clobber"),
+            Ok(..)
+                | Error(
+                    s3.Fatal(..)
+                        | s3.Retriable(..)
+                        | s3.Uncertain(
+                            s3.Status(..)
+                                | s3.Net(..)
+                                | s3.Http(..)
+                                | s3.CredentialRefresh(..)
+                                | s3.Source(..)
+                                | s3.Malformed
+                                | s3.Deadline
+                                | s3.Cancelled
+                                | s3.Lanes,
+                        )
+                        | s3.TooLarge
+                        | s3.NotFound
+                        | s3.Precondition,
+                ) => fail("expected Uncertain(Deadline) for black-holed store_no_clobber"),
         }
         let put_counts = s3.request_counts(monitor, ObjectRequest(S3PutConditional))
         assert(
@@ -3920,7 +4219,55 @@ fn run_s3_black_hole_case(tasks: Tasks, use_no_clobber: bool, abort_early: bool)
             Error(
                 Uncertain(Http(Receive(Reset))),
             ) => assert(abort_early && host.mono_ns(c) == abort_at),
-            _ => fail("expected Uncertain for black-holed store_if"),
+            Ok(..)
+                | Error(
+                    s3.Fatal(..)
+                        | s3.Retriable(..)
+                        | s3.Uncertain(
+                            s3.Status(..)
+                                | s3.Net(..)
+                                | s3.Http(
+                                    std.http_client.InvalidRequest
+                                        | std.http_client.State
+                                        | std.http_client.NoSpace
+                                        | std.http_client.Connect(..)
+                                        | std.http_client.Write(..)
+                                        | std.http_client.Receive(
+                                            Denied
+                                                | Refused
+                                                | Unreachable
+                                                | InUse
+                                                | Reset
+                                                | TimedOut
+                                                | Aborted
+                                                | Other(..)
+                                                | Tls(..)
+                                                | BoundNotListening(..)
+                                                | Oversize(..)
+                                                | Exhausted
+                                                | NoSpace,
+                                        )
+                                        | std.http_client.MalformedHead
+                                        | std.http_client.UnsupportedSwitch
+                                        | std.http_client.BodyFraming
+                                        | std.http_client.TooLarge
+                                        | std.http_client.TargetTooLarge
+                                        | std.http_client.FieldsTooLarge
+                                        | std.http_client.Deadline
+                                        | std.http_client.Cancelled
+                                        | std.http_client.PrematureEof,
+                                )
+                                | s3.CredentialRefresh(..)
+                                | s3.Source(..)
+                                | s3.Malformed
+                                | s3.Deadline
+                                | s3.Cancelled
+                                | s3.Lanes,
+                        )
+                        | s3.TooLarge
+                        | s3.NotFound
+                        | s3.Precondition,
+                ) => fail("expected Uncertain for black-holed store_if"),
         }
         let put_counts = s3.request_counts(monitor, ObjectRequest(S3PutIf))
         assert(
@@ -3944,7 +4291,22 @@ fn run_s3_black_hole_case(tasks: Tasks, use_no_clobber: bool, abort_early: bool)
     match host.recv_bounded(mut old_input0, mut sink, 1, At(c, host.mono_ns(c) + 1)) {
         Error(TimedOut) => assert(!abort_early),
         Error(Reset) => assert(abort_early),
-        _ => fail("mutating write bytes or FIN reached the black-holed peer"),
+        Ok(..)
+            | Error(
+                Denied
+                    | Refused
+                    | Unreachable
+                    | InUse
+                    | Reset
+                    | TimedOut
+                    | Aborted
+                    | Other(..)
+                    | Tls(..)
+                    | BoundNotListening(..)
+                    | Oversize(..)
+                    | Exhausted
+                    | NoSpace,
+            ) => fail("mutating write bytes or FIN reached the black-holed peer"),
     }
 
     // Lane 1 still serves on its original idle connection without opening a new socket.
@@ -4000,7 +4362,8 @@ fn bh_read_http_req_body(
         match std.http1.request(wire, mut head) {
             Complete => break,
             Partial => {},
-            _ => fail("malformed HTTP request on simulated black-hole peer"),
+            std.http1.Bad
+                | std.http1.TooLarge => fail("malformed HTTP request on simulated black-hole peer"),
         }
         let room = list.capacity(wire) - list.len(wire)
         assert(room > 0)
@@ -4109,7 +4472,25 @@ fn run_s3_reverse_black_hole_case(tasks: Tasks) waits {
     assert(returned == b"rev-body")
     match take put_res {
         Error(Uncertain(Deadline)) => assert(host.mono_ns(c) == deadline),
-        _ => fail("expected Uncertain(Deadline) when server -> client response is black-holed"),
+        Ok(..)
+            | Error(
+                s3.Fatal(..)
+                    | s3.Retriable(..)
+                    | s3.Uncertain(
+                        s3.Status(..)
+                            | s3.Net(..)
+                            | s3.Http(..)
+                            | s3.CredentialRefresh(..)
+                            | s3.Source(..)
+                            | s3.Malformed
+                            | s3.Deadline
+                            | s3.Cancelled
+                            | s3.Lanes,
+                    )
+                    | s3.TooLarge
+                    | s3.NotFound
+                    | s3.Precondition,
+            ) => fail("expected Uncertain(Deadline) when server -> client response is black-holed"),
     }
     result.unwrap(task.join(take rev_peer))
     let put_counts = s3.request_counts(monitor, ObjectRequest(S3PutIf))

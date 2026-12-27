@@ -44,7 +44,7 @@ pub type RetentionRules: send {
 fn lower(found: Option[u32], days: u32) -> Option[u32] noalloc {
     match found {
         Some(n) if n <= days => Some(n),
-        _ => Some(days),
+        None | Some(..) => Some(days),
     }
 }
 
@@ -70,7 +70,10 @@ pkg fn retention(take rules: List[Rule], prefix: String) -> RetentionRules {
                 ExpireCurrent(_) => {
                     expires_current = true
                 },
-                _ => (),
+                lifecycle_policy.RemoveDeleteMarker(..)
+                    | lifecycle_policy.AbortIncompleteMultipart(..)
+                    | lifecycle_policy.TransitionCurrent(..)
+                    | lifecycle_policy.TransitionNoncurrent(..) => (),
             }
         }
         if expires_current {
@@ -107,7 +110,7 @@ pkg fn versioning(body: Bytes) -> Versioning {
         None => Off,
         Some(status) if status == "Enabled" => Enabled,
         Some(status) if status == "Suspended" => Suspended,
-        _ => Unknown(Fatal(Malformed)),
+        Some(..) => Unknown(Fatal(Malformed)),
     }
 }
 

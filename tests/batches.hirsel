@@ -81,7 +81,22 @@ fn batch_test_answer(job: Job, count: u64, faults: bool, download: bool) -> Resu
             }
         },
         S3Abort => return Error(Fatal(Status(403, b"cleanup refused"))),
-        _ => fail("unexpected batch fixture operation"),
+        wire_request.S3Open
+            | wire_request.S3Fetch
+            | wire_request.S3FetchChanged
+            | wire_request.S3Put
+            | wire_request.S3PutConditional
+            | wire_request.S3PutIf
+            | wire_request.S3ListObjects
+            | wire_request.S3Erase
+            | wire_request.S3Upload
+            | wire_request.S3Complete
+            | wire_request.S3CompleteConditional
+            | wire_request.S3ListUploads
+            | wire_request.S3GetBucketLocation
+            | wire_request.S3GetBucketVersioning
+            | wire_request.S3GetBucketLifecycle
+            | wire_request.S3EraseVersion => fail("unexpected batch fixture operation"),
     }
     Ok(Object(take meta))
 }
@@ -471,7 +486,10 @@ fn batch_test_trial(
             }
             fail("the bounded batch failed for a reason other than capacity")
         },
-        _ => fail("the bounded batch returned an incorrect result"),
+        Ok(..)
+            | Error(
+                Failed(..) | Cancelled(..),
+            ) => fail("the bounded batch returned an incorrect result"),
     }
 }
 
@@ -1102,7 +1120,25 @@ fn xml10_character_references() -> Result[(), ()] {
         let mut out = string.from("old")
         match xml_reply.decode_xml(mut out, "new&amp;\(invalid)") {
             Error(Fatal(Malformed)) => assert(out == "old"),
-            _ => fail(clone(invalid)),
+            Ok(..)
+                | Error(
+                    s3.Fatal(
+                        s3.Status(..)
+                            | s3.Net(..)
+                            | s3.Http(..)
+                            | s3.CredentialRefresh(..)
+                            | s3.Source(..)
+                            | s3.Malformed
+                            | s3.Deadline
+                            | s3.Cancelled
+                            | s3.Lanes,
+                    )
+                        | s3.Retriable(..)
+                        | s3.Uncertain(..)
+                        | s3.TooLarge
+                        | s3.NotFound
+                        | s3.Precondition,
+                ) => fail(clone(invalid)),
         }
     }
     Ok(())

@@ -349,7 +349,7 @@ pkg fn bind(
         Aws => match expected_owner {
             None => return Error(MissingOwner),
             Some(owner) if !valid_owner(owner) => return Error(InvalidOwner),
-            _ => (),
+            Some(..) => (),
         },
         Other => if expected_owner != None {
             return Error(UnexpectedOwner)
@@ -464,7 +464,19 @@ fn http_failure(e: std.http_client.Error) -> UnknownReason noalloc {
     match e {
         TooLarge => ResponseTooLarge,
         Deadline => DeadlinePassed,
-        _ => HttpFailure(e),
+        std.http_client.InvalidRequest
+            | std.http_client.State
+            | std.http_client.NoSpace
+            | std.http_client.Connect(..)
+            | std.http_client.Write(..)
+            | std.http_client.Receive(..)
+            | std.http_client.MalformedHead
+            | std.http_client.UnsupportedSwitch
+            | std.http_client.BodyFraming
+            | std.http_client.TargetTooLarge
+            | std.http_client.FieldsTooLarge
+            | std.http_client.Cancelled
+            | std.http_client.PrematureEof => HttpFailure(e),
     }
 }
 

@@ -78,7 +78,7 @@ fn blob_route(
         std.http.capture(req, "key"),
     ) {
         (Some(token), Some(key)) if token == b"Bearer reader" => Granted(string.from(key)),
-        _ => Denied,
+        (None | Some(..), None | Some(..)) => Denied,
     }
     let limits = serve.Limits(open_ms: 1000, idle_ms: 1000)
     serve.serve(req, s.opener, take access, limits)
@@ -598,7 +598,20 @@ fn flood_store(take job: FloodJob) waits {
                 reported = true
                 let _ = channel.send(report, accepted)
             },
-            Error(_) => return,
+            Error(
+                Denied
+                    | Refused
+                    | Unreachable
+                    | InUse
+                    | Reset
+                    | Aborted
+                    | Other(..)
+                    | Tls(..)
+                    | BoundNotListening(..)
+                    | Oversize(..)
+                    | Exhausted
+                    | NoSpace,
+            ) => return,
         }
     }
     if !reported {
