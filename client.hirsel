@@ -1875,6 +1875,13 @@ const RESOLVE_NS: u64 = 300000000000
 
 const PEER_COOLDOWN_NS: u64 = 100000000
 
+// A shorter transfer is mostly round trip and says nothing of an address's rate.
+const RATED_BYTES: u64 = 1048576
+
+// How many times faster the others must be before a lane gives up a working
+// connection, which costs it a new handshake.
+const ROTATE_RATIO: u64 = 2
+
 /// The most addresses a client keeps from one resolve.
 pub const MAX_PEERS: u64 = 16
 
@@ -2097,6 +2104,7 @@ fn preferred(
     now: u64,
     tried: List[Ip],
     failed_families: u8,
+    ratio: u64,
 ) -> bool noalloc {
     if !available(peers[i], now, tried) {
         return false
@@ -2117,7 +2125,7 @@ fn preferred(
                     continue
                 }
                 measured += 1
-                if other > this_rate {
+                if other / ratio > this_rate {
                     faster += 1
                 }
             }
@@ -2131,7 +2139,7 @@ fn acquire(mut pool: Pool, tried: List[Ip]) -> Option[Addr] noalloc {
     let failed_families = failing_families(pool.peers)
     let mut chosen: Option[u64] = None
     for i in 0u64 .. list.len(pool.peers) {
-        if preferred(pool.peers, i, now, tried, failed_families) {
+        if preferred(pool.peers, i, now, tried, failed_families, 1) {
             if let Some(old) = chosen {
                 if pool.peers[i].open < pool.peers[old].open {
                     chosen = Some(i)
@@ -2201,6 +2209,7 @@ fn pool_loop(take setup: Pool) waits {
                         now,
                         list.new(),
                         failing_families(pool.peers),
+                        ROTATE_RATIO,
                     )
                 }
                 let _ = channel.try_send(pool.replies[lane], Rotate(rotate))
@@ -2817,7 +2826,11 @@ fn exchange_once(
             } else {
                 0
             }
-            int.saturating_mul(n, 1000000000u64) / elapsed
+            if n < RATED_BYTES {
+                0
+            } else {
+                int.saturating_mul(n, 1000000000u64) / elapsed
+            }
         },
         Received(..) | Refused(..) | Invalid(..) => 0,
     }

@@ -3955,6 +3955,175 @@ fn serving_overflow_waits_for_an_idle_bulk_lane(tasks: Tasks) -> Result[(), ()] 
     Ok(())
 }
 
+type RatedPeer: send {
+    listener: Listener,
+    clock: Clock,
+    tasks: Tasks,
+    end: u64,
+    size: u64,
+    delays: Inline[u64, 3]
+}
+
+fn rated_net(take job: (Served[NetOp], Net, Clock, Tasks)) waits {
+    let (take port, n, c, tasks) = take job
+    let config = std.sim.net.Config(queue_bytes: 65536, fragment_bytes: 65536, latency_ns: 0)
+    let mut model = std.sim.net.new(config)
+    std.sim.net.resolve_as(mut model, "s3.test", [V4(127, 0, 0, 1), V4(127, 0, 0, 2)])
+    let mut plan = std.sim.world.plan(7)
+    let _ = std.sim.net.serve(tasks, n, model, mut plan, c, take port)
+}
+
+fn rated_replies(take job: (Socket, Clock, u64, u64, Inline[u64, 3], u64)) waits {
+    let (take conn, clock, end, size, delays, first) = take job
+    let (take input, take output) = net.split(take conn)
+    let mut rx = take input
+    let mut tx = take output
+    let until = At(clock, end)
+    let mut reply = string.into_bytes(
+        "HTTP/1.1 206 Partial Content\r\nETag: \"e1\"\r\nContent-Range: bytes 0-\(size - 1)/\(size)\r\nContent-Length: \(size)\r\n\r\n",
+    )
+    list.fill(mut reply, size, 7u8)
+    let mut turn = first
+    loop {
+        let mut wire: Bytes = list.with_capacity(4096)
+        let mut head = std.http1.head()
+        while std.http1.request(wire, mut head) != Complete {
+            match host.recv_bounded(mut rx, mut wire, 4096 - list.len(wire), until) {
+                Ok(0) | Error(_) => return,
+                Ok(_) => {},
+            }
+        }
+        host.sleep_until(clock, host.mono_ns(clock) + delays[turn % 3])
+        turn += 1
+        bh_send_http(mut tx, reply, until)
+    }
+}
+
+fn rated_peer(take job: RatedPeer) -> u64 waits {
+    let RatedPeer(listener: take site, clock, tasks, end, size, delays) = take job
+    let mut listener = take site
+    let mut open: List[Task[()]] = list.new()
+    while let Ok((take conn, _)) = host.accept(mut listener, At(clock, end)) {
+        let first = list.len(open)
+        list.push(
+            mut open,
+            task.spawn(
+                tasks,
+                bytes 2097152,
+                (take conn, clock, end, size, delays, first),
+                rated_replies,
+            ),
+        )
+    }
+    let accepted = list.len(open)
+    for take served in take open {
+        result.unwrap(task.join(take served))
+    }
+    accepted
+}
+
+// How many connections two lanes open to each of two addresses over 24 batches
+// of two ranges, when each address delays its replies in turn by its script.
+fn rated_accepts(
+    tasks: Tasks,
+    size: u64,
+    first: Inline[u64, 3],
+    second: Inline[u64, 3],
+) -> (u64, u64) waits {
+    let (take world, clock) = std.sim.world.new(1, 0, signed_at)
+    let (n, take port) = provide.net(bytes 65536)
+    let driver = task.spawn(tasks, bytes 65536, take world, live_clock)
+    let link = task.spawn(tasks, bytes 8388608, (take port, n, clock, tasks), rated_net)
+    let end = host.mono_ns(clock) + 60000000000
+    let (take one, _) = result.unwrap(host.listen(n, Addr(ip: V4(127, 0, 0, 1), port: 8080), 8))
+    let (take two, _) = result.unwrap(host.listen(n, Addr(ip: V4(127, 0, 0, 2), port: 8080), 8))
+    let a = task.spawn(
+        tasks,
+        bytes 16777216,
+        RatedPeer(listener: take one, clock, tasks, end, size, delays: first),
+        rated_peer,
+    )
+    let b = task.spawn(
+        tasks,
+        bytes 16777216,
+        RatedPeer(listener: take two, clock, tasks, end, size, delays: second),
+        rated_peer,
+    )
+    let root = result
+        .unwrap(secret.seal(string.into_bytes("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"), "kdf"))
+    let mut client = result
+        .unwrap(s3.start(
+        n,
+        tasks,
+        s3.Bucket(
+            endpoint: "http://s3.test:8080",
+            aws_region: "us-east-1",
+            bucket: "bucket",
+            prefix: "",
+            style: Path,
+        ),
+        cred.from_secret("AKIAIOSFODNN7EXAMPLE", take root, ""),
+        None,
+        System,
+        clock,
+        provide.random(13),
+        s3.LaneConfig(requested_lanes: 4, lane_bytes: 4194304),
+        end,
+    ))
+    for _ in 0u64 .. 24 {
+        let mut ranges: List[s3.GetRange] = list.with_capacity(2)
+        for _ in 0u64 .. 2 {
+            list.push(
+                mut ranges,
+                s3.GetRange(
+                    revision: Latest,
+                    key: "object",
+                    lo: 0,
+                    hi: size,
+                    buffer: list.with_capacity(size),
+                    deadline: end,
+                ),
+            )
+        }
+        for (got, data) in s3.fetch_ranges(mut client, take ranges, 2) {
+            assert(result.is_ok(got) && list.len(data) == size)
+        }
+    }
+    let _ = take client
+    let accepted = (result.unwrap(task.join(take a)), result.unwrap(task.join(take b)))
+    result.unwrap(task.join(take link))
+    result.unwrap(task.join(take driver))
+    accepted
+}
+
+@test
+fn a_lane_keeps_its_connection_unless_the_address_is_far_slower(
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let small = rated_accepts(
+        tasks,
+        4,
+        [10000000, 90000000, 20000000],
+        [80000000, 10000000, 30000000],
+    )
+    assert(small == (1, 1))
+    let near = rated_accepts(
+        tasks,
+        1048576,
+        [10000000, 12000000, 14000000],
+        [13000000, 11000000, 15000000],
+    )
+    assert(near == (1, 1))
+    let far = rated_accepts(
+        tasks,
+        1048576,
+        [10000000, 10000000, 10000000],
+        [90000000, 90000000, 90000000],
+    )
+    assert(far == (2, 1))
+    Ok(())
+}
+
 // One-way TCP black hole (std.sim.net.black_hole) on s3's idle HTTP connection pool per lane:
 // verifies deadline enforcement after local write acceptance, uncertain reporting without
 // silent retry corruption on mutating writes, eviction of the stalled lane connection so a

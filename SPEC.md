@@ -62,8 +62,11 @@ the admission budget per lane. Pass zero for the default of eight lanes.
 Eight lanes reached 96% of the peak in the 512 MiB Tigris sweep.
 Each lane owns a connection
 and all of its HTTP buffers. The resolver refreshes DNS at 300-second
-intervals, favors addresses with throughput at or above the median, and
-breaks ties by the fewest open lanes. Failed connects cool down for 100 ms.
+intervals, opens connections to addresses with throughput at or above the
+median, and breaks ties by the fewest open lanes. Only transfers of at least
+1 MiB set an address's throughput. A lane keeps a working connection unless
+at least half of the measured addresses are more than twice as fast as its
+own. Failed connects cool down for 100 ms.
 A lane closes a connection after four seconds idle and limits reuse to
 one second idle for conditional PUT and multipart complete. Dropping the
 client cancels its tasks and closes their connections.
