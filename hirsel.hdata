@@ -50,10 +50,10 @@ pkg_v1.Workspace(
                 Published(
                     package: "hirsel.ai/xml",
                     major: 2,
-                    root: "sha256:b85d254ac90d0006f582199ffe0653985f57506b32fa297323debbb162e37c79",
+                    root: "sha256:adf6ad27a5f91302dca027719ba56ed910184e72d63acbe8c1fc7a6a77adcf5b",
                     locator: Git(
                         url: "https://github.com/hirsel-lang/formats",
-                        rev: "0c36184ced1a129e480c9bcbcd808a95d2db63b3",
+                        rev: "bd6c1ef16d44c32c67f760708579bdd6bc9777de",
                         dir: Some("packages/xml"),
                     ),
                     authority: [],

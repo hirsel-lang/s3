@@ -19,8 +19,8 @@ pkg_v1.Lock(
         ("hirsel.ai/xml@2", LockRow(
             kind: Published(
                 version: "2.1.1",
-                root: "sha256:b85d254ac90d0006f582199ffe0653985f57506b32fa297323debbb162e37c79",
-                source: Git(url: "https://github.com/hirsel-lang/formats", rev: "0c36184ced1a129e480c9bcbcd808a95d2db63b3", dir: Some("packages/xml")),
+                root: "sha256:adf6ad27a5f91302dca027719ba56ed910184e72d63acbe8c1fc7a6a77adcf5b",
+                source: Git(url: "https://github.com/hirsel-lang/formats", rev: "bd6c1ef16d44c32c67f760708579bdd6bc9777de", dir: Some("packages/xml")),
             ),
             edges: [],
         )),

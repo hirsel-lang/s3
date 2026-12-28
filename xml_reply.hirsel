@@ -31,55 +31,86 @@ pkg fn has_element(b: Bytes, local_name: Bytes) -> bool {
     found
 }
 
-/// Returns the decoded text of the first leaf element whose local name matches
-/// `tag`, accepting attributes, self-closing empty tags (returning `""`), and
-/// optional namespace prefixes while rejecting malformed or truncated XML or
-/// nested child elements inside the matched element.
-pkg fn element_text(data: Bytes, tag: String) -> Option[String] {
-    let Ok(mut p) = xml.reader(clone(data), reply_limits(list.len(data))) else {
+/// What a success reply says.
+pkg type Reply {
+    error: bool,
+    text: Option[String]
+}
+
+/// Whether the document has an `Error` element, and the decoded text of the
+/// first element whose local name is `tag`. An element with children has no
+/// text. A malformed or truncated document has neither.
+pkg fn read(data: Bytes, tag: String) -> Reply {
+    match read_document(data, tag) {
+        Some(take reply) => take reply,
+        None => Reply(error: false, text: None),
+    }
+}
+
+fn read_document(data: Bytes, tag: String) -> Option[Reply] {
+    if list.len(data) == 0 {
+        return None
+    }
+    let mut p = xml.stream(reply_limits(list.len(data)))
+    if let Error(_) = xml.give(mut p, data) {
+        return None
+    }
+    if let Error(_) = xml.last(mut p) {
         return None
     }
     let mut depth = 0u64
     let mut capturing: Option[u64] = None
-    let mut found = false
-    let mut out = string.new()
+    let mut nested = false
+    let mut error = false
+    let mut found: Option[String] = None
     loop {
-        let Ok(next) = xml.next(mut p) else {
+        let Ok(next) = xml.step(mut p) else {
             return None
         }
-        let Some(take event) = take next else {
+        let Some(token) = next else {
             break
         }
-        match take event {
-            Start(el) => {
+        match token {
+            Opened => {
+                let name = xml.token_name(p).local
                 if capturing != None {
-                    return None
+                    nested = true
+                }
+                if name == "Error" {
+                    error = true
                 }
                 depth += 1
-                if !found && el.name.local == tag {
-                    found = true
+                if found == None && name == tag {
+                    found = Some(string.new())
                     capturing = Some(depth)
                 }
             },
-            End(_) => {
+            Closed => {
                 if capturing == Some(depth) {
                     capturing = None
                 }
                 depth -= 1
             },
-            Text(value) => {
+            Characters => {
                 if capturing != None {
-                    string.push(mut out, value)
+                    if let Some(mut out) = found {
+                        string.push(mut out, xml.token_text(p))
+                    }
                 }
             },
-            Comment(_) | ProcessingInstruction(_) => {},
+            Commented | Instructed => {},
         }
     }
-    if found {
-        Some(take out)
-    } else {
-        None
+    if nested {
+        found = None
     }
+    Some(Reply(error, text: take found))
+}
+
+/// The text part of `read`.
+pkg fn element_text(data: Bytes, tag: String) -> Option[String] {
+    let Reply(error: _, text: take text) = read(data, tag)
+    take text
 }
 
 /// Returns the decoded text of the first element matching local name `tag`,

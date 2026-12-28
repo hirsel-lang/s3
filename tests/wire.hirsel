@@ -656,6 +656,28 @@ fn refusals_are_never_successes(tasks: Tasks) -> Result[(), ()] waits {
         )
         assert(lines(seen) == ["GET /bucket/k"])
     }
+    // S3 can answer 200 and put the refusal in the body.
+    let refused = scripted(
+        tasks,
+        DAY_START,
+        [
+            code("200 OK", "AccessDenied"),
+            code("200 OK", "InternalError"),
+            Answer(0, reply("200 OK", "", "<R><UploadId>u</UploadId></R>")),
+        ],
+        scoped fn(mut client: s3.Client, clock: Clock) waits {
+            let Error(Fatal(Status(200, _))) = s3.erase(mut client, "k", 5000000000) else {
+                fail("a refused erase was reported as done")
+            }
+            let Ok(_) = s3.upload(mut client, "k", Overwrite, 5000000000) else {
+                fail("a failed create was not repeated")
+            }
+        },
+    )
+    assert(
+        lines(refused)
+            == ["DELETE /bucket/k", "POST /bucket/k?uploads=", "POST /bucket/k?uploads="],
+    )
     let away = "Location: http://elsewhere.test/k\r\n"
     let moved = reply(
         "301 Moved Permanently",

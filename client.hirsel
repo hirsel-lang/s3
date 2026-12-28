@@ -808,17 +808,18 @@ fn empty_key() -> Key noalloc {
     Key(octets: [0; 1024], len: 0)
 }
 
-fn listing_key(decoded: String, prefix: String) -> Result[Key, Error] noalloc {
-    if !string.starts_with(decoded, prefix) || string.byte_len(decoded) > 1024 {
+/// Adds an entry for a listed key, its size and tag still to come.
+fn push_listed(mut entries: List[Entry], decoded: String, prefix: String) -> Result[(), Error] {
+    let size = string.byte_len(decoded)
+    if !string.starts_with(decoded, prefix) || size > 1024 {
         return Error(Fatal(Malformed))
     }
-    let offset = string.byte_len(prefix)
-    let mut name = empty_key()
-    name.len = string.byte_len(decoded) - offset
-    for i in 0u64 .. name.len {
-        name.octets[i] = string.as_bytes(decoded)[offset + i]
-    }
-    Ok(name)
+    let at = list.len(entries)
+    list.push(mut entries, Entry(key: empty_key(), size: 0, etag: wire_request.empty_tag()))
+    let name = string.slice(decoded, string.byte_len(prefix), size)
+    entries[at].key.len = string.byte_len(name)
+    wire_request.fill(mut entries[at].key.octets, string.as_bytes(name))
+    Ok(())
 }
 
 fn receive_failure(e: std.http_client.Error) -> Exchange noalloc {
@@ -884,8 +885,6 @@ fn relay_collect(
 
 const LISTING_TEXT_CAP: u64 = 32768
 
-const LISTING_SLICE_BYTES: u64 = 4096
-
 const ERROR_DRAIN_LIMIT: u64 = 32768
 
 fn listing_limits() -> xml.Limits noalloc {
@@ -922,6 +921,70 @@ type ListingSection: key =
     | SectionCommonPrefix
     | SectionUpload
     | SectionError
+
+type ListingName: key =
+    NameUnseen
+    | NameOther
+    | NameError
+    | NameCode
+    | NameServerTime
+    | NameTruncated
+    | NameCommonPrefixes
+    | NamePrefix
+    | NameContents
+    | NameKey
+    | NameSize
+    | NameETag
+    | NameContinuationToken
+    | NameUpload
+    | NameUploadId
+    | NameInitiated
+    | NameKeyMarker
+    | NameUploadIdMarker
+    | NameListing
+    | NameUploadListing
+
+const LISTING_NAMES: u64 = 64
+
+fn listing_name(local: String) -> ListingName noalloc {
+    match local {
+        "Error" => NameError,
+        "Code" => NameCode,
+        "ServerTime" => NameServerTime,
+        "IsTruncated" => NameTruncated,
+        "CommonPrefixes" => NameCommonPrefixes,
+        "Prefix" => NamePrefix,
+        "Contents" => NameContents,
+        "Key" => NameKey,
+        "Size" => NameSize,
+        "ETag" => NameETag,
+        "NextContinuationToken" => NameContinuationToken,
+        "Upload" => NameUpload,
+        "UploadId" => NameUploadId,
+        "Initiated" => NameInitiated,
+        "NextKeyMarker" => NameKeyMarker,
+        "NextUploadIdMarker" => NameUploadIdMarker,
+        "ListBucketResult" => NameListing,
+        "ListMultipartUploadsResult" => NameUploadListing,
+        _ => NameOther,
+    }
+}
+
+/// What the opened element's name means, looked up once for each name number.
+fn opened_name(mut state: ListingState, parser: xml.Stream) -> ListingName {
+    let id = xml.name_id(parser)
+    if id < list.len(state.names) && state.names[id] != NameUnseen {
+        return state.names[id]
+    }
+    let name = listing_name(xml.token_name(parser).local)
+    if id < LISTING_NAMES {
+        while list.len(state.names) <= id {
+            list.push(mut state.names, NameUnseen)
+        }
+        state.names[id] = name
+    }
+    name
+}
 
 type ListingCapture: key =
     CaptureNone
@@ -974,8 +1037,9 @@ type ListingState {
     error_closed: bool,
     error_code: Option[String],
     error_server_time: Option[String],
+    names: List[ListingName],
     text: String,
-    entry_key: Option[Key],
+    has_key: bool,
     entry_size: Option[u64],
     entry_etag: Option[ETag],
     common_prefix: Option[String],
@@ -1000,8 +1064,9 @@ fn listing_state(multipart: bool, delimited: bool, prefix: String, limit: u32) -
         error_closed: false,
         error_code: None,
         error_server_time: None,
+        names: list.new(),
         text: string.new(),
-        entry_key: None,
+        has_key: false,
         entry_size: None,
         entry_etag: None,
         common_prefix: None,
@@ -1027,10 +1092,10 @@ fn begin_capture(mut state: ListingState, field: ListingCapture, depth: u64) {
     string.clear(mut state.text)
 }
 
-fn finish_capture(mut state: ListingState) -> Result[(), Error] {
+fn finish_capture(mut state: ListingState, mut entries: List[Entry]) -> Result[(), Error] {
     let field = state.capture
     state.capture = CaptureNone
-    let outcome = match field {
+    match field {
         CaptureTruncated => match state.text {
             "true" => {
                 state.page.truncated = Some(true)
@@ -1063,7 +1128,8 @@ fn finish_capture(mut state: ListingState) -> Result[(), Error] {
             Ok(())
         },
         CaptureEntryKey => {
-            state.entry_key = Some(listing_key(state.text, state.prefix)?)
+            push_listed(mut entries, state.text, state.prefix)?
+            state.has_key = true
             Ok(())
         },
         CaptureEntrySize => {
@@ -1109,19 +1175,19 @@ fn finish_capture(mut state: ListingState) -> Result[(), Error] {
         },
         CaptureNone => Ok(()),
     }
-    string.clear(mut state.text)
-    take outcome
 }
 
-fn apply_listing_event(
+fn apply_listing_token(
     mut state: ListingState,
-    event: xml.Event,
+    parser: xml.Stream,
+    token: xml.Token,
     mut entries: List[Entry],
 ) -> Result[(), Error] {
-    match event {
-        Comment(_) | ProcessingInstruction(_) => Ok(()),
-        Text(chunk) => {
+    match token {
+        Commented | Instructed => Ok(()),
+        Characters => {
             if state.capture != CaptureNone {
+                let chunk = xml.token_text(parser)
                 if string.byte_len(state.text) + string.byte_len(chunk) > LISTING_TEXT_CAP {
                     return Error(TooLarge)
                 }
@@ -1129,28 +1195,28 @@ fn apply_listing_event(
             }
             Ok(())
         },
-        Start(el) => {
+        Opened => {
             if state.capture != CaptureNone {
                 return Error(Fatal(Malformed))
             }
             state.depth += 1
-            let local = el.name.local
+            let name = opened_name(mut state, parser)
             if state.depth == 1 {
                 if state.saw_root || state.root_closed {
                     return Error(Fatal(Malformed))
                 }
-                if local == "Error" {
+                if name == NameError {
                     state.saw_root = true
                     state.section = SectionError
                     state.error_depth = 1
                     return Ok(())
                 }
                 let expected = if state.multipart {
-                    "ListMultipartUploadsResult"
+                    NameUploadListing
                 } else {
-                    "ListBucketResult"
+                    NameListing
                 }
-                if local != expected {
+                if name != expected {
                     return Error(Fatal(Malformed))
                 }
                 state.saw_root = true
@@ -1158,9 +1224,9 @@ fn apply_listing_event(
             }
             if state.section == SectionError {
                 if state.depth == state.error_depth + 1 {
-                    if local == "Code" && state.error_code == None {
+                    if name == NameCode && state.error_code == None {
                         begin_capture(mut state, CaptureErrorCode, state.depth)
-                    } else if local == "ServerTime" && state.error_server_time == None {
+                    } else if name == NameServerTime && state.error_server_time == None {
                         begin_capture(mut state, CaptureErrorServerTime, state.depth)
                     }
                 }
@@ -1170,14 +1236,14 @@ fn apply_listing_event(
                 return Ok(())
             }
             if state.depth == 2 {
-                if local == "Error" {
+                if name == NameError {
                     state.section = SectionError
                     state.error_depth = 2
                     return Ok(())
                 }
-                if local == "IsTruncated" {
+                if name == NameTruncated {
                     begin_capture(mut state, CaptureTruncated, 2)
-                } else if local == "CommonPrefixes" && (state.multipart || state.delimited) {
+                } else if name == NameCommonPrefixes && (state.multipart || state.delimited) {
                     if state.page.count == state.page.limit {
                         return Error(TooLarge)
                     }
@@ -1185,7 +1251,7 @@ fn apply_listing_event(
                     state.section = SectionCommonPrefix
                     state.common_prefix = None
                 } else if state.multipart {
-                    if local == "Upload" {
+                    if name == NameUpload {
                         if state.page.count == state.page.limit {
                             return Error(TooLarge)
                         }
@@ -1194,22 +1260,22 @@ fn apply_listing_event(
                         state.upload_key = None
                         state.upload_id = None
                         state.upload_initiated = None
-                    } else if local == "NextKeyMarker" {
+                    } else if name == NameKeyMarker {
                         begin_capture(mut state, CaptureKeyMarker, 2)
-                    } else if local == "NextUploadIdMarker" {
+                    } else if name == NameUploadIdMarker {
                         begin_capture(mut state, CaptureUploadIdMarker, 2)
                     }
                 } else {
-                    if local == "Contents" {
+                    if name == NameContents {
                         if state.page.count == state.page.limit {
                             return Error(TooLarge)
                         }
                         state.page.count += 1
                         state.section = SectionContents
-                        state.entry_key = None
+                        state.has_key = false
                         state.entry_size = None
                         state.entry_etag = None
-                    } else if state.delimited && local == "NextContinuationToken" {
+                    } else if state.delimited && name == NameContinuationToken {
                         begin_capture(mut state, CaptureContinuationToken, 2)
                     }
                 }
@@ -1218,25 +1284,25 @@ fn apply_listing_event(
             if state.depth == 3 {
                 match state.section {
                     SectionContents => {
-                        if local == "Key" && state.entry_key == None {
+                        if name == NameKey && !state.has_key {
                             begin_capture(mut state, CaptureEntryKey, 3)
-                        } else if local == "Size" && state.entry_size == None {
+                        } else if name == NameSize && state.entry_size == None {
                             begin_capture(mut state, CaptureEntrySize, 3)
-                        } else if local == "ETag" && state.entry_etag == None {
+                        } else if name == NameETag && state.entry_etag == None {
                             begin_capture(mut state, CaptureEntryETag, 3)
                         }
                     },
                     SectionCommonPrefix => {
-                        if local == "Prefix" && state.common_prefix == None {
+                        if name == NamePrefix && state.common_prefix == None {
                             begin_capture(mut state, CapturePrefix, 3)
                         }
                     },
                     SectionUpload => {
-                        if local == "Key" && state.upload_key == None {
+                        if name == NameKey && state.upload_key == None {
                             begin_capture(mut state, CaptureUploadKey, 3)
-                        } else if local == "UploadId" && state.upload_id == None {
+                        } else if name == NameUploadId && state.upload_id == None {
                             begin_capture(mut state, CaptureUploadId, 3)
-                        } else if local == "Initiated" && state.upload_initiated == None {
+                        } else if name == NameInitiated && state.upload_initiated == None {
                             begin_capture(mut state, CaptureUploadInitiated, 3)
                         }
                     },
@@ -1245,9 +1311,9 @@ fn apply_listing_event(
             }
             Ok(())
         },
-        End(_) => {
+        Closed => {
             if state.capture != CaptureNone && state.depth == state.capture_depth {
-                finish_capture(mut state)?
+                finish_capture(mut state, mut entries)?
             }
             if state.section == SectionError && state.depth == state.error_depth {
                 state.section = SectionNone
@@ -1255,7 +1321,7 @@ fn apply_listing_event(
             } else if state.depth == 2 {
                 match state.section {
                     SectionContents => {
-                        let Some(key) = replace(mut state.entry_key, None) else {
+                        if !state.has_key {
                             return Error(Fatal(Malformed))
                         }
                         let Some(size) = replace(mut state.entry_size, None) else {
@@ -1264,7 +1330,9 @@ fn apply_listing_event(
                         let Some(etag) = replace(mut state.entry_etag, None) else {
                             return Error(Fatal(Malformed))
                         }
-                        list.push(mut entries, Entry(key, size, etag))
+                        let listed = list.len(entries) - 1
+                        entries[listed].size = size
+                        entries[listed].etag = etag
                         state.section = SectionNone
                     },
                     SectionCommonPrefix => {
@@ -1303,29 +1371,44 @@ fn apply_listing_event(
     }
 }
 
+fn read_listing(
+    mut parser: xml.Stream,
+    mut state: ListingState,
+    mut entries: List[Entry],
+) -> Result[(), Error] {
+    loop {
+        match xml.step(mut parser) {
+            Ok(Some(token)) => apply_listing_token(mut state, parser, token, mut entries)?,
+            Ok(None) => return Ok(()),
+            Error(e) => return Error(listing_xml_error(e)),
+        }
+        if state.error_closed {
+            return Ok(())
+        }
+    }
+}
+
 fn feed_listing(
     mut parser: xml.Stream,
     mut state: ListingState,
     chunk: Bytes,
     mut entries: List[Entry],
 ) -> Result[(), Error] {
-    let mut offset = 0u64
-    let total = list.len(chunk)
-    while offset < total {
-        let stop = order.min(offset + LISTING_SLICE_BYTES, total)
-        let events = match xml.feed(mut parser, list.slice(chunk, offset, stop)) {
-            Ok(take batch) => take batch,
-            Error(e) => return Error(listing_xml_error(e)),
-        }
-        for event in events {
-            apply_listing_event(mut state, event, mut entries)?
-            if state.error_closed {
-                return Ok(())
-            }
-        }
-        offset = stop
+    if let Error(e) = xml.give(mut parser, chunk) {
+        return Error(listing_xml_error(e))
     }
-    Ok(())
+    read_listing(mut parser, mut state, mut entries)
+}
+
+fn close_listing(
+    mut parser: xml.Stream,
+    mut state: ListingState,
+    mut entries: List[Entry],
+) -> Result[(), Error] {
+    if let Error(e) = xml.last(mut parser) {
+        return Error(listing_xml_error(e))
+    }
+    read_listing(mut parser, mut state, mut entries)
 }
 
 fn finish_listing_state(
@@ -1408,22 +1491,10 @@ pkg fn parse_listing_chunks(
         }
     }
     if !state.error_closed {
-        match xml.finish(mut parser) {
-            Ok(events) => {
-                for event in events {
-                    if let Error(take e) = apply_listing_event(mut state, event, mut entries) {
-                        if !state.error_closed {
-                            return Invalid(take e)
-                        }
-                        break
-                    }
-                }
-            },
-            Error(e) => {
-                if !state.error_closed {
-                    return Invalid(listing_xml_error(e))
-                }
-            },
+        if let Error(take e) = close_listing(mut parser, mut state, mut entries) {
+            if !state.error_closed {
+                return Invalid(take e)
+            }
         }
     }
     finish_listing_state(op, original, take state, entries)
@@ -1464,22 +1535,10 @@ fn listing(
         }
     }
     if !state.error_closed {
-        match xml.finish(mut parser) {
-            Ok(events) => {
-                for event in events {
-                    if let Error(take e) = apply_listing_event(mut state, event, mut entries) {
-                        if !state.error_closed {
-                            return Invalid(take e)
-                        }
-                        break
-                    }
-                }
-            },
-            Error(e) => {
-                if !state.error_closed {
-                    return Invalid(listing_xml_error(e))
-                }
-            },
+        if let Error(take e) = close_listing(mut parser, mut state, mut entries) {
+            if !state.error_closed {
+                return Invalid(take e)
+            }
         }
     }
     finish_listing_state(op, original, take state, entries)
@@ -1738,7 +1797,18 @@ fn receive_control(
         && bucket_answer(status, buffer) {
         return Received(BucketDocument(status, clone(buffer)))
     }
-    if status < 200 || status >= 300 || xml_reply.has_element(buffer, b"Error") {
+    if status < 200 || status >= 300 {
+        return interpret_error(op, status, buffer)
+    }
+    let wanted = if op == S3Upload {
+        "UploadId"
+    } else if op == S3Complete || op == S3CompleteConditional {
+        "ETag"
+    } else {
+        ""
+    }
+    let xml_reply.Reply(error, text: take reply_text) = xml_reply.read(buffer, wanted)
+    if error {
         return interpret_error(op, status, buffer)
     }
     if op == S3GetBucketLocation {
@@ -1751,7 +1821,7 @@ fn receive_control(
         }
     }
     if op == S3Upload {
-        let Some(take value) = xml_reply.element_text(buffer, "UploadId") else {
+        let Some(take value) = reply_text else {
             return Invalid(Fatal(Malformed))
         }
         return if value == "" {
@@ -1781,7 +1851,7 @@ fn receive_control(
         return bad_success(op)
     }
     if op == S3Complete || op == S3CompleteConditional {
-        let Some(tag) = xml_reply.element_text(buffer, "ETag") else {
+        let Some(tag) = reply_text else {
             return bad_success(op)
         }
         info.etag = match wire_request.etag(string.as_bytes(tag)) {
