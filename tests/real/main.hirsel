@@ -14,40 +14,7 @@ type Run {
 }
 
 fn describe(mut out: String, e: s3.Error) {
-    match e {
-        Fatal(r) => {
-            string.push(mut out, "fatal ")
-            reason(mut out, r)
-        },
-        Retriable(r) => {
-            string.push(mut out, "retriable ")
-            reason(mut out, r)
-        },
-        Uncertain(r) => {
-            string.push(mut out, "uncertain ")
-            reason(mut out, r)
-        },
-        TooLarge => string.push(mut out, "toolarge"),
-        NotFound => string.push(mut out, "notfound"),
-        Precondition => string.push(mut out, "precondition"),
-    }
-}
-
-fn reason(mut out: String, r: s3.Reason) {
-    match r {
-        Status(code, _) => {
-            string.push(mut out, "status-")
-            string.push(mut out, "\(code)")
-        },
-        Net(_) => string.push(mut out, "net"),
-        Http(_) => string.push(mut out, "http"),
-        CredentialRefresh(_) => string.push(mut out, "credential"),
-        Source(_) => string.push(mut out, "source"),
-        Malformed => string.push(mut out, "malformed"),
-        Deadline => string.push(mut out, "deadline"),
-        Cancelled => string.push(mut out, "cancelled"),
-        Lanes => string.push(mut out, "lanes"),
-    }
+    string.push(mut out, s3.error_text(e))
 }
 
 fn push_etag(mut out: String, tag: s3.ETag) {
@@ -219,11 +186,90 @@ fn resume_case(mut r: Run) waits {
     line(mut r, "resume-attempts", outcome)
 }
 
+fn stale_tag(tag: s3.ETag) -> s3.ETag {
+    let mut stale = tag
+    stale.octets[1] = if stale.octets[1] == b'0' {
+        b'1'
+    } else {
+        b'0'
+    }
+    stale
+}
+
+fn resume_range(mut r: Run) waits {
+    let deadline = until(r)
+    let opened = s3.open(s3.opener(r.client), "obj/resume", Whole, Latest, deadline)
+    let Ok(Ready(part, take stream)) = take opened else {
+        fail("could not open resume body")
+    }
+    let mut conn = box.unbox(take stream)
+    let mut prefix = spare(262144)
+    let offset = result.unwrap(std.http_client.read(mut conn, mut prefix))
+    std.http_client.close(take conn)
+    assert(offset > 0 && offset < part.size)
+    line(mut r, "offset", "\(offset)")
+    let stale = s3.GetRange(
+        key: "obj/resume",
+        lo: offset,
+        hi: part.size,
+        revision: IfMatch(stale_tag(part.etag), part.size),
+        buffer: spare(part.size - offset),
+        deadline,
+    )
+    let (rejected, _) = s3.fetch_range(mut r.client, take stale)
+    meta_line(mut r, "stale-resume", rejected)
+    list.reserve(mut prefix, part.size - offset)
+    let request = s3.GetRange(
+        key: "obj/resume",
+        lo: offset,
+        hi: part.size,
+        revision: IfMatch(part.etag, part.size),
+        buffer: take prefix,
+        deadline,
+    )
+    let (result, body) = s3.fetch_range(mut r.client, take request)
+    meta_line(mut r, "get-resume", result)
+    output(r, "resume.got", body)
+}
+
+fn settings(mut r: Run) waits {
+    let version = s3.inspect_versioning(mut r.client, until(r))
+    let state = match version {
+        Enabled => string.from("Enabled"),
+        Suspended => string.from("Suspended"),
+        Off => string.from("Off"),
+        Denied => string.from("Denied"),
+        Unknown(e) => s3.error_text(e),
+    }
+    line(mut r, "versioning", state)
+    let bucket = s3.bucket_config(r.client)
+    let policy = s3.inspect_retention(mut r.client, bucket.prefix, until(r))
+    match policy {
+        Denied => line(mut r, "lifecycle", "Denied"),
+        Unknown(e) => line(mut r, "lifecycle", s3.error_text(e)),
+        Answered(found) => {
+            let mut answer = string.from("days")
+            for rule in found.rules {
+                for action in rule.actions {
+                    if let ExpireCurrent(Days(n)) = action {
+                        string.push(mut answer, " \(n)")
+                    }
+                }
+            }
+            line(mut r, "lifecycle", answer)
+        },
+    }
+}
+
 fn list_case(mut r: Run) waits {
+    let monitor = s3.request_monitor(r.client)
+    let mut pages = 0u64
     let mut entries: List[s3.Entry] = list.new()
     let mut text = string.new()
     let mut after = string.new()
     loop {
+        pages += 1
+        assert(pages <= 16)
         list.clear(mut entries)
         let page = match s3.list(mut r.client, mut entries, "obj/", after, 2, until(r)) {
             Ok(p) => p,
@@ -249,6 +295,10 @@ fn list_case(mut r: Run) waits {
         s3.push_key(mut after, page.after)
     }
     output(r, "list.got", string.as_bytes(text))
+    let counts = s3.request_counts(monitor, ObjectRequest(S3ListObjects))
+    line(mut r, "pages", "\(pages)")
+    line(mut r, "responses", "\(counts.responses)")
+    line(mut r, "reused", "\(counts.reused_responses)")
     line(mut r, "list", "ok")
 }
 
@@ -281,21 +331,21 @@ fn conditional_case(mut r: Run) waits {
     let (again, _) = s3.store_no_clobber(mut r.client, "obj/cond", clone(b), until(r))
     created_line(mut r, "noclobber-existing", again)
     let (second, _) = s3.store_if(mut r.client, "obj/cond", Absent, clone(b), until(r))
-    let _ = conditional_line(mut r, "if-absent-existing", second)
-    let mut stale = tag
-    stale.octets[1] = if stale.octets[1] == b'0' {
-        b'1'
-    } else {
-        b'0'
+    let mut current = tag
+    if let Some(new_tag) = conditional_line(mut r, "if-absent-existing", second) {
+        current = new_tag
     }
+    let stale = stale_tag(tag)
     let (third, _) = s3.store_if(mut r.client, "obj/cond", Match(stale), take b, until(r))
-    let _ = conditional_line(mut r, "if-match-stale", third)
-    let (fourth, _) = s3.store_if(mut r.client, "obj/cond", Match(tag), take c, until(r))
+    if let Some(new_tag) = conditional_line(mut r, "if-match-stale", third) {
+        current = new_tag
+    }
+    let (fourth, _) = s3.store_if(mut r.client, "obj/cond", Match(current), take c, until(r))
     let _ = conditional_line(mut r, "if-match-current", fourth)
 }
 
 fn fault_case(mut r: Run, name: String) waits {
-    if name == "redirect" || name == "throttle" {
+    if name == "redirect" || name == "throttle-429" || name == "throttle-503" {
         let mut key = string.from("fault/")
         string.push(mut key, name)
         let body = input(r, "fault.bin")
@@ -323,15 +373,20 @@ fn number(a: Args, i: u64) -> u64 {
     }
 }
 
-/// Arguments: case, endpoint, region, bucket, access key id, lanes, then the
-/// case's own. The secret key is the `root` grant and the CA bundle is
-/// `ca.pem` in the input directory.
+fn required(e: Env, key: String) -> String {
+    let Ok(Some(value)) = env.get(e, key) else {
+        fail("missing test configuration")
+    }
+    string.from(value)
+}
+
 pub fn main(
     n: Net,
     c: Clock,
     tasks: Tasks,
     random: Random,
     root: Secret[Bytes],
+    e: Env,
     a: Args,
     inputs: Dir,
     outputs: Dir,
@@ -339,13 +394,17 @@ pub fn main(
 ) -> Result[(), Exit] waits {
     let case_name = arg(a, 0)
     let config = s3.Bucket(
-        endpoint: arg(a, 1),
-        aws_region: arg(a, 2),
-        bucket: arg(a, 3),
-        prefix: string.new(),
-        style: Path,
+        endpoint: required(e, "S3_TEST_ENDPOINT"),
+        aws_region: required(e, "S3_TEST_REGION"),
+        bucket: required(e, "S3_TEST_BUCKET"),
+        prefix: arg(a, 3),
+        style: if arg(a, 2) == "virtual" {
+            Virtual
+        } else {
+            Path
+        },
     )
-    let trust: s3.Trust = if string.starts_with(config.endpoint, "http://") {
+    let trust: s3.Trust = if config.prefix != "" || string.starts_with(config.endpoint, "http://") {
         System
     } else {
         let mut roots: Bytes = list.new()
@@ -354,8 +413,12 @@ pub fn main(
         }
         Roots(take roots)
     }
-    let credentials = cred.from_secret(arg(a, 4), secret.share(root), string.new())
-    let lanes = s3.LaneConfig(requested_lanes: number(a, 5), lane_bytes: 4194304)
+    let credentials = cred.from_secret(
+        required(e, "S3_TEST_ACCESS_KEY"),
+        secret.share(root),
+        string.new(),
+    )
+    let lanes = s3.LaneConfig(requested_lanes: number(a, 1), lane_bytes: 4194304)
     let deadline = clock.deadline_after_ms(host.mono_ns(c), 60000)
     let client = match s3.start(
         n,
@@ -381,14 +444,27 @@ pub fn main(
     let mut r = Run(client: take client, inputs, outputs, report: string.new(), clock: c)
     if case_name == "upload" {
         upload_case(mut r)
+    } else if case_name == "escaped" {
+        for i in 4u64 .. args.len(a) {
+            let body = input(r, "fault.bin")
+            let (stored, _) = s3.store(mut r.client, arg(a, i), take body, until(r))
+            meta_line(mut r, "escaped-\(i)", stored)
+        }
+    } else if case_name == "settings" {
+        settings(mut r)
+    } else if case_name == "wrong-secret" {
+        let (got, _) = s3.fetch(mut r.client, "obj/small", spare(FILE_MAX), until(r))
+        meta_line(mut r, "wrong-secret", got)
+    } else if case_name == "resume-range" {
+        resume_range(mut r)
     } else if case_name == "read" {
-        read_case(mut r, number(a, 6), number(a, 7))
+        read_case(mut r, number(a, 4), number(a, 5))
     } else if case_name == "resume" {
         resume_case(mut r)
     } else if case_name == "list" {
         list_case(mut r)
     } else if case_name == "erase" {
-        for key in ["obj/small", "obj/resume", "obj/multi"] {
+        for key in ["obj/small", "obj/resume", "obj/multi", "obj/absent"] {
             let removed = s3.erase(mut r.client, key, until(r))
             unit_line(mut r, key, removed)
         }
@@ -397,7 +473,7 @@ pub fn main(
     } else if case_name == "conditional" {
         conditional_case(mut r)
     } else if case_name == "fault" {
-        fault_case(mut r, arg(a, 6))
+        fault_case(mut r, arg(a, 4))
     } else {
         return Error(Exit(status: 2))
     }

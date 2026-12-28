@@ -2397,6 +2397,104 @@ fn credential_refresh_distinguishes_local_and_remote_failures(
 }
 
 @test
+fn status_text_preserves_only_the_service_code_from_wire_errors(
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    laws_support.on_network(
+        tasks,
+        scoped fn(n: Net, c: Clock, net_tasks: Tasks) -> bool waits {
+            let (listener, addr) = result.unwrap(host.listen(n, net.localhost(0), 8))
+            let cases = [
+                ("SignatureDoesNotMatch", "Fatal(Status(403, SignatureDoesNotMatch))"),
+                ("AccessDenied", "Fatal(Status(403, AccessDenied))"),
+                ("Error123", "Fatal(Status(403, Error123))"),
+                ("Not A Code", "Fatal(Status(403))"),
+                ("", "Fatal(Status(403))"),
+            ]
+            let mut replies: List[(String, String)] = list.new()
+            for (code, _) in cases {
+                let body = "<Error><Code>\(code)</Code><Message>private detail</Message></Error>"
+                list.push(mut replies, ("HTTP/1.1 403 Forbidden\r\n", take body))
+            }
+            let server = task.spawn(
+                net_tasks,
+                bytes 262144,
+                (take listener, c, take replies),
+                canned_server,
+            )
+            let mut client = canned_client(n, c, net_tasks, addr, "us-east-1", "")
+            let deadline = s3.deadline_after_ms(client, 5000)
+            for (_, expected) in cases {
+                let (
+                    Error(e),
+                    _,
+                ) = s3.fetch(mut client, "key", list.with_capacity(8), deadline) else {
+                    return false
+                }
+                assert(s3.error_text(e) == expected)
+            }
+            result.unwrap(task.join(take server))
+            true
+        },
+    )
+}
+
+@test
+fn throttle_retry_after_sets_a_floor_until_the_deadline(tasks: Tasks) -> Result[(), ()] waits {
+    laws_support.on_network(
+        tasks,
+        scoped fn(n: Net, c: Clock, net_tasks: Tasks) -> bool waits {
+            for (
+                status,
+                wait,
+                floor,
+                ceiling,
+            ) in [
+                (503u16, "Thu, 01 Jan 1970 00:00:04 GMT", 4000000000u64, 5000000000u64),
+                (429u16, "2", 2000000000u64, 3000000000u64),
+                (429u16, "bad", 100000000u64, 300000000u64),
+                (503u16, "0", 100000000u64, 300000000u64),
+                (503u16, "60", 5000000000u64, 5000000001u64),
+            ] {
+                let (listener, addr) = result.unwrap(host.listen(n, net.localhost(0), 8))
+                let mut replies: List[(String, String)] = list.new()
+                let fields = "HTTP/1.1 \(status) Busy\r\nRetry-After: \(wait)\r\nContent-Length: 0\r\n"
+                list.push(mut replies, (take fields, string.new()))
+                let expires = wait == "60"
+                if !expires {
+                    list.push(mut replies, ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n", "ok"))
+                }
+                let server = task.spawn(
+                    net_tasks,
+                    bytes 262144,
+                    (take listener, c, take replies),
+                    canned_server,
+                )
+                let mut client = canned_client(n, c, net_tasks, addr, "us-east-1", "")
+                let start = host.mono_ns(c)
+                let (
+                    response,
+                    data,
+                ) = s3.fetch(mut client, "key", list.with_capacity(2), start + 5000000000)
+                let elapsed = host.mono_ns(c) - start
+                result.unwrap(task.join(take server))
+                if expires {
+                    let Error(Retriable(Deadline)) = response else {
+                        return false
+                    }
+                } else if result.is_err(response) || data != b"ok" {
+                    return false
+                }
+                if elapsed < floor || elapsed >= ceiling {
+                    return false
+                }
+            }
+            true
+        },
+    )
+}
+
+@test
 fn object_response_lengths(tasks: Tasks) -> Result[(), ()] waits {
     laws_support.on_network(
         tasks,
@@ -4102,6 +4200,8 @@ fn run_s3_black_hole_case(tasks: Tasks, use_no_clobber: bool, abort_early: bool)
     assert(result.unwrap(take w0).size == 4 && d0 == b"ok0a")
     let (r0, d0b) = s3.fetch(mut client, "reuse0", list.with_capacity(8), end)
     assert(result.unwrap(take r0).size == 4 && d0b == b"ok0b")
+    let reads = s3.request_counts(monitor, ObjectRequest(S3Fetch))
+    assert(reads.responses == 2 && reads.reused_responses == 1)
     let (
         take listener_after_0,
         take old_rx0,
@@ -4497,11 +4597,13 @@ fn run_s3_reverse_black_hole_case(tasks: Tasks) waits {
     result.unwrap(task.join(take rev_peer))
     let put_counts = s3.request_counts(monitor, ObjectRequest(S3PutIf))
     assert(put_counts.jobs == 1 && put_counts.attempts == 1 && put_counts.retries == 0)
+    assert(put_counts.reused_responses == 0)
     assert(bh_no_pending(mut listener, c))
     // Stalled connection was evicted; subsequent GET succeeds on a fresh connection.
     let fresh = task.spawn(tasks, bytes 65536, (take listener, c, end), bh_replacement_peer)
     let (after_res, after_bytes) = s3.fetch(mut client, "after", list.with_capacity(8), end)
     assert(result.unwrap(take after_res).size == 5 && after_bytes == b"after")
+    assert(s3.request_counts(monitor, ObjectRequest(S3Fetch)).reused_responses == 0)
     let mut listener = result.unwrap(task.join(take fresh))
     assert(bh_no_pending(mut listener, c))
     let _ = take listener

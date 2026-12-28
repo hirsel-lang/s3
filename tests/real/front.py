@@ -15,6 +15,7 @@ import argparse
 import asyncio
 import json
 import ssl
+import time
 import urllib.request
 
 CUT_BYTES = 40
@@ -36,8 +37,9 @@ def reply(action, path):
     if action == "redirect":
         status, body = "307 Temporary Redirect", REDIRECT_XML
         extra = f"Location: https://elsewhere.interop.localhost{path}\r\n"
-    elif action == "throttle":
-        status, body, extra = "503 Slow Down", SLOW_DOWN_XML, "Retry-After: 0\r\n"
+    elif action in ("throttle-429", "throttle-503"):
+        status = "429 Too Many Requests" if action == "throttle-429" else "503 Slow Down"
+        body, extra = SLOW_DOWN_XML, "Retry-After: 1\r\n"
     else:
         raise ValueError(action)
     data = body.encode()
@@ -119,6 +121,7 @@ class Front:
                 action, path = self.fault(method, target)
                 self.record({
                     "event": "request", "conn": number, "sni": sni, "method": method,
+                    "at": time.monotonic(),
                     "target": target, "range": fields.get("range"),
                     "if-match": fields.get("if-match"),
                     "if-none-match": fields.get("if-none-match"),

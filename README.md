@@ -74,6 +74,8 @@ hirsel test . --all --filter revision_range --grant Tasks --frozen --package-sto
 
 The repository includes the locked `aws_sigv4` 1.0.6 root in `vendor`. The laws run against the simulated S3 service on a simulated network. They need no host network access.
 
+[Real-endpoint tests](tests/real/README.md) run against Garage and SeaweedFS in CI and against Scaleway Object Storage by hand.
+
 ## Specification
 
 [SPEC.md](SPEC.md) specifies every public operation, the retry table and the simulator.

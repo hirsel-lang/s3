@@ -36,12 +36,14 @@ pub type RequestCounts: shareable + send {
     retries: u64,
     starts: u64,
     responses: u64,
+    reused_responses: u64,
     successes: u64
 }
 
 pub type AttemptObservation {
     started: bool,
-    answered: bool
+    answered: bool,
+    reused: bool
 }
 
 pub const EMPTY_REQUEST_COUNTS: RequestCounts = RequestCounts(
@@ -50,6 +52,7 @@ pub const EMPTY_REQUEST_COUNTS: RequestCounts = RequestCounts(
     retries: 0,
     starts: 0,
     responses: 0,
+    reused_responses: 0,
     successes: 0,
 )
 
@@ -99,6 +102,9 @@ pub fn count_attempt(
     }
     if seen.answered {
         counts.responses = int.saturating_add(counts.responses, 1)
+        if seen.reused {
+            counts.reused_responses = int.saturating_add(counts.reused_responses, 1)
+        }
     }
     if successful {
         counts.successes = int.saturating_add(counts.successes, 1)
@@ -111,6 +117,7 @@ pub fn add_counts(mut total: RequestCounts, counts: RequestCounts) noalloc {
     total.retries = int.saturating_add(total.retries, counts.retries)
     total.starts = int.saturating_add(total.starts, counts.starts)
     total.responses = int.saturating_add(total.responses, counts.responses)
+    total.reused_responses = int.saturating_add(total.reused_responses, counts.reused_responses)
     total.successes = int.saturating_add(total.successes, counts.successes)
 }
 

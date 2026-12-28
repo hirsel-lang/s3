@@ -182,6 +182,8 @@ Jobs count operations handed to a lane, or credential checks. Attempts count
 each exchange, including failures before sending. Retries count additional
 attempts for the same job and kind. Starts count requests that may have sent
 bytes. Responses count accepted response heads, including error statuses.
+Of these, `reused_responses` counts heads received on connections that
+already carried a response, even if the previous operation was different.
 Successes count usable exchange results. For a streamed object, that means
 the head and handoff succeeded. The counters measure client activity and
 cannot establish what the provider received or billed.
@@ -252,7 +254,7 @@ the reply's S3 error code when that is 1 to 64 ASCII letters and digits, as
 | DNS, connect, TLS or a reset before any request byte committed | Retry. |
 | Request bytes committed, then reset, timeout or EOF before a response head | Retry reads and idempotent writes. Resolve conditional PUT and complete by HEAD. |
 | HTTP 499, 500, 502 or 504, or XML `InternalError` | Retry or resolve as above. |
-| HTTP 429, or HTTP 503 / XML `SlowDown` | Use throttle backoff for idempotent operations. Resolve conditional PUT and complete by HEAD. |
+| HTTP 429, or HTTP 503 / XML `SlowDown` | Use throttle backoff for idempotent operations. A single valid 429 or 503 `Retry-After` (seconds or HTTP date) sets the earliest retry time within the request deadline. Resolve conditional PUT and complete by HEAD. |
 | HTTP 400 `RequestTimeout` | Retry. |
 | HTTP 403 `RequestTimeTooSkewed` | Correct the signing time from the reply's `ServerTime` and retry once. Later requests on that lane keep the correction. |
 | HTTP 400 or 403 `ExpiredToken` | Refresh and validate new credentials, then retry once. If refresh fails, return the server status as `Fatal`. |

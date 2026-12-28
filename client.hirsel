@@ -1546,6 +1546,7 @@ type ReadProgress: send {
     initial: u64,
     size: Option[u64],
     tag: ETag,
+    retry_at: u64,
     // The bytes a relayed job has handed to its link server.
     relayed: u64
 }
@@ -2271,7 +2272,7 @@ fn validate_credentials(
     }
     let connection = connect_pool(n, server, c, pool, lease, index, deadline)
     let mut successful = false
-    let mut seen = wire_request.AttemptObservation(started: false, answered: false)
+    let mut seen = wire_request.AttemptObservation(started: false, answered: false, reused: false)
     if let Ok(take held) = take connection {
         let Held(connection: take stream, address, ..) = take held
         let mut conn = take stream
@@ -2611,7 +2612,7 @@ fn exchange(
     kind: RequestKind,
     retrying: bool,
 ) -> Exchange waits {
-    let mut seen = wire_request.AttemptObservation(started: false, answered: false)
+    let mut seen = wire_request.AttemptObservation(started: false, answered: false, reused: false)
     let result = exchange_once(mut lane, mut job, op, mut progress, crc, mut seen)
     let successful = match result {
         Received(_) => true,
@@ -2710,6 +2711,7 @@ fn exchange_once(
     let result = match take req {
         Error(take e) => Invalid(take e),
         Ok(take wire) => {
+            seen.reused = std.http_client.keeps_alive(h.connection)
             let response = transact(
                 mut h.connection,
                 wire,
@@ -2997,6 +2999,11 @@ fn transact(
     }
     seen.answered = true
     let status = std.http_client.status(std.http_client.head(c))
+    if status == 429 || status == 503 {
+        if let Some(at) = retry_after(std.http_client.head(c), clock) {
+            progress.retry_at = order.max(progress.retry_at, at)
+        }
+    }
     if op == S3Open && status >= 200 && status < 300 {
         return open_part(std.http_client.head(c), job.want, status, progress)
     }
@@ -3045,16 +3052,47 @@ fn transact(
     )
 }
 
-fn wait_retry(mut lane: Lane, attempt: u64, throttle: bool, deadline: u64) waits {
+fn retry_after(head: std.http_client.ResponseHead, c: Clock) -> Option[u64] noalloc {
+    let mut at: Option[u64] = None
+    for i in 0u64 .. std.http_client.field_count(head) {
+        let (name, value) = std.http_client.field_at(head, i)?
+        if std.http1.equal_ascii(name, b"retry-after") {
+            if at != None {
+                return None
+            }
+            let Ok(ms) = std.http_date.retry_after_ms(value, host.wall_ms(c)) else {
+                return None
+            }
+            at = Some(clock.deadline_after_ms(host.mono_ns(c), ms))
+        }
+    }
+    at
+}
+
+fn wait_retry(mut lane: Lane, attempt: u64, throttle: bool, retry_at: u64, deadline: u64) waits {
     let base = if throttle {
         THROTTLE_BACKOFF_NS
     } else {
         TRANSPORT_BACKOFF_NS
     }
-    retry_backoff(lane.clock, lane.random, mut lane.jitter, base << (attempt - 1), deadline)
+    retry_backoff(
+        lane.clock,
+        lane.random,
+        mut lane.jitter,
+        base << (attempt - 1),
+        retry_at,
+        deadline,
+    )
 }
 
-fn retry_backoff(clock: Clock, random: Random, mut entropy: Bytes, span: u64, deadline: u64) waits {
+fn retry_backoff(
+    clock: Clock,
+    random: Random,
+    mut entropy: Bytes,
+    span: u64,
+    retry_at: u64,
+    deadline: u64,
+) waits {
     list.clear(mut entropy)
     host.random(random, mut entropy)
     let mut sample = 0u64
@@ -3062,7 +3100,7 @@ fn retry_backoff(clock: Clock, random: Random, mut entropy: Bytes, span: u64, de
         sample = (sample << 8) | int.widen(b)
     }
     let wake = int.saturating_add(host.mono_ns(clock), span + sample % span)
-    host.sleep_until(clock, order.min(wake, deadline))
+    host.sleep_until(clock, order.min(order.max(wake, retry_at), deadline))
 }
 
 type Resolution: send = Committed(Value) | Reissue | Doubtful | Undecided
@@ -3165,6 +3203,7 @@ fn retry_job(
         initial: list.len(job.data),
         size: job.expected_size,
         tag: initial_tag,
+        retry_at: 0,
         relayed: 0,
     )
     // A completion's parts list carries no checksum, even when a link relays it.
@@ -3338,7 +3377,7 @@ fn retry_job(
             return Error(Retriable(take last))
         }
         if attempt < job.attempts_max && host.mono_ns(lane.clock) < job.deadline {
-            wait_retry(mut lane, attempt, throttle, job.deadline)
+            wait_retry(mut lane, attempt, throttle, progress.retry_at, job.deadline)
         }
     }
     if pending {
@@ -4390,6 +4429,7 @@ pub fn pause_retry(mut c: Client, attempt: u64, deadline_ns: u64) waits {
             c.requests.random,
             mut c.requests.entropy,
             span,
+            0,
             deadline_ns,
         )
     }
