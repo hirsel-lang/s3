@@ -11,16 +11,16 @@ pkg_v1.Lock(
         )),
         ("hirsel.ai/s3@2", LockRow(
             kind: Member(
-                version: "2.1.0",
+                version: "2.1.1",
                 dir: ".",
             ),
             edges: ["hirsel.ai/aws_sigv4@1", "hirsel.ai/xml@2", "std@1"],
         )),
         ("hirsel.ai/xml@2", LockRow(
             kind: Published(
-                version: "2.0.1",
-                root: "sha256:266f655caaca0df82dda81dbf7665305bc6d8ccbc84d6de1c05ea214fc9758ad",
-                source: Git(url: "https://github.com/hirsel-lang/formats", rev: "7f5c3de21046a33f6993d8d474950e30cd3370f9", dir: Some("packages/xml")),
+                version: "2.1.1",
+                root: "sha256:b85d254ac90d0006f582199ffe0653985f57506b32fa297323debbb162e37c79",
+                source: Git(url: "https://github.com/hirsel-lang/formats", rev: "0c36184ced1a129e480c9bcbcd808a95d2db63b3", dir: Some("packages/xml")),
             ),
             edges: [],
         )),

@@ -2,7 +2,7 @@ pkg_v1.Workspace(
     members: ["tests/real"],
     root_package: Some(Package(
         name: "hirsel.ai/s3",
-        version: "2.1.0",
+        version: "2.1.1",
         min_hirsel: "0.6.0",
         description: Some(
             "Amazon S3 client with AWS Signature Version 4, conditional writes, multipart uploads, ranged reads, an object route over HTTP, and a simulated S3 bucket for laws.",
@@ -50,10 +50,10 @@ pkg_v1.Workspace(
                 Published(
                     package: "hirsel.ai/xml",
                     major: 2,
-                    root: "sha256:266f655caaca0df82dda81dbf7665305bc6d8ccbc84d6de1c05ea214fc9758ad",
+                    root: "sha256:b85d254ac90d0006f582199ffe0653985f57506b32fa297323debbb162e37c79",
                     locator: Git(
                         url: "https://github.com/hirsel-lang/formats",
-                        rev: "7f5c3de21046a33f6993d8d474950e30cd3370f9",
+                        rev: "0c36184ced1a129e480c9bcbcd808a95d2db63b3",
                         dir: Some("packages/xml"),
                     ),
                     authority: [],
