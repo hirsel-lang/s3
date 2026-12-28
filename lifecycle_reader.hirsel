@@ -297,7 +297,10 @@ fn endpoint_class(server: s3.Endpoint, bucket: s3.Bucket) -> EndpointClass {
     if !under_aws_suffix(server.name) {
         return Other
     }
-    if server.authority != server.name {
+    let Ok(parsed) = std.uri.parse(bucket.endpoint) else {
+        return Refused
+    }
+    if server.base != "" || std.uri.port_number(bucket.endpoint, parsed) != None {
         return Refused
     }
     let mut at = 0u64
@@ -355,7 +358,8 @@ pkg fn bind(
             return Error(UnexpectedOwner)
         },
     }
-    let path = s3.request_path(bucket, "", true)
+    let mut path = string.from(server.base)
+    string.push(mut path, s3.request_path(bucket, "", true))
     let s3.Bucket(aws_region: take aws_region, bucket: take name, ..) = take bucket
     Ok(Reader(
         network: n,
@@ -442,12 +446,7 @@ fn request(r: Reader) -> Result[std.http_client.Request, UnknownReason] {
 }
 
 fn open(r: Reader, deadline: u64) -> Result[std.http_client.Connection, UnknownReason] waits {
-    let mut ips: List[Ip] = list.with_capacity(32)
-    match host.resolve(r.network, r.server.name, mut ips, At(r.clock, deadline)) {
-        Error(e) => return Error(ResolveFailure(e)),
-        Ok(0) => return Error(ResolveFailure(Reset)),
-        _ => (),
-    }
+    let ips = s3.resolve_ips(r.network, r.clock, r.server.name, deadline, 32) ?=> ResolveFailure
     let mut error: std.http_client.Error = Connect(Reset)
     for ip in ips {
         match s3.connect_to(r.network, r.server, Addr(ip, port: r.server.port), r.clock, deadline) {

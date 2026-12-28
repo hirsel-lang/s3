@@ -168,6 +168,7 @@ fn run_link(take job: Link) waits {
         .net
         .new(std.sim.net.Config(queue_bytes: 65536, fragment_bytes: 65536, latency_ns: 0))
     std.sim.net.resolve_as(mut model, "s3.test", [net.LOCALHOST_V4])
+    std.sim.net.resolve_as(mut model, "bucket.s3.test", [net.LOCALHOST_V4])
     let mut plan = std.sim.world.plan(3)
     let _ = std.sim.net.serve(tasks, network, model, mut plan, clock, take port)
 }
@@ -180,6 +181,28 @@ fn scripted(
     take acts: List[Act],
     law: scoped fn(mut s3.Client, Clock) waits,
 ) -> List[Seen] waits {
+    scripted_at(
+        tasks,
+        wall_ms,
+        take acts,
+        net.localhost(8080),
+        "http://s3.test:8080",
+        Path,
+        System,
+        law,
+    )
+}
+
+fn scripted_at(
+    tasks: Tasks,
+    wall_ms: u64,
+    take acts: List[Act],
+    address: Addr,
+    endpoint: String,
+    style: s3.Style,
+    take trust: s3.Trust,
+    law: scoped fn(mut s3.Client, Clock) waits,
+) -> List[Seen] waits {
     let (time, take hand) = provide.clock(0, wall_ms)
     let driver = task.spawn(tasks, bytes 65536, (take hand, wall_ms), run_clock)
     let (network, take port) = provide.net(bytes 65536)
@@ -189,7 +212,7 @@ fn scripted(
         Link(port: take port, network, clock: time, tasks),
         run_link,
     )
-    let (take listener, _) = result.unwrap(host.listen(network, net.localhost(8080), 8))
+    let (take listener, _) = result.unwrap(host.listen(network, address, 8))
     let peer = task.spawn(
         tasks,
         bytes 2097152,
@@ -203,15 +226,15 @@ fn scripted(
         network,
         tasks,
         s3.Bucket(
-            endpoint: "http://s3.test:8080",
+            endpoint: string.from(endpoint),
             aws_region: "us-east-1",
             bucket: "bucket",
             prefix: "",
-            style: Path,
+            style,
         ),
         cred.from_secret("AKIAIOSFODNN7EXAMPLE", take key, ""),
         None,
-        System,
+        take trust,
         time,
         provide.random(3),
         s3.LaneConfig(requested_lanes: 1, lane_bytes: 1048576),
@@ -306,6 +329,48 @@ fn signed_keys_and_bodies_arrive_unchanged(tasks: Tasks) -> Result[(), ()] waits
         // 0xe3069283 is the published CRC32C check value of "123456789".
         assert(value(seen[i], "x-amz-checksum-crc32c") == "4waSgw==")
         assert(value(seen[i], "x-amz-content-sha256") == "UNSIGNED-PAYLOAD")
+    }
+    // botocore S3SigV4Auth, 20130524T000000Z, us-east-1, UNSIGNED-PAYLOAD.
+    let sites: List[
+        (Addr, String, s3.Style, String, String, String),
+    ] = [
+        (
+            net.localhost_v6(9000),
+            "http://[::1]:9000/st%20ore/%25%2F//../",
+            Path,
+            "[::1]:9000",
+            "/st%20ore/%25%2F//../bucket/a%20%25%C3%A9",
+            "216cc51e6ba96e989de1778be7ba915aa23aa4300f9419b51acb6f776e1b4b2f",
+        ),
+        (
+            net.localhost(80),
+            "http://s3.test:80/st%20ore/%25%2F//..",
+            Virtual,
+            "bucket.s3.test",
+            "/st%20ore/%25%2F//../a%20%25%C3%A9",
+            "2f7b8e60210fe70cc66479e9137295e650d1aff3cbec5a34752227b0d5ff5f4c",
+        ),
+    ]
+    for (address, endpoint, style, authority, path, signature) in sites {
+        let captured = scripted_at(
+            tasks,
+            DAY_START,
+            [Answer(0, reply("200 OK", "ETag: \"e\"\r\n", "ok"))],
+            address,
+            endpoint,
+            style,
+            System,
+            scoped fn(mut client: s3.Client, clock: Clock) waits {
+                let (
+                    got,
+                    bytes_read,
+                ) = s3.fetch(mut client, "a %é", list.with_capacity(2), 5000000000)
+                assert(result.unwrap(take got).size == 2 && bytes_read == b"ok")
+            },
+        )
+        assert(lines(captured) == ["GET \(path)"])
+        assert(value(captured[0], "host") == authority)
+        assert(string.ends_with(value(captured[0], "authorization"), "Signature=\(signature)"))
     }
     Ok(())
 }
@@ -560,6 +625,37 @@ fn completion_lists_only_confirmed_parts(tasks: Tasks) -> Result[(), ()] waits {
 // another place that did nothing yet; a missing bucket holds nothing to delete.
 @test
 fn refusals_are_never_successes(tasks: Tasks) -> Result[(), ()] waits {
+    let wrong =
+        "x-hirsel-sim-proof: 0000000000000000000000000000000000000000000000000000000000000000\r\n"
+    for (require_proof, field) in [(false, ""), (true, ""), (true, wrong)] {
+        let policy: s3.Trust = if require_proof {
+            Simulator
+        } else {
+            System
+        }
+        let seen = scripted_at(
+            tasks,
+            DAY_START,
+            [Answer(0, reply("200 OK", "ETag: \"e\"\r\n\(field)", "ok"))],
+            net.localhost(8080),
+            "http://127.0.0.1:8080",
+            Path,
+            take policy,
+            scoped fn(mut client: s3.Client, clock: Clock) waits {
+                assert(s3.proven(client) == require_proof)
+                let (got, data) = s3.fetch(mut client, "k", list.with_capacity(2), 5000000000)
+                if require_proof {
+                    let Error(Fatal(Malformed)) = got else {
+                        fail("accepted a missing or incorrect simulator proof")
+                    }
+                    assert(data == b"")
+                } else {
+                    assert(result.unwrap(take got).size == 2 && data == b"ok")
+                }
+            },
+        )
+        assert(lines(seen) == ["GET /bucket/k"])
+    }
     let away = "Location: http://elsewhere.test/k\r\n"
     let moved = reply(
         "301 Moved Permanently",

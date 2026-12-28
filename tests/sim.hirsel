@@ -904,6 +904,7 @@ fn object_client(
         config,
         1000000000,
     ))
+    assert(s3.simulated(client) && !s3.proven(client))
     take client
 }
 
@@ -2304,7 +2305,7 @@ fn canned_client_with_expiry(
         take b,
         take credentials_set,
         None,
-        System,
+        Simulator,
         c,
         provide.random(7),
         s3.LaneConfig(requested_lanes: 1, lane_bytes: 1048576),
@@ -2684,6 +2685,7 @@ fn sim_bucket_location_us_east_1_and_non_default(tasks: Tasks) -> Result[(), ()]
                 string.from("us-east-1"),
                 string.from(""),
             )
+            assert(s3.proven(c1) && !s3.simulated(c1))
             let loc1 = s3.bucket_location(mut c1, host.mono_ns(c) + 5000000000)
             let _ = take c1
             let _ = task.cancel_join(take s1)

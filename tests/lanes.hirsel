@@ -25,6 +25,10 @@ fn shaped_bucket(shape: Shape) -> Bucket {
     let mut url = string.from(scheme)
     string.push(mut url, "://s3.test:8080")
     if shape.long {
+        string.push_char(mut url, '/')
+        for _ in 1u64 .. BASE_BYTES {
+            string.push_char(mut url, 'x')
+        }
         Bucket(
             endpoint: take url,
             aws_region: string.from(
@@ -281,6 +285,34 @@ fn incompatible_s3_peer(take port: Served[NetOp]) waits {
 
 @test
 fn s3_requires_public_web_receipt(tasks: Tasks, clock: Clock) -> Result[(), ()] waits {
+    let mut target = shaped_bucket(Shape(secure: true, long: false))
+    let Error(Fatal(Malformed)) = endpoint(target, Simulator) else {
+        fail("HTTPS accepted simulator trust")
+    }
+    for url in [
+        "http://127.0.0.1:9000",
+        "http://[::1]",
+        "http://user@host",
+        "http://host/?query",
+        "http://host/#fragment",
+    ] {
+        target.endpoint = string.from(url)
+        let Error(Fatal(Malformed)) = endpoint(target, System) else {
+            fail("accepted invalid virtual endpoint")
+        }
+    }
+    target.style = Path
+    target.endpoint = "https://[::1]:443/store"
+    let ip = result.unwrap(endpoint(target, System))
+    assert(ip.secure && ip.name == "::1" && ip.authority == "[::1]" && ip.port == 443)
+    target.endpoint = "http://store:9000"
+    let service = result.unwrap(endpoint(target, Simulator))
+    assert(service.authority == "store:9000")
+    let mut long = shaped_bucket(Shape(secure: false, long: true))
+    string.push_char(mut long.endpoint, 'x')
+    let Error(Fatal(Malformed)) = endpoint(long, System) else {
+        fail("accepted a base path past the reservation")
+    }
     let (n, take port) = provide.net(bytes 4096)
     let peer = task.spawn(tasks, bytes 65536, take port, incompatible_s3_peer)
     let spec = shaped_bucket(Shape(secure: true, long: false))

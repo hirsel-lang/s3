@@ -153,7 +153,7 @@ fn object_client(n: Net, c: Clock, tasks: Tasks, at: Addr) -> s3.Client waits {
         take bucket,
         take credentials_set,
         None,
-        System,
+        Simulator,
         c,
         provide.random(7),
         s3.LaneConfig(requested_lanes: 2, lane_bytes: 1048576),

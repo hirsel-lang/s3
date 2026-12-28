@@ -17,6 +17,7 @@ Byte ranges are HTTP, not S3. The range type `Want` and its rules live in `std.h
 `requested_lanes: 0` picks the default of eight lanes.
 
 ```hirsel
+let trust: s3.Trust = System
 let config = s3.LaneConfig(requested_lanes: 0, lane_bytes: 1048576)
 let mut client = s3.start(net, tasks, take bucket, take credentials, None, take trust, clock,
     random, config, deadline)?
@@ -24,8 +25,26 @@ let (meta, body) = s3.fetch(mut client, "reports/2026.csv", take into,
     s3.deadline_after_ms(client, 2000))
 ```
 
-Open the client with a Net grant that covers the endpoint's DNS name, connect addresses and TLS name.
-The access key secret stays in a `Secret[Bytes]` with the `kdf` use.
+Use an HTTP or HTTPS endpoint with a host and an optional port and base path.
+With `Path`, `https://store/storage/` sends and signs `/storage/<bucket>/<key>`.
+With `Virtual`, it sends `/storage/<key>` to `<bucket>.store`. Keep the key
+prefix in `Bucket.prefix`. Only the key prefix appears in bucket listings.
+User info, queries, fragments and IPv6 zone identifiers are invalid.
+
+Use `Path` for IP literals such as `http://127.0.0.1:9000` or
+`http://[::1]:9000`. These need a connect grant and skip DNS. For a name,
+grant DNS resolution as well. HTTPS verifies the certificate against the
+name or IP address and requires the corresponding TLS grant.
+
+Pass `System` for ordinary S3 or `Roots(pem)` for a custom HTTPS trust bundle.
+Neither requires a simulator proof, even on loopback. Plain HTTP leaves
+traffic in cleartext. Renewable credentials and the lifecycle reader require
+HTTPS. The access key stays in a `Secret[Bytes]` with the `kdf` use.
+
+For `s3.sim.serve_loopback`, pass `Simulator` to `s3.start` on HTTP.
+Every response must prove it came from the simulator. `s3.proven(client)`
+reports this choice. For an in-memory `s3.sim.start_service` endpoint,
+use `s3.start_simulated` and check `s3.simulated(client)`.
 
 ## Reading several ranges of one object
 

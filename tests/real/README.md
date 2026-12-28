@@ -34,6 +34,7 @@ consumer --TLS, SNI s3.interop.localhost:38443--> front.py --> Toxiproxy :38080 
 | resume | A Toxiproxy `limit_data` toxic cuts the 1 MiB body mid-stream. The client must resume with `Range: bytes=K-` (K > 0) and `If-Match` set to the server's ETag. The bytes must still match. |
 | conditional | Create-if-absent, no-clobber on an existing key, if-absent on an existing key, If-Match with a stale ETag, and If-Match with the current ETag. The front log must show the exact `If-None-Match` and `If-Match` header values sent. |
 | list | Pages of 2 under `obj/`. The client's listing must equal the oracle's `ListObjectsV2`, and both must equal the uploaded set. |
+| erase | Direct HTTP over IPv4 loopback with `System` deletes the uploaded objects. The oracle checks that each is absent. |
 | abort | A multipart upload with parts, then an abort. A `DELETE ?uploadId=` must reach the server, no upload may remain pending, and no object may exist. |
 | fault redirect | `front.py` answers the PUT with 307 TemporaryRedirect. If the client reports success, the object must really exist. Otherwise the outcome must be fatal or retriable and no object may exist. |
 | fault throttle | Two 503 SlowDown replies, each with `Retry-After: 0`. The client must back off, send a third PUT, and store the object. |

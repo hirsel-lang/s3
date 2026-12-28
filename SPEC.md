@@ -15,13 +15,46 @@ The other modules are `s3.serve`, `s3.range_reads`, `s3.wire_request`, `s3.xml_r
 
 ### S3-1: The client
 
-A `Bucket` names an endpoint, AWS region, bucket name, key prefix and
-addressing style. `Path` puts the bucket in the request path. `Virtual`
-prepends it to the endpoint's DNS name. Keys are relative to the configured
-prefix. Use an HTTPS endpoint and a Net grant covering its DNS name, connect
-addresses and TLS verification name. The access key secret stays in a
-`Secret` with the `kdf` use. PUTs and upload parts carry CRC32C. The client
-signs with `UNSIGNED-PAYLOAD` and leaves TLS GET integrity to the record layer.
+A `Bucket` names an HTTP or HTTPS endpoint, AWS region, nonempty bucket
+name, key prefix and addressing style. The endpoint must parse with
+`std.uri.parse` and have a nonempty host and a valid HTTP authority. It may
+include a port and a base path. User info, queries, fragments and IPv6 zone
+identifiers are refused. A single-label name, a loopback host and a public
+host follow the same rules.
+
+`Path` sends `/<bucket>/<key>`. `Virtual` sends `/<key>` and prepends
+`<bucket>.` to the host. IP literals require `Path` and connect directly
+without DNS. An IPv6 literal keeps its brackets in the HTTP Host field,
+as in `[::1]:9000`. The client omits the default port (80 for HTTP, 443
+for HTTPS) even when supplied, includes any other port and signs exactly
+the authority it sends. Grant Net for the connect addresses, for DNS when
+using a name, and for TLS when using HTTPS. TLS verifies a DNS name or the
+unbracketed IP address against the certificate.
+
+A base path of `/storage` or `/storage/` prepends `/storage` to both styles.
+The client treats each segment as URL-encoded bytes, encodes it once for S3
+and preserves escaped slashes, empty segments and dot segments. Keys and
+`Bucket.prefix` are literal bytes relative to the bucket. The base path
+enters the signed request target once, including on retries, multipart
+requests, ranged reads, bucket operations and credential checks. It stays
+out of listing prefixes, returned keys and relay grants. The pool's lanes
+apply their endpoint and trust after the relay checks the bucket-level key.
+`start` refuses an encoded base over 4096 bytes excluding the joining slash.
+The fixed name, authority, region and encoded bucket path limits are 320,
+328, 64 and 192 bytes respectively. An invalid endpoint gives `Fatal(Malformed)`.
+
+`s3.Trust = System | Roots(Bytes) | Simulator`. `System` uses system TLS
+roots and `Roots(pem)` uses the supplied bundle. Both accept ordinary HTTP
+without a simulator proof. `Simulator` requires HTTP and a valid
+`x-hirsel-sim-proof` for the request on every response, including errors.
+Missing or incorrect proof and HTTPS with `Simulator` give `Fatal(Malformed)`.
+`proven` reports whether the client requires this proof. Openers, range
+readers and the HTTP object route use the same lanes and checks.
+
+The access key secret stays in a `Secret` with the `kdf` use. PUTs and
+upload parts carry CRC32C. The client signs with `UNSIGNED-PAYLOAD` and
+leaves TLS GET integrity to the record layer. Plain HTTP provides no
+transport confidentiality.
 
 `start` takes `cred.Credentials`, an optional checked `cred.RefreshSource`,
 a trust policy, a clock, Random and Tasks capabilities, a lane count and
@@ -250,6 +283,7 @@ body leaves the message incomplete. The client retries it as a request that
 could not apply. A reset while reading the reply retains uncertainty.
 
 For dynamic credentials, build a checked source with `cred.refresh_source`.
+`start` refuses a refresh source over HTTP with `Fatal(Malformed)`.
 Its settings select when to refresh and the initial retry delay. The client
 requires a successful signed HEAD and an unexpired replacement before swapping
 credentials. It retains the current credentials until a replacement succeeds
@@ -273,9 +307,10 @@ that made the write uncertain.
 `open_lifecycle_reader(net, clock, bucket, credentials, expected_owner)`
 binds a read-only reader to a general-purpose bucket on any S3 endpoint.
 Grant its dedicated credentials only `s3:GetLifecycleConfiguration` on that
-bucket. Use scoped Net and an HTTPS endpoint with a host name. The reader uses
-system TLS verification and the configured addressing style. There is one
-code path: the endpoint decides only whether the expected owner is sent.
+bucket. The reader requires HTTPS and uses scoped Net, system TLS verification
+and the configured addressing style. On non-AWS hosts it signs and sends
+the endpoint's base path. On AWS service hosts it accepts only an absent
+path or `/` and returns `UnsupportedBinding` for any other path.
 
 On an AWS endpoint, `expected_owner` must be `Some` 12-digit account ID,
 sent as a signed `x-amz-expected-bucket-owner` header; `None` returns
@@ -548,13 +583,17 @@ body. Applied writes remain in the report when the reply is lost.
 `start_service` spawns the simulator task and waits for its typed endpoint.
 The task creates the provider port itself, so the port's room is refunded when
 the task ends (MEM-24). `start_service` returns the endpoint and the task
-handle. Pass that endpoint to
-`s3.start_simulated` when a caller needs to know that it is using this
-simulator. `proof_key(root)` derives the key that proves its answers, and
-`proof_message(mut out, authorization)` appends the message a proof authenticates: the context
-line and the request's exact Authorization value. `endpoint_network` exposes the same Net for wire-level tests.
-An `Endpoint` can be passed to another task to start another client against
-the same bucket.
+handle. Pass that endpoint to `s3.start_simulated`. The in-memory service
+verifies requests with a scoped signing key and sends no response proof.
+Its client uses `System`, reports `simulated` true and `proven` false.
+`endpoint_network` exposes the same Net for wire-level tests. An `Endpoint`
+can be passed to another task to start another client against the same bucket.
+
+`serve_loopback` holds the credential root and produces a proof for each
+authenticated request. Connect with `s3.start` and `Simulator`, which reports
+`proven` true and `simulated` false. `proof_key(root)` derives the response
+key. `proof_message(mut out, authorization)` appends the context line and
+the request's exact Authorization value.
 
 `Config.holds` selects requests by HTTP method and decoded key, using a
 one-based `from` and a `count` across all clients. Bucket listings use method

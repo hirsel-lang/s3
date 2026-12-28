@@ -200,7 +200,9 @@ api_bind_addr = "127.0.0.1:13903"
 
     def build(self):
         digest = hashlib.sha256((self.work / "in" / "ca.pem").read_bytes()).hexdigest()
-        net = (f"Net=Resolve {NAME};Connect 127.0.0.1/32 {FRONT_PORT}-{FRONT_PORT};"
+        port = SERVER_PORT[self.server]
+        net = (f"Net=Resolve {NAME};Connect 127.0.0.1/32 {port}-{port};"
+               f"Connect 127.0.0.1/32 {FRONT_PORT}-{FRONT_PORT};"
                f"Connect ::1/128 {FRONT_PORT}-{FRONT_PORT};"
                f"Tls {NAME} {FRONT_PORT}-{FRONT_PORT} Roots=sha256:{digest}")
         command = [self.opts.hirsel, "build", HERE.relative_to(ROOT), "--frozen", "--package-store", "vendor",
@@ -211,8 +213,7 @@ api_bind_addr = "127.0.0.1:13903"
         subprocess.run([str(c) for c in command], check=True, cwd=ROOT)
         (self.work / "root.key").write_text(SECRET)
 
-    def consumer(self, case, *extra, lanes=4):
-        endpoint = f"https://{NAME}:{FRONT_PORT}"
+    def consumer(self, case, *extra, lanes=4, endpoint=f"https://{NAME}:{FRONT_PORT}"):
         args = [case, endpoint, REGION[self.server], BUCKET, ACCESS[self.server], str(lanes), *extra]
         launch = [self.opts.hirsel, "launcher", "run", self.work / "consumer", "--", *args]
         done = subprocess.run([str(a) for a in launch], cwd=self.work,
@@ -371,6 +372,12 @@ api_bind_addr = "127.0.0.1:13903"
         self.check("list", [(k, int(s)) for k, s, _ in server] == want,
                    f"server listing {server} is not the uploaded set {want}")
 
+    def erase(self):
+        report = self.consumer("erase", endpoint=f"http://127.0.0.1:{SERVER_PORT[self.server]}")
+        for key in ("obj/small", "obj/resume", "obj/multi"):
+            self.check("erase", report.get(key) == "ok", f"{key}: {report.get(key)}")
+            self.check("erase", self.server_object(key) is None, f"{key} still present")
+
     def abort(self):
         report, requests = self.case("abort")
         word, rest = self.outcome(report, "abort-parts")
@@ -492,6 +499,7 @@ api_bind_addr = "127.0.0.1:13903"
             self.listing()
             self.abort()
             self.faults()
+            self.erase()
         finally:
             if self.front is not None:
                 self.front.kill()

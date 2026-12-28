@@ -345,9 +345,14 @@ pub fn main(
         prefix: string.new(),
         style: Path,
     )
-    let mut roots: Bytes = list.new()
-    if let Error(_) = std.file.read_bounded(inputs, mut roots, "ca.pem", 65536) {
-        return Error(Exit(status: 2))
+    let trust: s3.Trust = if string.starts_with(config.endpoint, "http://") {
+        System
+    } else {
+        let mut roots: Bytes = list.new()
+        if let Error(_) = std.file.read_bounded(inputs, mut roots, "ca.pem", 65536) {
+            return Error(Exit(status: 2))
+        }
+        Roots(take roots)
     }
     let credentials = cred.from_secret(arg(a, 4), secret.share(root), string.new())
     let lanes = s3.LaneConfig(requested_lanes: number(a, 5), lane_bytes: 4194304)
@@ -358,7 +363,7 @@ pub fn main(
         take config,
         take credentials,
         None,
-        Roots(take roots),
+        take trust,
         c,
         random,
         lanes,
@@ -382,6 +387,11 @@ pub fn main(
         resume_case(mut r)
     } else if case_name == "list" {
         list_case(mut r)
+    } else if case_name == "erase" {
+        for key in ["obj/small", "obj/resume", "obj/multi"] {
+            let removed = s3.erase(mut r.client, key, until(r))
+            unit_line(mut r, key, removed)
+        }
     } else if case_name == "abort" {
         abort_case(mut r)
     } else if case_name == "conditional" {
