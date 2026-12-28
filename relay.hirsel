@@ -76,19 +76,6 @@ pub type LinkRequest: codec + cross {
 /// pulled, a pin ask waiting at most its `u64` nanoseconds, or an unpin.
 pub type LinkCall: codec + cross = Call(LinkRequest) | Chunk(Bytes) | Pin(u64) | Unpin
 
-/// An `Error` on the link. A relayed client sees a network, HTTP or
-/// credential refresh failure as `Net(Other(n))` with n 1, 2 and 3.
-// Hirsel gap: `NetError`, `http_client.Error` and `CredentialRefreshError`
-// are not codec, so `Error` cannot cross a connection and its causes are
-// flattened here.
-pub type LinkFailure: codec + cross {
-    class: u8,
-    reason: u8,
-    status: u16,
-    body: Bytes,
-    detail: u8
-}
-
 pub type LinkOutcome: codec + cross =
     Stored(Meta)
     | Kept
@@ -96,7 +83,7 @@ pub type LinkOutcome: codec + cross =
     | Paged(bool)
     | Begun(String)
     | Pinned
-    | Failed(LinkFailure)
+    | Failed(Error)
 
 /// What a link server sends: a pull of `length` body bytes at `offset`, read
 /// bytes, one listed entry with its bucket-level key, and last the outcome.
@@ -235,73 +222,26 @@ fn unfenced(op: Operation) -> bool noalloc {
     op == S3Put || op == S3Erase || op == S3EraseVersion || op == S3Complete || op == S3Abort
 }
 
-fn link_failure(e: Error) -> LinkFailure {
-    let (class, why) = match e {
-        Fatal(r) => (0u8, Some(r)),
-        Retriable(r) => (1u8, Some(r)),
-        Uncertain(r) => (2u8, Some(r)),
-        TooLarge => (3u8, None),
-        NotFound => (4u8, None),
-        Precondition => (5u8, None),
+// `e` as a relayed client sees it: a store's answer cut to `STATUS_BODY_BYTES`, and a failed
+// credential refresh, whose detail is the server's own, as `Net(Other(3))`.
+fn for_link(e: Error) -> Error {
+    match e {
+        Fatal(r) => Fatal(reason_for_link(r)),
+        Retriable(r) => Retriable(reason_for_link(r)),
+        Uncertain(r) => Uncertain(reason_for_link(r)),
+        TooLarge | NotFound | Precondition => clone(e),
     }
-    let mut status = 0u16
-    let mut body: Bytes = list.new()
-    let mut detail = 0u8
-    let reason = match why {
-        None => 0u8,
-        Some(Status(code, text)) => {
-            status = code
-            list.append(mut body, list.slice(text, 0, order.min(list.len(text), STATUS_BODY_BYTES)))
-            0u8
-        },
-        Some(Net(_)) => 1u8,
-        Some(Http(_)) => 2u8,
-        Some(CredentialRefresh(_)) => 3u8,
-        Some(Source(s)) => {
-            detail = match s {
-                ReadFailed => 0u8,
-                Short => 1u8,
-                Overlong => 2u8,
-                ChecksumMismatch => 3u8,
-            }
-            4u8
-        },
-        Some(Malformed) => 5u8,
-        Some(Deadline) => 6u8,
-        Some(Cancelled) => 7u8,
-        Some(Lanes) => 8u8,
-    }
-    LinkFailure(class, reason, status, body: take body, detail)
 }
 
-fn from_link(take f: LinkFailure) -> Error {
-    let LinkFailure(class, reason, status, body: take body, detail) = take f
-    let why: Reason = match reason {
-        0 => Status(status, take body),
-        1 => Net(Other(1)),
-        2 => Net(Other(2)),
-        3 => Net(Other(3)),
-        4 => Source(
-            match detail {
-                1 => Short,
-                2 => Overlong,
-                3 => ChecksumMismatch,
-                _ => ReadFailed,
-            },
-        ),
-        6 => Deadline,
-        7 => Cancelled,
-        8 => Lanes,
-        _ => Malformed,
-    }
-    match class {
-        0 => Fatal(take why),
-        1 => Retriable(take why),
-        2 => Uncertain(take why),
-        3 => TooLarge,
-        4 => NotFound,
-        5 => Precondition,
-        _ => Fatal(Malformed),
+fn reason_for_link(r: Reason) -> Reason {
+    match r {
+        Status(code, text) => {
+            let mut body: Bytes = list.new()
+            list.append(mut body, list.slice(text, 0, order.min(list.len(text), STATUS_BODY_BYTES)))
+            Status(code, take body)
+        },
+        CredentialRefresh(_) => Net(Other(3)),
+        Net(..) | Http(..) | Source(..) | Malformed | Deadline | Cancelled | Lanes => clone(r),
     }
 }
 
@@ -1215,8 +1155,8 @@ fn serve_pin(mut s: LinkServer, mut w: ServerWire, wait_ns: u64) -> bool waits {
     let deadline = int.saturating_add(host.mono_ns(s.clock), wait_ns)
     let outcome = match ask_lane(s, deadline, true) {
         Lane(_) => Pinned,
-        Refused => Failed(link_failure(Retriable(Lanes))),
-        Ended => Failed(link_failure(Retriable(Cancelled))),
+        Refused => Failed(Retriable(Lanes)),
+        Ended => Failed(Retriable(Cancelled)),
     }
     reply_done(mut w, take outcome)
 }
@@ -1226,7 +1166,7 @@ fn serve_call(mut s: LinkServer, mut w: ServerWire, take request: LinkRequest) -
     let issued = host.mono_ns(s.clock)
     let mut job = match link_job(s, take request, issued) {
         Ok(take made) => take made,
-        Error(take e) => return reply_done(mut w, Failed(link_failure(e))),
+        Error(take e) => return reply_done(mut w, Failed(for_link(e))),
     }
     let by = if unfenced(job.op) {
         job.deadline
@@ -1235,8 +1175,8 @@ fn serve_call(mut s: LinkServer, mut w: ServerWire, take request: LinkRequest) -
     }
     let lane = match ask_lane(s, by, false) {
         Lane(index) => index,
-        Refused => return reply_done(mut w, Failed(link_failure(Retriable(Lanes)))),
-        Ended => return reply_done(mut w, Failed(link_failure(Retriable(Cancelled)))),
+        Refused => return reply_done(mut w, Failed(Retriable(Lanes))),
+        Ended => return reply_done(mut w, Failed(Retriable(Cancelled))),
     }
     // A fenced request's time runs from its grant.
     if by == MAX_U64 {
@@ -1254,7 +1194,7 @@ fn serve_call(mut s: LinkServer, mut w: ServerWire, take request: LinkRequest) -
     ) = admit_lane(s.lanes[lane], Some(take events_tx), take job, s.clock) {
         in_flight.events = None
         let _ = take in_flight
-        return reply_done(mut w, Failed(link_failure(why)))
+        return reply_done(mut w, Failed(for_link(why)))
     }
     // The lane's attempt ends before its lane is free, even when the link is gone.
     let mut reachable = true
@@ -1306,7 +1246,7 @@ fn serve_call(mut s: LinkServer, mut w: ServerWire, take request: LinkRequest) -
                 | Error(..) => {
                 in_flight.events = None
                 let _ = take in_flight
-                return reachable && reply_done(mut w, Failed(link_failure(Uncertain(Cancelled))))
+                return reachable && reply_done(mut w, Failed(Uncertain(Cancelled)))
             },
         }
     }
@@ -1337,8 +1277,8 @@ fn finish_call(mut w: ServerWire, take reply: Reply) -> bool waits {
                 | s3.BucketDocument(..)
                 | s3.Delimited(..)
                 | s3.Pending(..),
-        ) => Failed(link_failure(Fatal(Malformed))),
-        Error(take e) => Failed(link_failure(e)),
+        ) => Failed(Fatal(Malformed)),
+        Error(take e) => Failed(for_link(e)),
     }
     reply_done(mut w, take outcome)
 }
@@ -1929,7 +1869,7 @@ fn relay_pin(mut wire: RelayWire, wait_ns: u64) -> Result[(), Error] waits {
     let mut local: Option[Error] = None
     match relay_receive(mut wire, mut scratch, mut local) {
         Some(Done(Pinned)) => Ok(()),
-        Some(Done(Failed(take f))) => Error(from_link(take f)),
+        Some(Done(Failed(take f))) => Error(take f),
         None => Error(Retriable(Cancelled)),
         None
             | Some(
@@ -2096,7 +2036,7 @@ fn relay_job(mut wire: RelayWire, clock: Clock, mut job: Job) -> Result[Value, E
                     },
                     Begun(take upload_id) => Ok(Initiated(take upload_id)),
                     Pinned => Error(Fatal(Malformed)),
-                    Failed(take f) => Error(from_link(take f)),
+                    Failed(take f) => Error(take f),
                 }
             },
         }

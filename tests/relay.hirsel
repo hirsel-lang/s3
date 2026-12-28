@@ -324,7 +324,7 @@ fn hostile_call(
 
 fn was_refused(heard: Heard) -> bool noalloc {
     match heard.outcome {
-        Some(Failed(f)) => f.class == 0 && f.reason == 5,
+        Some(Failed(Fatal(Malformed))) => true,
         None
             | Some(
                 s3.Stored(..)

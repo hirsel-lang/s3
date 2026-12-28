@@ -92,9 +92,9 @@ pub type PutSource: send {
     reads: Sender[PutRead],
 }
 
-pub type SourceError: shareable + cross = ReadFailed | Short | Overlong | ChecksumMismatch
+pub type SourceError: shareable + cross + codec = ReadFailed | Short | Overlong | ChecksumMismatch
 
-pub type Reason: shareable + cross =
+pub type Reason: shareable + cross + codec =
     Status(u16, Bytes)
     | Net(NetError)
     | Http(std.http_client.Error)
@@ -106,7 +106,7 @@ pub type Reason: shareable + cross =
     // No eligible lane could admit the request.
     | Lanes
 
-pub type Error: shareable + cross =
+pub type Error: shareable + cross + codec =
     Fatal(Reason)
     | Retriable(Reason)
     | Uncertain(Reason)
