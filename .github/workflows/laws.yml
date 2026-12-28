@@ -40,9 +40,11 @@ jobs:
         hirsel.ai/s3@2/laws_serve/serve_denied
         hirsel.ai/s3@2/laws_serve/serve_partial
         hirsel.ai/s3@2/laws_sim/a_lane_keeps_its_connection_unless_the_address_is_far_slower
+        hirsel.ai/s3@2/laws_sim/a_shared_range_never_mixes_two_versions_of_its_object
         hirsel.ai/s3@2/laws_sim/abort_multipart_upload_propagates_access_denied
         hirsel.ai/s3@2/laws_sim/abort_multipart_upload_signs_the_discovered_id_and_accepts_missing
         hirsel.ai/s3@2/laws_sim/admitted_peers_match_request_history
+        hirsel.ai/s3@2/laws_sim/an_idle_lane_takes_the_tail_of_a_slower_range
         hirsel.ai/s3@2/laws_sim/bandwidth_paces_each_connection_and_the_shared_link
         hirsel.ai/s3@2/laws_sim/bucket_finish_leaves_other_servers_running
         hirsel.ai/s3@2/laws_sim/bucket_finish_refuses_open_client

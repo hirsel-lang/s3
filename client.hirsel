@@ -436,7 +436,28 @@ type Job: send {
     // what it reads in chunks of `data`'s capacity, never more than `room`.
     relay: Option[Sender[LaneEvent]],
     room: u64,
-    range_wake: Option[Sender[()]]
+    range_wake: Option[Sender[()]],
+    tail: Option[Tail]
+}
+
+// What ties a running range to its batch: the lane reports what it has read, and the batch
+// moves `stop` down when another lane takes the rest.
+type Tail: send {
+    stop: Latest[Stop],
+    read: Latest[RangeReport]
+}
+
+type Stop: shareable + send {
+    at: u64
+}
+
+// A reply that started at object offset `from` at `began_ns` and has reached `next`.
+type RangeReport: shareable + send {
+    from: u64,
+    next: u64,
+    began_ns: u64,
+    size: u64,
+    tag: ETag
 }
 
 fn body_length(job: Job) -> u64 noalloc {
@@ -495,7 +516,8 @@ type WireBuffers: send {
     headers: List[std.http_client.Header],
     signing: Bytes,
     target: String,
-    range_text: String
+    range_text: String,
+    body: List[std.http_client.Segment]
 }
 
 fn wire_buffers() -> WireBuffers {
@@ -516,6 +538,7 @@ fn wire_buffers() -> WireBuffers {
         signing: list.with_capacity(16384 + BASE_BYTES),
         target: string.with_capacity(8192),
         range_text: string.with_capacity(64),
+        body: list.with_capacity(1),
     )
 }
 
@@ -565,8 +588,21 @@ fn reclaim_headers(mut w: WireBuffers, take sent: List[std.http_client.Header]) 
     w.headers = take headers
 }
 
-fn reclaim_request(mut w: WireBuffers, take req: std.http_client.Request) noalloc {
-    let std.http_client.Request(target: take target, headers: take sent, ..) = take req
+// Takes back the request's storage, and the upload it carried into `data`.
+fn reclaim_request(mut w: WireBuffers, mut data: Bytes, take req: std.http_client.Request) noalloc {
+    let std.http_client.Request(
+        target: take target,
+        headers: take sent,
+        body: take body,
+        ..,
+    ) = take req
+    if let Segments(take parts) = take body {
+        let mut held = take parts
+        if let Some(Plain(take upload)) = list.pop(mut held) {
+            data = take upload
+        }
+        w.body = take held
+    }
     w.target = take target
     reclaim_headers(mut w, take sent)
 }
@@ -730,17 +766,24 @@ fn signed_request(
     let host = list.remove(mut actual_fields, 0)
     reclaim_header(mut w.values, take host)
     set_header(mut actual_fields, AUTH_FIELD, take authorization)
+    let size = if wire_request.uploads_body(op) {
+        body_length(job)
+    } else {
+        0
+    }
+    // A body in memory travels in the request, so its first bytes leave with the head.
+    let body: std.http_client.RequestBody = if size != 0 && option.is_none(job.source) {
+        let mut parts = replace(mut w.body, list.new())
+        list.push(mut parts, Plain(replace(mut job.data, list.new())))
+        Segments(take parts)
+    } else {
+        Fixed(size)
+    }
     Ok(std.http_client.Request(
         method: wire_request.method(op),
         target: take target,
         headers: take actual_fields,
-        body: Fixed(
-            if wire_request.uploads_body(op) {
-                body_length(job)
-            } else {
-                0
-            },
-        ),
+        body: take body,
     ))
 }
 
@@ -842,6 +885,42 @@ pkg fn collect(
         }
         if std.http_client.read(mut c, mut into)? == 0 {
             return Ok(())
+        }
+    }
+}
+
+// Reads a range's body, reporting as it goes. Returns true if it ended early because the batch
+// moved the range's stop. The rest of the body then stays unread on the connection.
+fn collect_tail(
+    mut c: std.http_client.Connection,
+    mut into: Bytes,
+    mut overflow: Bytes,
+    tail: Tail,
+    report: RangeReport,
+) -> Result[bool, std.http_client.Error] waits {
+    let base = list.len(into)
+    let RangeReport(from, began_ns, size, tag, ..) = report
+    latest.publish(tail.read, arc.new(report))
+    let mut shown = from
+    list.clear(mut overflow)
+    loop {
+        let next = from + (list.len(into) - base)
+        if next >= latest.read(tail.stop).at {
+            return Ok(true)
+        }
+        if next - shown >= REPORT_BYTES {
+            shown = next
+            latest.publish(tail.read, arc.new(RangeReport(from, next, began_ns, size, tag)))
+        }
+        if list.len(into) == list.capacity(into) {
+            return if std.http_client.read(mut c, mut overflow)? == 0 {
+                Ok(false)
+            } else {
+                Error(TooLarge)
+            }
+        }
+        if std.http_client.read(mut c, mut into)? == 0 {
+            return Ok(false)
         }
     }
 }
@@ -1620,6 +1699,8 @@ fn receive_object(
     mut probe: Bytes,
     relay: Option[Sender[LaneEvent]],
     room: u64,
+    tail: Option[Tail],
+    clock: Clock,
 ) -> Exchange waits {
     let (found, expected) = {
         let head = std.http_client.head(c)
@@ -1678,11 +1759,26 @@ fn receive_object(
             return Invalid(TooLarge)
         }
     }
+    let mut cut = false
     if let Some(events) = relay {
         if let Error(
             take issue,
         ) = relay_collect(mut c, mut into, mut progress, events, room, mut probe) {
             return take issue
+        }
+    } else if let Some(shared) = view tail {
+        let report = RangeReport(
+            from: lo,
+            next: lo,
+            began_ns: host.mono_ns(clock),
+            size: received.size,
+            tag: received.etag,
+        )
+        match collect_tail(mut c, mut into, mut probe, shared, report) {
+            Ok(early) => {
+                cut = early
+            },
+            Error(e) => return receive_failure(e),
         }
     } else {
         match collect(mut c, mut into, mut probe) {
@@ -1692,7 +1788,7 @@ fn receive_object(
     }
     let n = progress.relayed - handed + list.len(into) - begin_at
     if let Some(want) = expected {
-        if n != want {
+        if n != want && !cut {
             return Invalid(Fatal(Malformed))
         }
     }
@@ -2366,7 +2462,7 @@ fn validate_credentials(
         let _ = channel.send(pool, Release(address, false))
     }
     wire_request.count_attempt(mut counts, seen, false, successful)
-    reclaim_request(mut wire, take request)
+    reclaim_request(mut wire, mut probe.data, take request)
     if successful {
         return Ok(())
     }
@@ -2706,6 +2802,14 @@ fn exchange(
     take result
 }
 
+// Where a read starting at `from` ends: the job's end, or where its batch cut it.
+fn range_end(job: Job, from: u64) -> u64 noalloc {
+    match job.tail {
+        Some(tail) => order.min(job.hi, order.max(latest.read(tail.stop).at, from + 1)),
+        None => job.hi,
+    }
+}
+
 fn exchange_once(
     mut lane: Lane,
     mut job: Job,
@@ -2757,7 +2861,8 @@ fn exchange_once(
         },
     }
     let (from, to) = if wire_request.payload_read(op) {
-        (job.lo + (list.len(job.data) - progress.initial) + progress.relayed, job.hi)
+        let from = job.lo + (list.len(job.data) - progress.initial) + progress.relayed
+        (from, range_end(job, from))
     } else {
         (0u64, MAX_U64)
     }
@@ -2799,6 +2904,7 @@ fn exchange_once(
                 lane.clock,
                 mut job,
                 op,
+                sent_size,
                 mut progress,
                 from,
                 to,
@@ -2806,7 +2912,7 @@ fn exchange_once(
                 mut lane.probe,
                 mut seen,
             )
-            reclaim_request(mut lane.wire, take wire)
+            reclaim_request(mut lane.wire, mut job.data, take wire)
             take response
         },
     }
@@ -2969,6 +3075,7 @@ fn transact(
     clock: Clock,
     mut job: Job,
     op: Operation,
+    sent_size: u64,
     mut progress: ReadProgress,
     from: u64,
     to: u64,
@@ -2988,11 +3095,16 @@ fn transact(
         }
     }
     if let Error(e) = wire_request.start_request(mut c, wire, job.deadline, mut seen) {
+        // A plain socket that reset during the send never accepted the whole request.
+        let mut unsent = !seen.started
+        if let Write(Reset) = e {
+            unsent = unsent || (op == S3PutIf && !secure)
+        }
         return failure(
-            if seen.started {
-                RequestSent
-            } else {
+            if unsent {
                 BeforeRequest
+            } else {
+                RequestSent
             },
             e,
         )
@@ -3001,74 +3113,6 @@ fn transact(
         if let Some(source) = view job.source {
             if let Error(take issue) = write_source(mut c, source, job.relay, deadline) {
                 return take issue
-            }
-        } else {
-            match std.http_client.write(mut c, job.data) {
-                Error(
-                    Write(Reset),
-                ) if !secure && op == S3PutIf => return failure(BeforeRequest, Write(Reset)),
-                Error(InvalidRequest) => return failure(RequestSent, InvalidRequest),
-                Error(State) => return failure(RequestSent, State),
-                Error(NoSpace) => return failure(RequestSent, NoSpace),
-                Error(MalformedHead) => return failure(RequestSent, MalformedHead),
-                Error(UnsupportedSwitch) => return failure(RequestSent, UnsupportedSwitch),
-                Error(BodyFraming) => return failure(RequestSent, BodyFraming),
-                Error(TooLarge) => return failure(RequestSent, TooLarge),
-                Error(TargetTooLarge) => return failure(RequestSent, TargetTooLarge),
-                Error(FieldsTooLarge) => return failure(RequestSent, FieldsTooLarge),
-                Error(Deadline) => return failure(RequestSent, Deadline),
-                Error(Cancelled) => return failure(RequestSent, Cancelled),
-                Error(PrematureEof) => return failure(RequestSent, PrematureEof),
-                Error(Connect(Denied)) => return failure(RequestSent, Connect(Denied)),
-                Error(Connect(Refused)) => return failure(RequestSent, Connect(Refused)),
-                Error(Connect(Unreachable)) => return failure(RequestSent, Connect(Unreachable)),
-                Error(Connect(InUse)) => return failure(RequestSent, Connect(InUse)),
-                Error(Connect(Reset)) => return failure(RequestSent, Connect(Reset)),
-                Error(Connect(TimedOut)) => return failure(RequestSent, Connect(TimedOut)),
-                Error(Connect(Aborted)) => return failure(RequestSent, Connect(Aborted)),
-                Error(Connect(Exhausted)) => return failure(RequestSent, Connect(Exhausted)),
-                Error(Connect(NoSpace)) => return failure(RequestSent, Connect(NoSpace)),
-                Error(Connect(Other(code))) => return failure(RequestSent, Connect(Other(code))),
-                Error(Connect(Tls(e))) => return failure(RequestSent, Connect(Tls(e))),
-                Error(
-                    Connect(BoundNotListening(e)),
-                ) => return failure(RequestSent, Connect(BoundNotListening(e))),
-                Error(
-                    Connect(Oversize(max)),
-                ) => return failure(RequestSent, Connect(Oversize(max))),
-                Error(Write(Denied)) => return failure(RequestSent, Write(Denied)),
-                Error(Write(Refused)) => return failure(RequestSent, Write(Refused)),
-                Error(Write(Unreachable)) => return failure(RequestSent, Write(Unreachable)),
-                Error(Write(InUse)) => return failure(RequestSent, Write(InUse)),
-                Error(Write(Reset)) => return failure(RequestSent, Write(Reset)),
-                Error(Write(TimedOut)) => return failure(RequestSent, Write(TimedOut)),
-                Error(Write(Aborted)) => return failure(RequestSent, Write(Aborted)),
-                Error(Write(Exhausted)) => return failure(RequestSent, Write(Exhausted)),
-                Error(Write(NoSpace)) => return failure(RequestSent, Write(NoSpace)),
-                Error(Write(Other(code))) => return failure(RequestSent, Write(Other(code))),
-                Error(Write(Tls(e))) => return failure(RequestSent, Write(Tls(e))),
-                Error(
-                    Write(BoundNotListening(e)),
-                ) => return failure(RequestSent, Write(BoundNotListening(e))),
-                Error(Write(Oversize(max))) => return failure(RequestSent, Write(Oversize(max))),
-                Error(Receive(Denied)) => return failure(RequestSent, Receive(Denied)),
-                Error(Receive(Refused)) => return failure(RequestSent, Receive(Refused)),
-                Error(Receive(Unreachable)) => return failure(RequestSent, Receive(Unreachable)),
-                Error(Receive(InUse)) => return failure(RequestSent, Receive(InUse)),
-                Error(Receive(Reset)) => return failure(RequestSent, Receive(Reset)),
-                Error(Receive(TimedOut)) => return failure(RequestSent, Receive(TimedOut)),
-                Error(Receive(Aborted)) => return failure(RequestSent, Receive(Aborted)),
-                Error(Receive(Exhausted)) => return failure(RequestSent, Receive(Exhausted)),
-                Error(Receive(NoSpace)) => return failure(RequestSent, Receive(NoSpace)),
-                Error(Receive(Other(code))) => return failure(RequestSent, Receive(Other(code))),
-                Error(Receive(Tls(e))) => return failure(RequestSent, Receive(Tls(e))),
-                Error(
-                    Receive(BoundNotListening(e)),
-                ) => return failure(RequestSent, Receive(BoundNotListening(e))),
-                Error(
-                    Receive(Oversize(max)),
-                ) => return failure(RequestSent, Receive(Oversize(max))),
-                Ok(()) => (),
             }
         }
     }
@@ -3118,11 +3162,13 @@ fn transact(
             mut probe,
             job.relay,
             job.room,
+            job.tail,
+            clock,
         )
     }
     receive_control(
         mut c,
-        body_length(job),
+        sent_size,
         job.id,
         op,
         status,
@@ -4318,6 +4364,7 @@ fn new_job(op: Operation, take path: String, take data: Bytes, deadline: u64) ->
         relay: None,
         room: 0,
         range_wake: None,
+        tail: None,
     )
 }
 
@@ -4370,10 +4417,37 @@ fn receive_ticket(
     lane_hi: u64,
 ) -> Reply waits noalloc {
     loop {
-        match channel.receive(c.requests.output) {
+        if let Some(take reply) = receive_ticket_by(c, first, count, lane_lo, lane_hi, None) {
+            return take reply
+        }
+    }
+}
+
+// The same, giving up at the monotonic time `wake`.
+fn receive_ticket_by(
+    c: Client,
+    first: u64,
+    count: u64,
+    lane_lo: u64,
+    lane_hi: u64,
+    wake: Option[u64],
+) -> Option[Reply] waits noalloc {
+    loop {
+        let event = match wake {
+            Some(at) => match channel.receive_until(c.requests.output, At(c.requests.clock, at)) {
+                Ok(take next) => Ok(take next),
+                Error(Empty) => return None,
+                Error(Closed) => Error(()),
+            },
+            None => match channel.receive(c.requests.output) {
+                Ok(take next) => Ok(take next),
+                Error(_) => Error(()),
+            },
+        }
+        match take event {
             Ok(Finished(take reply)) => {
                 if reply.ticket >= first && reply.ticket - first < count {
-                    return take reply
+                    return Some(take reply)
                 }
             },
             Ok(LaneFailed(lane)) => {
@@ -6434,8 +6508,237 @@ fn record_batch_error(mut first: BatchError, i: u64, take problem: Error) noallo
     }
 }
 
+// The least a lane takes over, and the most, which bounds the extra memory per lane.
+const TAIL_MIN: u64 = 1048576
+
+const TAIL_MAX: u64 = 4194304
+
+// A range with less time left than this ends on its own. A batch with idle lanes looks this often.
+const TAIL_WAIT_NS: u64 = 100000000
+
+// How many bytes a lane reads between two reports.
+const REPORT_BYTES: u64 = 262144
+
+// One request of a range that lanes may share. The pieces of a range follow each other in offset
+// order, and each reply holds at least the bytes from `lo` to `hi`.
+type Piece {
+    ordinal: u64,
+    ticket: u64,
+    lo: u64,
+    hi: u64,
+    // The end the caller asked for, and the length of the buffer it lent.
+    asked: u64,
+    kept: u64,
+    pinned: bool,
+    path: String,
+    deadline: u64,
+    began_ns: u64,
+    tail: Tail,
+    reply: Option[Reply]
+}
+
+// Ties a range job to its batch.
+fn piece_of(mut job: Job, ordinal: u64, clock: Clock) -> Piece {
+    let tail = Tail(
+        stop: latest.new(arc.new(Stop(at: MAX_U64))),
+        read: latest
+            .new(arc
+            .new(RangeReport(
+            from: 0,
+            next: 0,
+            began_ns: 0,
+            size: 0,
+            tag: wire_request.empty_tag(),
+        ))),
+    )
+    job.tail = Some(Tail(stop: latest.handle(tail.stop), read: latest.handle(tail.read)))
+    Piece(
+        ordinal,
+        ticket: job.ticket,
+        lo: job.lo,
+        hi: job.hi,
+        asked: job.hi,
+        kept: list.len(job.data),
+        pinned: job.tag.len != 0,
+        path: clone(job.path),
+        deadline: job.deadline,
+        began_ns: host.mono_ns(clock),
+        tail: take tail,
+        reply: None,
+    )
+}
+
+// Cuts the running range expected to end last and returns the job for its tail, sized so that a
+// lane moving `rate` bytes a second ends with it. A rate of zero is unknown and takes half.
+// The tail's piece follows the one it was cut from.
+fn take_tail(mut pieces: List[Piece], rate: u64, ticket: u64, clock: Clock) -> Option[Job] {
+    let now = host.mono_ns(clock)
+    let mut last = 0u64
+    let mut last_ns = 0u64
+    let mut last_speed = 0u64
+    for i in 0u64 .. list.len(pieces) {
+        if option.is_some(pieces[i].reply) {
+            continue
+        }
+        let report = latest.read(pieces[i].tail.read)
+        let hi = order.min(pieces[i].hi, report.size)
+        let taken = int.saturating_sub(now, report.began_ns)
+        let read = report.next - report.from
+        if !wire_request.strong_tag(report.tag)
+            || report.next >= hi
+            || (read < REPORT_BYTES && taken < TAIL_WAIT_NS) {
+            continue
+        }
+        let speed = order.max(int.saturating_mul(read, 1000000000u64) / order.max(taken, 1), 1)
+        let left_ns = int.saturating_mul(hi - report.next, 1000000000u64) / speed
+        if left_ns > last_ns {
+            last = i
+            last_ns = left_ns
+            last_speed = speed
+        }
+    }
+    if last_ns < TAIL_WAIT_NS {
+        return None
+    }
+    let report = latest.read(pieces[last].tail.read)
+    let hi = order.min(pieces[last].hi, report.size)
+    let left = hi - report.next
+    let share = if rate == 0 {
+        left / 2
+    } else {
+        int.saturating_mul(left, rate) / int.saturating_add(rate, last_speed)
+    }
+    let size = order.min(share, TAIL_MAX)
+    if size < TAIL_MIN {
+        return None
+    }
+    let mut buffer: Bytes = list.new()
+    if let Error(_) = list.try_reserve(mut buffer, size) {
+        return None
+    }
+    let lo = hi - size
+    let mut job = new_job(
+        S3FetchRange,
+        clone(pieces[last].path),
+        take buffer,
+        pieces[last].deadline,
+    )
+    job.ticket = ticket
+    job.lo = lo
+    job.hi = hi
+    job.tag = report.tag
+    job.expected_size = Some(report.size)
+    latest.publish(pieces[last].tail.stop, arc.new(Stop(at: lo)))
+    pieces[last].hi = lo
+    let ordinal = pieces[last].ordinal
+    list.insert(mut pieces, last + 1, piece_of(mut job, ordinal, clock))
+    Some(take job)
+}
+
+type Settled = Waiting | Whole(u64, Reply) | Again(u64, Job)
+
+// Stores a piece's reply. Once every piece of its range has one, returns the joined reply, or the
+// job that reads the range again because its object changed between the pieces.
+fn settle_piece(mut pieces: List[Piece], at: u64, take reply: Reply) -> Settled {
+    let ordinal = pieces[at].ordinal
+    pieces[at].reply = Some(take reply)
+    let mut first = at
+    while first != 0 && pieces[first - 1].ordinal == ordinal {
+        first -= 1
+    }
+    let mut end = first
+    while end < list.len(pieces) && pieces[end].ordinal == ordinal {
+        if option.is_none(pieces[end].reply) {
+            return Waiting
+        }
+        end += 1
+    }
+    let Piece(
+        lo,
+        asked,
+        kept,
+        pinned,
+        path: take path,
+        deadline,
+        reply: take held,
+        ..,
+    ) = list.remove(mut pieces, first)
+    let mut whole = option.unwrap(take held)
+    let mut changed = false
+    for _ in first + 1 .. end {
+        let Piece(lo: from, reply: take tail, ..) = list.remove(mut pieces, first)
+        let Reply(result: take outcome, data: take data, ..) = option.unwrap(take tail)
+        if result.is_err(whole.result) {
+            continue
+        }
+        match take outcome {
+            Ok(_) => {
+                list.truncate(mut whole.data, kept + (from - lo))
+                list.append(mut whole.data, data)
+            },
+            Error(take problem) => {
+                if let Precondition = problem {
+                    changed = !pinned
+                }
+                list.truncate(mut whole.data, kept)
+                whole.result = Error(take problem)
+            },
+        }
+    }
+    if changed {
+        let Reply(data: take data, ..) = take whole
+        let mut job = new_job(S3FetchRange, take path, take data, deadline)
+        job.lo = lo
+        job.hi = asked
+        return Again(ordinal, take job)
+    }
+    Whole(ordinal, take whole)
+}
+
+// Hands a finished range to the batch. Returns a job that must run again.
+fn deliver[S](
+    mut state: S,
+    mut pieces: List[Piece],
+    ordinal: u64,
+    take reply: Reply,
+    on_reply: scoped fn(mut S, u64, take Reply),
+) -> Option[(u64, Job)] {
+    let ticket = reply.ticket
+    let Some(at) = list.position(
+        pieces,
+        fn(piece: Piece) -> bool {
+            piece.ticket == ticket
+        },
+    ) else {
+        on_reply(mut state, ordinal, take reply)
+        return None
+    }
+    match settle_piece(mut pieces, at, take reply) {
+        Waiting => None,
+        Whole(i, take whole) => {
+            on_reply(mut state, i, take whole)
+            None
+        },
+        Again(i, take job) => Some((i, take job)),
+    }
+}
+
+// The bytes a second a finished lane moved, or zero if its request was too small to tell.
+fn lane_rate(pieces: List[Piece], ticket: u64, clock: Clock) -> u64 noalloc {
+    for i in 0u64 .. list.len(pieces) {
+        if pieces[i].ticket == ticket {
+            let taken = int.saturating_sub(host.mono_ns(clock), pieces[i].began_ns)
+            let size = pieces[i].hi - pieces[i].lo
+            return int.saturating_mul(size, 1000000000u64) / order.max(taken, 1)
+        }
+    }
+    0
+}
+
 // Each lane holds the input ordinal of its current ticket. The ticket range
 // counts only submitted requests, while the ordinals also cover skipped rows.
+// Once the input is used up, an idle lane takes the unread tail of the range
+// that would end last.
 fn run_batch[S](
     mut c: Client,
     mut state: S,
@@ -6448,39 +6751,107 @@ fn run_batch[S](
     let first = draw_tickets(mut c, count)
     let first_lane = c.requests.serve_reserve
     let width = order.min(streams, order.min(list.len(c.requests.lanes) - first_lane, count))
+    let sharing = width > 1 && !c.requests.linked
     let mut slots: List[u64] = list.with_capacity(width)
+    let mut pieces: List[Piece] = list.new()
+    // Lanes without work and the rate each last moved.
+    let mut resting: List[(u64, u64)] = list.new()
+    let mut tickets = count
     let mut next = 0u64
     let mut issued = 0u64
     let mut active = 0u64
     loop {
-        let lane_index = if list.len(slots) < width {
-            let fresh = list.len(slots)
+        let mut rate: Option[u64] = None
+        let mut again: Option[(u64, Job)] = None
+        let mut ready: Option[u64] = None
+        if list.len(slots) < width {
+            ready = Some(first_lane + list.len(slots))
             list.push(mut slots, 0)
-            first_lane + fresh
         } else if active != 0 {
-            let reply = receive_ticket(c, first, count, first_lane, first_lane + width)
-            let ready = reply.lane
-            on_reply(mut state, slots[ready - first_lane], take reply)
-            active -= 1
-            ready
+            let wake = if list.len(resting) != 0 && list.len(pieces) != 0 {
+                Some(int.saturating_add(host.mono_ns(c.requests.clock), TAIL_WAIT_NS))
+            } else {
+                None
+            }
+            if let Some(
+                take reply,
+            ) = receive_ticket_by(c, first, tickets, first_lane, first_lane + width, wake) {
+                active -= 1
+                ready = Some(reply.lane)
+                if result.is_ok(reply.result) {
+                    rate = Some(lane_rate(pieces, reply.ticket, c.requests.clock))
+                }
+                let ordinal = slots[reply.lane - first_lane]
+                again = deliver(mut state, mut pieces, ordinal, take reply, on_reply)
+            }
         } else {
             break
         }
-        while next < end {
-            let i = next
-            next += 1
-            let Some(take pending) = prepare(mut state, mut c, i) else {
-                continue
+        if let Some(lane) = ready {
+            let mut busy = false
+            while !busy && (next < end || option.is_some(again)) {
+                let mut ordinal = next
+                let mut request = match replace(mut again, None) {
+                    Some((i, take job)) => {
+                        ordinal = i
+                        let mut repeated = take job
+                        repeated.ticket = c.requests.serial
+                        c.requests.serial += 1
+                        tickets += 1
+                        take repeated
+                    },
+                    None => {
+                        next += 1
+                        let Some(take pending) = prepare(mut state, mut c, ordinal) else {
+                            continue
+                        }
+                        let mut fresh = take pending
+                        fresh.ticket = first + issued
+                        issued += 1
+                        take fresh
+                    },
+                }
+                let repeats = request.ticket >= first + count
+                let large = request.op == S3FetchRange && request.hi - request.lo >= 2 * TAIL_MIN
+                let piece = if sharing && large && !repeats {
+                    Some(piece_of(mut request, ordinal, c.requests.clock))
+                } else {
+                    None
+                }
+                match submit(c.requests.lanes[lane], lane, take request, c.requests.clock) {
+                    Some(take reply) => on_reply(mut state, ordinal, take reply),
+                    None => {
+                        let _ = list.set(mut slots, lane - first_lane, ordinal)
+                        if let Some(take running) = take piece {
+                            list.push(mut pieces, take running)
+                        }
+                        active += 1
+                        busy = true
+                    },
+                }
             }
-            let mut request = take pending
-            request.ticket = first + issued
-            issued += 1
-            match submit(c.requests.lanes[lane_index], lane_index, take request, c.requests.clock) {
-                Some(take reply) => on_reply(mut state, i, take reply),
+            if !busy && sharing {
+                if let Some(moved) = rate {
+                    list.push(mut resting, (lane, moved))
+                }
+            }
+        }
+        while let Some((lane, moved)) = list.pop(mut resting) {
+            let Some(
+                take job,
+            ) = take_tail(mut pieces, moved, c.requests.serial, c.requests.clock) else {
+                list.push(mut resting, (lane, moved))
+                break
+            }
+            c.requests.serial += 1
+            tickets += 1
+            let ordinal = slots[lane - first_lane]
+            match submit(c.requests.lanes[lane], lane, take job, c.requests.clock) {
+                Some(take reply) => {
+                    let _ = deliver(mut state, mut pieces, ordinal, take reply, on_reply)
+                },
                 None => {
-                    let _ = list.set(mut slots, lane_index - first_lane, i)
                     active += 1
-                    break
                 },
             }
         }

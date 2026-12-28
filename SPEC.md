@@ -99,6 +99,17 @@ upload initiation and completion, part-sized bodies (at least 5 MiB), and
 `fetch_range`, `fetch_ranges` and `fetch_parts` use the bulk lanes. Bulk
 batches use at most the lesser of the available bulk lanes, any explicit
 stream limit and the number of caller-funded bodies or range buffers.
+In `fetch_ranges` and `fetch_parts`, a lane with no range left to start takes
+the unread end of the range expected to finish last, so one slow connection
+does not hold up the batch. It does so only for ranges of at least 2 MiB with
+a strong ETag and at least 100 ms left, and takes between 1 and 4 MiB at a
+time, sized so that both lanes finish together. The second request carries
+`If-Match` with the ETag of the first. If an unpinned range's object changed
+in between, the client reads that range again from its start, once. Each
+takeover costs one more GET and, until the range is joined, a buffer of the
+size taken over from the client's own grant. Without room for the buffer the
+range goes on alone. The lane that was cut short closes its connection.
+A relayed client never does this.
 Small requests try serving lanes first and can claim an idle bulk lane.
 A bulk lane holds at most one accepted job at a time.
 

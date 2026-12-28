@@ -4124,6 +4124,256 @@ fn a_lane_keeps_its_connection_unless_the_address_is_far_slower(
     Ok(())
 }
 
+type PacedPeer: send {
+    listener: Listener,
+    clock: Clock,
+    tasks: Tasks,
+    end: u64,
+    // When the object's bytes and ETag change.
+    replaced: u64
+}
+
+fn paced_net(take job: (Served[NetOp], Net, Clock, Tasks)) waits {
+    let (take port, n, c, tasks) = take job
+    let config = std.sim.net.Config(queue_bytes: 65536, fragment_bytes: 65536, latency_ns: 0)
+    let mut model = std.sim.net.new(config)
+    std.sim.net.resolve_as(mut model, "s3.test", [V4(127, 0, 0, 1)])
+    let mut plan = std.sim.world.plan(7)
+    let _ = std.sim.net.serve(tasks, n, model, mut plan, c, take port)
+}
+
+// The object's byte at an offset: version 1 and version 2 differ everywhere.
+fn paced_byte(version: u64, at: u64) -> u8 {
+    int.truncate((int.wrapping_mul(at, 11400714819323198485) >> 56) + version)
+}
+
+fn paced_request(wire: Bytes, head: std.http1.Head) -> (u64, u64, Bytes) {
+    let mut lo = 0u64
+    let mut hi = 0u64
+    let mut tag: Bytes = list.new()
+    let mut cur = std.http1.fields()
+    while let Some(field) = std.http1.next_field(wire, head, mut cur) {
+        let name = list.slice(wire, field.name.start, field.name.end)
+        let value = list.slice(wire, field.value.start, field.value.end)
+        if std.http1.equal_ascii(name, b"range") {
+            let text = result.unwrap(string.from_utf8(clone(value)))
+            let (_, span) = option.unwrap(string.split_once(text, "="))
+            let (first, last) = option.unwrap(string.split_once(span, "-"))
+            lo = result.unwrap(int.parse(first))
+            hi = result.unwrap(int.parse(last)) + 1
+        } else if std.http1.equal_ascii(name, b"if-match") {
+            tag = clone(value)
+        }
+    }
+    (lo, hi, take tag)
+}
+
+// Serves ranges of a 16 MiB object on one connection, `step` bytes every 5 ms.
+fn paced_replies(take job: (Socket, Clock, u64, u64, u64)) waits {
+    let (take conn, clock, end, replaced, step) = take job
+    let (take input, take output) = net.split(take conn)
+    let mut rx = take input
+    let mut tx = take output
+    let until = At(clock, end)
+    loop {
+        let mut wire: Bytes = list.with_capacity(4096)
+        let mut head = std.http1.head()
+        while std.http1.request(wire, mut head) != Complete {
+            match host.recv_bounded(mut rx, mut wire, 4096 - list.len(wire), until) {
+                Ok(0) | Error(_) => return,
+                Ok(_) => {},
+            }
+        }
+        let (lo, hi, tag) = paced_request(wire, head)
+        let version = if host.mono_ns(clock) < replaced {
+            1u64
+        } else {
+            2u64
+        }
+        let mut reply: Bytes = list.new()
+        if list.len(tag) != 0 && tag != string.as_bytes("\"e\(version)\"") {
+            reply = string.into_bytes(
+                "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\n\r\n",
+            )
+        } else {
+            let fields = "HTTP/1.1 206 Partial Content\r\nETag: \"e\(version)\"\r\nContent-Range: bytes \(lo)-\(hi - 1)/16777216\r\nContent-Length: \(hi - lo)\r\n\r\n"
+            reply = list.with_capacity(string.byte_len(fields) + (hi - lo))
+            list.append(mut reply, string.as_bytes(fields))
+            for at in lo .. hi {
+                list.push(mut reply, paced_byte(version, at))
+            }
+        }
+        let mut at = 0u64
+        while at < list.len(reply) {
+            let mut stop = order.min(at + step, list.len(reply))
+            while at < stop {
+                match host.send_pair(mut tx, list.slice(reply, at, stop), b"", until) {
+                    Ok(n) => {
+                        at += n
+                    },
+                    Error(_) => return,
+                }
+            }
+            if at < list.len(reply) {
+                host.sleep_until(clock, host.mono_ns(clock) + 5000000)
+            }
+        }
+    }
+}
+
+// The second connection moves 40 MiB/s, every other one 8 MiB/s.
+fn paced_peer(take job: PacedPeer) waits {
+    let PacedPeer(listener: take site, clock, tasks, end, replaced) = take job
+    let mut listener = take site
+    let mut open: List[Task[()]] = list.new()
+    while let Ok((take conn, _)) = host.accept(mut listener, At(clock, end)) {
+        let step = if list.len(open) == 1 {
+            209715u64
+        } else {
+            41943u64
+        }
+        list.push(
+            mut open,
+            task.spawn(
+                tasks,
+                bytes 16777216,
+                (take conn, clock, end, replaced, step),
+                paced_replies,
+            ),
+        )
+    }
+    for take served in take open {
+        result.unwrap(task.join(take served))
+    }
+}
+
+// Reads both halves of the object on two lanes, each behind a two-byte prefix, and
+// returns the results and how long they took.
+fn paced_halves(
+    tasks: Tasks,
+    revision: s3.Revision,
+    replaced: u64,
+) -> (List[(Result[s3.Meta, s3.Error], Bytes)], u64) waits {
+    let (take world, clock) = std.sim.world.new(1, 0, signed_at)
+    let (n, take port) = provide.net(bytes 65536)
+    let driver = task.spawn(tasks, bytes 65536, take world, live_clock)
+    let link = task.spawn(tasks, bytes 8388608, (take port, n, clock, tasks), paced_net)
+    let end = host.mono_ns(clock) + 60000000000
+    let (take site, _) = result.unwrap(host.listen(n, Addr(ip: V4(127, 0, 0, 1), port: 8080), 8))
+    let peer = task.spawn(
+        tasks,
+        bytes 134217728,
+        PacedPeer(listener: take site, clock, tasks, end, replaced),
+        paced_peer,
+    )
+    let root = result
+        .unwrap(secret.seal(string.into_bytes("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"), "kdf"))
+    let mut client = result
+        .unwrap(s3.start(
+        n,
+        tasks,
+        s3.Bucket(
+            endpoint: "http://s3.test:8080",
+            aws_region: "us-east-1",
+            bucket: "bucket",
+            prefix: "",
+            style: Path,
+        ),
+        cred.from_secret("AKIAIOSFODNN7EXAMPLE", take root, ""),
+        None,
+        System,
+        clock,
+        provide.random(13),
+        s3.LaneConfig(requested_lanes: 4, lane_bytes: 16777216),
+        end,
+    ))
+    let mut ranges: List[s3.GetRange] = list.with_capacity(2)
+    for half in 0u64 .. 2 {
+        let mut buffer: Bytes = list.with_capacity(8388610)
+        list.append(mut buffer, b"ab")
+        list.push(
+            mut ranges,
+            s3.GetRange(
+                revision,
+                key: "object",
+                lo: half * 8388608,
+                hi: (half + 1) * 8388608,
+                buffer: take buffer,
+                deadline: end,
+            ),
+        )
+    }
+    let began = host.mono_ns(clock)
+    let rows = s3.fetch_ranges(mut client, take ranges, 2)
+    let elapsed = host.mono_ns(clock) - began
+    let _ = take client
+    result.unwrap(task.join(take peer))
+    result.unwrap(task.join(take link))
+    result.unwrap(task.join(take driver))
+    (take rows, elapsed)
+}
+
+fn paced_tag(version: u64) -> s3.ETag {
+    let mut octets: Inline[u8, 64] = [0; 64]
+    let text = "\"e\(version)\""
+    for i in 0u64 .. 4 {
+        octets[i] = string.as_bytes(text)[i]
+    }
+    s3.ETag(octets, len: 4)
+}
+
+fn paced_half(data: Bytes, half: u64, version: u64) -> bool {
+    if list.len(data) != 8388610 || list.slice(data, 0, 2) != b"ab" {
+        return false
+    }
+    for i in 0u64 .. 8388608 {
+        if data[i + 2] != paced_byte(version, half * 8388608 + i) {
+            return false
+        }
+    }
+    true
+}
+
+@test
+fn an_idle_lane_takes_the_tail_of_a_slower_range(tasks: Tasks) -> Result[(), ()] waits {
+    // 16 MiB at 8 and 40 MiB/s together take 333 ms. The slow lane alone needs 1 s for its half.
+    let (rows, elapsed) = paced_halves(tasks, Latest, 60000000000)
+    for half in 0u64 .. 2 {
+        assert(result.is_ok(rows[half].0) && paced_half(rows[half].1, half, 1))
+    }
+    assert(elapsed < 450000000)
+    Ok(())
+}
+
+@test
+fn a_shared_range_never_mixes_two_versions_of_its_object(tasks: Tasks) -> Result[(), ()] waits {
+    // The object changes after both reads began and before the fast lane takes over at 200 ms.
+    let (latest_rows, _) = paced_halves(tasks, Latest, 100000000)
+    let mut newer = 0u64
+    for half in 0u64 .. 2 {
+        let version = if paced_half(latest_rows[half].1, half, 2) {
+            newer += 1
+            2u64
+        } else {
+            1u64
+        }
+        let Ok(meta) = latest_rows[half].0 else {
+            return Error(())
+        }
+        assert(meta.etag == paced_tag(version))
+        assert(paced_half(latest_rows[half].1, half, version))
+    }
+    assert(newer == 1)
+    let (pinned, _) = paced_halves(tasks, IfMatch(paced_tag(1), 16777216), 100000000)
+    for (outcome, data) in pinned {
+        let Error(Precondition) = outcome else {
+            return Error(())
+        }
+        assert(data == b"ab")
+    }
+    Ok(())
+}
+
 // One-way TCP black hole (std.sim.net.black_hole) on s3's idle HTTP connection pool per lane:
 // verifies deadline enforcement after local write acceptance, uncertain reporting without
 // silent retry corruption on mutating writes, eviction of the stalled lane connection so a
