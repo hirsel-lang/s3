@@ -24,8 +24,8 @@ jobs:
           persist-credentials: false
       - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@2539bbe784d09a2adb3938eebacefaf711d8a0f7
         with:
-          seed: bootstrap-bc88102a
-          sha256: 06ed1dddb9e7277087df3d1a9520a269082dcf9b736a6c70953af0351ce8bd0e
+          seed: bootstrap-5683294f
+          sha256: d948ca994e851081428606a76802daf3e5e62cc25d5bd78cb34c2663e32287f9
       - name: Install the oracle client
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"

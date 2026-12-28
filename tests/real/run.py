@@ -246,8 +246,8 @@ api_bind_addr = "127.0.0.1:13903"
             shutil.copy2(self.opts.consumer, self.work / "consumer")
             return
         if self.cloud:
-            net = ("Net=Resolve *;Connect 0.0.0.0/0 443-443 public;"
-                   "Connect 2000::/3 443-443 public;Tls * 443-443 System")
+            net = ("Net=Resolve *;Connect 0.0.0.0/0 443-443 except non-global;"
+                   "Connect 2000::/3 443-443 except non-global;Tls * 443-443 System")
         else:
             digest = hashlib.sha256((self.work / "in" / "ca.pem").read_bytes()).hexdigest()
             port = SERVER_PORT[self.server]
