@@ -4,6 +4,7 @@ pkg_v1.Workspace(
         name: "hirsel.ai/s3",
         version: "2.1.1",
         min_hirsel: "0.6.0",
+        license: Some("MIT AND Apache-2.0"),
         description: Some(
             "Amazon S3 client with AWS Signature Version 4, conditional writes, multipart uploads, ranged reads, an object route over HTTP, and a simulated S3 bucket for laws.",
         ),
@@ -28,6 +29,7 @@ pkg_v1.Workspace(
             ("lifecycle_xml.hirsel", "lifecycle_xml"),
             ("protection.hirsel", "protection"),
         ],
+        assets: Some(["NOTICES.md"]),
         dependencies: [
             (
                 "aws_sigv4",
