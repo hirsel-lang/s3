@@ -27,19 +27,19 @@ fn only_space(b: Bytes) -> bool noalloc {
     true
 }
 
-fn allowed_attributes(el: xml.Element, root: bool) -> bool {
-    let n = list.len(el.attributes)
+fn allowed_attributes(doc: xml.Document, at: u64, root: bool) -> bool {
+    let n = xml.node_attributes(doc, at)
     if n == 0 {
         return true
     }
     root
         && n == 1
-        && el.attributes[0].name.qualified == "xmlns"
-        && el.attributes[0].value == S3_NAMESPACE
+        && xml.node_attribute_name(doc, at, 0).qualified == "xmlns"
+        && xml.node_attribute_value(doc, at, 0) == S3_NAMESPACE
 }
 
 fn convert(
-    nodes: List[xml.Node],
+    doc: xml.Document,
     index: u64,
     depth: u64,
     mut elements: u64,
@@ -47,28 +47,29 @@ fn convert(
     if depth >= MAX_DEPTH || elements >= MAX_ELEMENTS {
         return Error(PolicyLimit)
     }
-    let node = nodes[index]
-    let Tag(el) = node.content else {
+    let Tag = xml.node_kind(doc, index) else {
         return Error(MalformedPolicy)
     }
-    if el.name.prefix != "" || !allowed_attributes(el, depth == 0) {
+    let name = xml.node_name(doc, index)
+    if name.prefix != "" || !allowed_attributes(doc, index, depth == 0) {
         return Error(UnknownPolicyField)
     }
     elements += 1
     let mut children: List[Element] = list.new()
     let mut text = string.new()
     let mut has_non_space = false
-    let mut child = node.first_child
+    let mut child = xml.node_child(doc, index)
     while let Some(ci) = child {
-        match nodes[ci].content {
-            Tag(_) => {
+        match xml.node_kind(doc, ci) {
+            Tag => {
                 if has_non_space {
                     return Error(MalformedPolicy)
                 }
-                let parsed = convert(nodes, ci, depth + 1, mut elements)?
+                let parsed = convert(doc, ci, depth + 1, mut elements)?
                 list.push(mut children, take parsed)
             },
-            Characters(chunk) => {
+            Characters => {
+                let chunk = xml.node_text(doc, ci)
                 if !only_space(string.as_bytes(chunk)) {
                     if list.len(children) != 0 {
                         return Error(MalformedPolicy)
@@ -79,14 +80,14 @@ fn convert(
                     string.push(mut text, chunk)
                 }
             },
-            Remark(_) | InstructionNode(_) => return Error(MalformedPolicy),
+            Remark | InstructionNode => return Error(MalformedPolicy),
         }
-        child = nodes[ci].next_sibling
+        child = xml.node_next(doc, ci)
     }
     if list.len(children) != 0 {
         string.clear(mut text)
     }
-    Ok(Element(name: clone(el.name.local), text: take text, children: take children))
+    Ok(Element(name: clone(name.local), text: take text, children: take children))
 }
 
 pkg fn document(octets: Bytes) -> Result[Element, Reason] {
@@ -137,17 +138,16 @@ pkg fn document(octets: Bytes) -> Result[Element, Reason] {
                 | xml.ParserFailed,
         ) => return Error(MalformedPolicy),
     }
-    let nodes = xml.nodes(doc)
     let root_index = xml.root(doc)
     let mut top: Option[u64] = Some(0)
     while let Some(i) = top {
         if i != root_index {
             return Error(MalformedPolicy)
         }
-        top = nodes[i].next_sibling
+        top = xml.node_next(doc, i)
     }
     let mut elements = 0u64
-    convert(nodes, root_index, 0, mut elements)
+    convert(doc, root_index, 0, mut elements)
 }
 
 pkg fn scalar(node: Element) -> Result[String, Reason] {

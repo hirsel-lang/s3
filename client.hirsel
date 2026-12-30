@@ -1457,7 +1457,15 @@ fn read_listing(
 ) -> Result[(), Error] {
     loop {
         match xml.step(mut parser) {
-            Ok(Some(token)) => apply_listing_token(mut state, parser, token, mut entries)?,
+            Ok(Some(token)) => {
+                apply_listing_token(mut state, parser, token, mut entries)?
+                if let Opened = token {
+                    if xml.leaf(mut parser) {
+                        apply_listing_token(mut state, parser, Characters, mut entries)?
+                        apply_listing_token(mut state, parser, Closed, mut entries)?
+                    }
+                }
+            },
             Ok(None) => return Ok(()),
             Error(e) => return Error(listing_xml_error(e)),
         }

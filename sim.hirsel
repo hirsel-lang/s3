@@ -1157,15 +1157,15 @@ fn only_xml_space(text: String) -> bool noalloc {
     true
 }
 
-fn leaf_text(nodes: List[xml.Node], index: u64) -> Option[String] {
+fn leaf_text(doc: xml.Document, index: u64) -> Option[String] {
     let mut out = string.new()
-    let mut child = nodes[index].first_child
+    let mut child = xml.node_child(doc, index)
     while let Some(ci) = child {
-        match nodes[ci].content {
-            Characters(chunk) => string.push(mut out, chunk),
-            xml.Tag(..) | xml.Remark(..) | xml.InstructionNode(..) => return None,
+        match xml.node_kind(doc, ci) {
+            Characters => string.push(mut out, xml.node_text(doc, ci)),
+            Tag | Remark | InstructionNode => return None,
         }
-        child = nodes[ci].next_sibling
+        child = xml.node_next(doc, ci)
     }
     Some(take out)
 }
@@ -1174,48 +1174,45 @@ fn gather(upload: Upload, raw: Bytes, max_body: u64) -> Result[Bytes, String] {
     let Ok(doc) = xml.parse(clone(raw), xml_reply.reply_limits(list.len(raw))) else {
         return Error(string.from("MalformedXML"))
     }
-    let nodes = xml.nodes(doc)
     let root_index = xml.root(doc)
-    let Tag(root) = nodes[root_index].content else {
-        return Error(string.from("MalformedXML"))
-    }
-    if root.name.local != "CompleteMultipartUpload" {
+    if xml.node_name(doc, root_index).local != "CompleteMultipartUpload" {
         return Error(string.from("MalformedXML"))
     }
     let mut previous = 0u64
     let mut total = 0u64
     let mut selected: List[u64] = list.new()
-    let mut child = nodes[root_index].first_child
+    let mut child = xml.node_child(doc, root_index)
     while let Some(ci) = child {
-        match nodes[ci].content {
-            Characters(text) => if !only_xml_space(text) {
+        match xml.node_kind(doc, ci) {
+            Characters => if !only_xml_space(xml.node_text(doc, ci)) {
                 return Error(string.from("MalformedXML"))
             },
-            Tag(part) if part.name.local == "Part" => {
+            Tag if xml.node_name(doc, ci).local == "Part" => {
                 let mut part_number: Option[String] = None
                 let mut part_etag: Option[String] = None
-                let mut field = nodes[ci].first_child
+                let mut field = xml.node_child(doc, ci)
                 while let Some(fi) = field {
-                    match nodes[fi].content {
-                        Characters(text) => if !only_xml_space(text) {
+                    match xml.node_kind(doc, fi) {
+                        Characters => if !only_xml_space(xml.node_text(doc, fi)) {
                             return Error(string.from("MalformedXML"))
                         },
-                        Tag(f) if f.name.local == "PartNumber" && part_number == None => {
-                            let Some(take v) = leaf_text(nodes, fi) else {
+                        Tag if xml.node_name(doc, fi).local == "PartNumber"
+                            && part_number == None => {
+                            let Some(take v) = leaf_text(doc, fi) else {
                                 return Error(string.from("MalformedXML"))
                             }
                             part_number = Some(take v)
                         },
-                        Tag(f) if f.name.local == "ETag" && part_etag == None => {
-                            let Some(take v) = leaf_text(nodes, fi) else {
+                        Tag if xml.node_name(doc, fi).local == "ETag" && part_etag == None => {
+                            let Some(take v) = leaf_text(doc, fi) else {
                                 return Error(string.from("MalformedXML"))
                             }
                             part_etag = Some(take v)
                         },
-                        Remark(_) | InstructionNode(_) => {},
-                        xml.Tag(..) => return Error(string.from("MalformedXML")),
+                        Remark | InstructionNode => {},
+                        Tag => return Error(string.from("MalformedXML")),
                     }
-                    field = nodes[fi].next_sibling
+                    field = xml.node_next(doc, fi)
                 }
                 let (Some(number), Some(expected)) = (take part_number, take part_etag) else {
                     return Error(string.from("MalformedXML"))
@@ -1239,10 +1236,10 @@ fn gather(upload: Upload, raw: Bytes, max_body: u64) -> Result[Bytes, String] {
                 list.push(mut selected, n)
                 previous = n
             },
-            Remark(_) | InstructionNode(_) => {},
-            xml.Tag(..) => return Error(string.from("MalformedXML")),
+            Remark | InstructionNode => {},
+            Tag => return Error(string.from("MalformedXML")),
         }
-        child = nodes[ci].next_sibling
+        child = xml.node_next(doc, ci)
     }
     if previous == 0 {
         return Error(string.from("MalformedXML"))
