@@ -17,12 +17,12 @@ type LawNetwork: send {
     network: Net
 }
 
-fn law_clock(take input: std.sim.world.World) waits {
+fn law_clock(take input: std.sim.world.World) {
     let mut world = take input
     std.sim.world.run(mut world)
 }
 
-fn law_network(take input: LawNetwork) waits {
+fn law_network(take input: LawNetwork) {
     let LawNetwork(port: take port, clock: time, window: window, seed, tasks, network) = take input
     let config = std.sim.net.Config(queue_bytes: window, fragment_bytes: window, latency_ns: 0)
     let mut plan = std.sim.world.plan(seed)
@@ -33,8 +33,8 @@ fn law_network(take input: LawNetwork) waits {
 // `(network)` law: runs `law` on it, then stops the network and the clock.
 pub fn on_network(
     tasks: Tasks,
-    law: scoped fn(Net, Clock, Tasks) -> bool waits,
-) -> Result[(), ()] waits {
+    law: scoped fn(Net, Clock, Tasks) -> bool,
+) -> Result[(), ()] {
     let (world, time) = std.sim.world.new(1, 0, 0)
     let driver = task.spawn(tasks, bytes 65536, take world, law_clock)
     let verdict = on_network_with_clock(tasks, time, law)
@@ -45,8 +45,8 @@ pub fn on_network(
 pub fn on_network_with_clock(
     tasks: Tasks,
     time: Clock,
-    law: scoped fn(Net, Clock, Tasks) -> bool waits,
-) -> Result[(), ()] waits {
+    law: scoped fn(Net, Clock, Tasks) -> bool,
+) -> Result[(), ()] {
     let (network, port) = provide.net(bytes 65536)
     let server = task.spawn(
         tasks,

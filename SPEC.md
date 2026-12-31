@@ -571,7 +571,7 @@ type Blobs: send {
     token: String
 }
 
-fn blob(req: std.http.Request, scratch: Region, mut out: std.http.Responder, s: Blobs) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+fn blob(req: std.http.Request, scratch: Region, mut out: std.http.Responder, s: Blobs) -> Result[std.http.Outcome, std.http.HandlerError] {
     let access: s3.serve.Access = match (std.http.field(req, b"authorization"), std.http.capture(req, "key")) {
         (Some(token), Some(key)) if token == string.as_bytes(s.token) => Granted(string.from(key)),
         _ => Denied,
@@ -701,9 +701,9 @@ at its own address on the service's `Net`, and the service tells nodes apart
 by that address.
 
 ```hirsel
-pub fn join(n: Net, address: Addr) -> Result[(), NetError] waits
-pub fn cut(n: Net, address: Addr) -> Result[(), NetError] waits
-pub fn restore(n: Net, address: Addr) -> Result[(), NetError] waits
+pub fn join(n: Net, address: Addr) -> Result[(), NetError]
+pub fn cut(n: Net, address: Addr) -> Result[(), NetError]
+pub fn restore(n: Net, address: Addr) -> Result[(), NetError]
 ```
 
 `join` makes `address` accepted by the service on `n` as well as its

@@ -445,7 +445,7 @@ fn request(r: Reader) -> Result[std.http_client.Request, UnknownReason] {
     ))
 }
 
-fn open(r: Reader, deadline: u64) -> Result[std.http_client.Connection, UnknownReason] waits {
+fn open(r: Reader, deadline: u64) -> Result[std.http_client.Connection, UnknownReason] {
     let ips = s3.resolve_ips(r.network, r.clock, r.server.name, deadline, 32) ?=> ResolveFailure
     let mut error: std.http_client.Error = Connect(Reset)
     for ip in ips {
@@ -521,7 +521,7 @@ fn response_metadata(
     Ok(minimum)
 }
 
-fn exchange(r: Reader, prefix: String, deadline: u64) -> Result[Outcome, UnknownReason] waits {
+fn exchange(r: Reader, prefix: String, deadline: u64) -> Result[Outcome, UnknownReason] {
     let wire = request(r)?
     let mut c = open(r, deadline)?
     if cred.expired(r.clock, r.credentials.expires_ns) {
@@ -572,7 +572,7 @@ fn exchange(r: Reader, prefix: String, deadline: u64) -> Result[Outcome, Unknown
     Ok(take outcome)
 }
 
-pkg fn inspect(r: Reader, prefix: String, deadline: u64) -> Outcome waits {
+pkg fn inspect(r: Reader, prefix: String, deadline: u64) -> Outcome {
     if !string.ends_with(prefix, "/") || string.byte_len(prefix) > 1024 {
         return Unknown(InvalidPrefix)
     }

@@ -124,7 +124,7 @@ pub fn serve(
     objects: s3.Opener,
     take access: Access,
     limits: Limits,
-) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+) -> Result[std.http.Outcome, std.http.HandlerError] {
     let Granted(take key) = take access else {
         return std.http.empty_reply(403, false)
     }

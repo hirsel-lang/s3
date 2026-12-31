@@ -73,7 +73,7 @@ pub fn spec(seed: u64) -> Spec noalloc {
 
 // Starts the virtual world, its clock driver and the bucket. `finish` stops
 // all three once every client started on the bucket's endpoint is dropped.
-pub fn start(tasks: Tasks, real: Clock, take s: Spec) -> Bucket waits {
+pub fn start(tasks: Tasks, real: Clock, take s: Spec) -> Bucket {
     let (ready, wait_ready): (Sender[Ready], Receiver[Ready]) = channel.new(1u64)
     let (stop, stopping): (Sender[()], Receiver[()]) = channel.new(1u64)
     let driver = task.spawn(
@@ -93,7 +93,7 @@ pub fn start(tasks: Tasks, real: Clock, take s: Spec) -> Bucket waits {
 
 // Serves the bucket on a clock the caller already drives: a second bucket in
 // another law's world, or a world the law pauses itself.
-pub fn serve(tasks: Tasks, time: Clock, take s: Spec) -> (sim.Endpoint, Task[sim.Report]) waits {
+pub fn serve(tasks: Tasks, time: Clock, take s: Spec) -> (sim.Endpoint, Task[sim.Report]) {
     let (take config, take plan, server_bytes) = server_setup(take s)
     sim.start_service(tasks, take config, take plan, time, QUEUE_BYTES, server_bytes)
 }
@@ -160,7 +160,7 @@ pub const TASK_FAILED: String = "s3.bucket.finish: the bucket's "
 // The driver holds the server's port, so a server that failed has only
 // sealed it: the client query answers `Reset`, and joining the server
 // reports the server's own failure.
-pub fn finish(take b: Bucket) -> sim.Report waits {
+pub fn finish(take b: Bucket) -> sim.Report {
     let Bucket(endpoint, server: take server, driver: take driver, stop: take stop, ..) = take b
     match sim.clients_open(endpoint) {
         Ok(false) | Error(Reset) => (),
@@ -212,7 +212,7 @@ fn joined[R: send](what: String, take r: Result[R, JoinError]) -> R {
 // stops the server itself: a server left to end at the run's idleness would take
 // every other idle simulated server with it, such as the law's disk. The driver
 // holds the server's port until `finish` releases it.
-fn drive(take input: Driver) waits {
+fn drive(take input: Driver) {
     let Driver(seed, ready: take ready, stop: take stop, real) = take input
     let (initial, time) = std.sim.world.new(seed, 0, 1369353600000)
     let (network, take port) = provide.net(bytes QUEUE_BYTES)

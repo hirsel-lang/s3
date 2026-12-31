@@ -285,7 +285,7 @@ fn read_u32(b: Bytes, at: u64) -> u64 noalloc {
 
 // Appends exactly `n` bytes to `into`, whose spare capacity holds them. False
 // when the stream ends or fails first.
-fn read_exact(mut input: ReadHalf, mut into: Bytes, n: u64) -> bool waits {
+fn read_exact(mut input: ReadHalf, mut into: Bytes, n: u64) -> bool {
     let goal = list.len(into) + n
     while list.len(into) < goal {
         match host.recv_bounded(mut input, mut into, goal - list.len(into), Never) {
@@ -297,7 +297,7 @@ fn read_exact(mut input: ReadHalf, mut into: Bytes, n: u64) -> bool waits {
     true
 }
 
-fn write_all(mut output: WriteHalf, head: Bytes, tail: Bytes) -> bool waits {
+fn write_all(mut output: WriteHalf, head: Bytes, tail: Bytes) -> bool {
     let total = list.len(head) + list.len(tail)
     let mut sent = 0u64
     while sent < total {
@@ -335,7 +335,7 @@ fn frame_head(mut s: Stream, body_len: u64, raw_len: u64) -> bool {
 
 // Reads one frame's header and body into `s.frame` and returns the body's
 // start and the raw length. A length over its bound ends the link.
-fn frame_read(mut s: Stream) -> Option[u64] waits {
+fn frame_read(mut s: Stream) -> Option[u64] {
     list.clear(mut s.frame)
     if !read_exact(mut s.input, mut s.frame, FRAME_HEAD) {
         return None
@@ -353,7 +353,7 @@ fn frame_read(mut s: Stream) -> Option[u64] waits {
 }
 
 // Reads and drops `n` raw bytes, through the frame buffer.
-fn skip_raw(mut s: Stream, n: u64) -> bool waits {
+fn skip_raw(mut s: Stream, n: u64) -> bool {
     let mut left = n
     while left != 0 {
         list.clear(mut s.frame)
@@ -528,7 +528,7 @@ fn end_slot(mut st: AdmissionState, link: LinkId) -> bool {
 // Grants lanes to asks in arrival order, skipping an ask no lane can serve
 // yet. An ask still waiting at its deadline is refused, and a pin ends
 // `pin_ns` after its grant.
-fn admission_loop(take setup: Admission) waits {
+fn admission_loop(take setup: Admission) {
     let Admission(
         clock,
         input: take input,
@@ -800,7 +800,7 @@ pub fn link_open(mut pool: LanePool, link: LinkId) -> bool {
 }
 
 /// Ends every link and returns the pool's client.
-pub fn finish_pool(take pool: LanePool) -> Client waits {
+pub fn finish_pool(take pool: LanePool) -> Client {
     let LanePool(
         client: take client,
         admission: take admission,
@@ -1037,7 +1037,7 @@ resource type Flight: send {
     let _ = channel.send(flight.admission, Free(flight.lane))
 }
 
-fn server_receive(mut wire: ServerWire) -> Option[LinkCall] waits {
+fn server_receive(mut wire: ServerWire) -> Option[LinkCall] {
     match wire {
         OnInbox(inbox, _) => match conn.receive(inbox) {
             Ok(take call) => Some(take call),
@@ -1083,7 +1083,7 @@ fn server_receive(mut wire: ServerWire) -> Option[LinkCall] waits {
     }
 }
 
-fn server_send(mut wire: ServerWire, take reply: LinkReply) -> bool waits {
+fn server_send(mut wire: ServerWire, take reply: LinkReply) -> bool {
     match wire {
         OnInbox(_, replies) => match conn.send(replies, take reply) {
             Ok(()) => true,
@@ -1111,7 +1111,7 @@ fn server_send(mut wire: ServerWire, take reply: LinkReply) -> bool waits {
     }
 }
 
-fn link_loop(take setup: (LinkServer, ServerWire)) waits {
+fn link_loop(take setup: (LinkServer, ServerWire)) {
     let (take server, take wire) = take setup
     let mut s = take server
     let mut w = take wire
@@ -1136,11 +1136,11 @@ fn link_loop(take setup: (LinkServer, ServerWire)) waits {
     let _ = take leaving
 }
 
-fn reply_done(mut w: ServerWire, take outcome: LinkOutcome) -> bool waits {
+fn reply_done(mut w: ServerWire, take outcome: LinkOutcome) -> bool {
     server_send(mut w, Done(take outcome))
 }
 
-fn ask_lane(s: LinkServer, deadline: u64, pin: bool) -> Grant waits {
+fn ask_lane(s: LinkServer, deadline: u64, pin: bool) -> Grant {
     let (asker, granted): (Sender[Grant], Receiver[Grant]) = channel.new(1)
     if let Error(_) = channel.send(s.admission, Ask(s.link, deadline, pin, s.pin_ns, take asker)) {
         return Ended
@@ -1151,7 +1151,7 @@ fn ask_lane(s: LinkServer, deadline: u64, pin: bool) -> Grant waits {
     }
 }
 
-fn serve_pin(mut s: LinkServer, mut w: ServerWire, wait_ns: u64) -> bool waits {
+fn serve_pin(mut s: LinkServer, mut w: ServerWire, wait_ns: u64) -> bool {
     let deadline = int.saturating_add(host.mono_ns(s.clock), wait_ns)
     let outcome = match ask_lane(s, deadline, true) {
         Lane(_) => Pinned,
@@ -1161,7 +1161,7 @@ fn serve_pin(mut s: LinkServer, mut w: ServerWire, wait_ns: u64) -> bool waits {
     reply_done(mut w, take outcome)
 }
 
-fn serve_call(mut s: LinkServer, mut w: ServerWire, take request: LinkRequest) -> bool waits {
+fn serve_call(mut s: LinkServer, mut w: ServerWire, take request: LinkRequest) -> bool {
     let wait_ns = request.wait_ns
     let issued = host.mono_ns(s.clock)
     let mut job = match link_job(s, take request, issued) {
@@ -1252,7 +1252,7 @@ fn serve_call(mut s: LinkServer, mut w: ServerWire, take request: LinkRequest) -
     }
 }
 
-fn finish_call(mut w: ServerWire, take reply: Reply) -> bool waits {
+fn finish_call(mut w: ServerWire, take reply: Reply) -> bool {
     let Reply(result: take result, data: take data, entries: take entries, ..) = take reply
     if list.len(data) != 0 {
         if !server_send(mut w, Data(take data)) {
@@ -1732,7 +1732,7 @@ pub fn relayed(
     ))
 }
 
-fn relay_loop(take setup: RelayLane) waits {
+fn relay_loop(take setup: RelayLane) {
     let RelayLane(end: take end, clock, input: take input, output: take output) = take setup
     let mut wire = match take end {
         Local(take calls, take replies) => OnClient(take calls, take replies),
@@ -1779,7 +1779,7 @@ fn relay_loop(take setup: RelayLane) waits {
     }
 }
 
-fn relay_send(mut wire: RelayWire, take call: LinkCall, raw: Bytes) -> bool waits {
+fn relay_send(mut wire: RelayWire, take call: LinkCall, raw: Bytes) -> bool {
     match wire {
         OnClient(calls, _) => {
             let item: LinkCall = match take call {
@@ -1819,7 +1819,7 @@ fn relay_receive(
     mut wire: RelayWire,
     mut data: Bytes,
     mut local: Option[Error],
-) -> Option[LinkReply] waits {
+) -> Option[LinkReply] {
     match wire {
         OnClient(_, replies) => match conn.receive(replies) {
             Ok(Data(take arrived)) => {
@@ -1862,7 +1862,7 @@ fn relay_receive(
     }
 }
 
-fn relay_pin(mut wire: RelayWire, wait_ns: u64) -> Result[(), Error] waits {
+fn relay_pin(mut wire: RelayWire, wait_ns: u64) -> Result[(), Error] {
     if !relay_send(mut wire, Pin(wait_ns), list.new()) {
         return Error(Retriable(Cancelled))
     }
@@ -1890,7 +1890,7 @@ fn relay_pin(mut wire: RelayWire, wait_ns: u64) -> Result[(), Error] waits {
     }
 }
 
-fn relay_job(mut wire: RelayWire, clock: Clock, mut job: Job) -> Result[Value, Error] waits {
+fn relay_job(mut wire: RelayWire, clock: Clock, mut job: Job) -> Result[Value, Error] {
     let code = if job.op == S3ListObjects && job.attempts_max == 1 {
         LINK_LIST_ONCE
     } else {
@@ -2072,7 +2072,7 @@ pub fn linked(c: Client) -> bool noalloc {
 /// link's end, or the pool's pin term. With no ordinary lane free by
 /// `deadline_ns` it answers `Retriable(Lanes)` and nothing is sent. A direct
 /// client is refused as `Fatal(Malformed)`.
-pub fn pin_lane(mut c: Client, deadline_ns: u64) -> Result[(), Error] waits {
+pub fn pin_lane(mut c: Client, deadline_ns: u64) -> Result[(), Error] {
     if !c.requests.linked {
         return Error(Fatal(Malformed))
     }
@@ -2091,7 +2091,7 @@ pub fn pin_lane(mut c: Client, deadline_ns: u64) -> Result[(), Error] waits {
 }
 
 /// Releases this relayed client's pinned lane, if it holds one.
-pub fn unpin_lane(mut c: Client) waits {
+pub fn unpin_lane(mut c: Client) {
     if c.requests.linked {
         let _ = channel.send(c.requests.lanes[0].input, Unhold)
     }

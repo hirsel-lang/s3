@@ -244,7 +244,7 @@ pub fn start_request(
     wire: std.http_client.Request,
     deadline: u64,
     mut seen: AttemptObservation,
-) -> Result[(), std.http_client.Error] waits {
+) -> Result[(), std.http_client.Error] {
     let started = std.http_client.start(mut c, wire, deadline)
     seen.started = std.http_client.request_started(c)
     started

@@ -85,7 +85,7 @@ type Started: send {
     random: Random
 }
 
-fn run_start(take s: Started) -> bool waits {
+fn run_start(take s: Started) -> bool {
     let Started(
         probe: take p,
         bucket: take bucket,
@@ -114,7 +114,7 @@ fn run_start(take s: Started) -> bool waits {
     }
 }
 
-fn admits(p: Probe, limit: u64) -> bool waits {
+fn admits(p: Probe, limit: u64) -> bool {
     let started = Started(
         probe: p,
         bucket: shaped_bucket(p.shape),
@@ -131,7 +131,7 @@ fn admits(p: Probe, limit: u64) -> bool waits {
     }
 }
 
-fn least(p: Probe) -> u64 waits {
+fn least(p: Probe) -> u64 {
     let mut low = 0u64
     let mut high = 67108864u64
     while low < high limit int.saturating_sub(high, low) {
@@ -151,7 +151,7 @@ fn lanes_mac() -> Secret[Bytes] {
     result.unwrap(secret.seal(take owned, "mac"))
 }
 
-fn run_lanes_clock(take w: std.sim.world.World) waits {
+fn run_lanes_clock(take w: std.sim.world.World) {
     let mut world = take w
     std.sim.world.run(mut world)
 }
@@ -164,7 +164,7 @@ fn run_lanes_clock(take w: std.sim.world.World) waits {
 // admitted at the reservation and refused one byte below it, whatever the
 // lengths of the endpoint, region, prefix, credentials and roots.
 @test
-fn start_admits_its_reservation(tasks: Tasks, credential: Cred) -> Result[(), String] waits {
+fn start_admits_its_reservation(tasks: Tasks, credential: Cred) -> Result[(), String] {
     let (world, clock) = std.sim.world.new(23, 0, 1369353600000)
     let driver = task.spawn(tasks, bytes 65536, take world, run_lanes_clock)
     let address = net.localhost(8080)
@@ -265,7 +265,7 @@ fn start_admits_its_reservation(tasks: Tasks, credential: Cred) -> Result[(), St
     Ok(())
 }
 
-fn incompatible_s3_peer(take port: Served[NetOp]) waits {
+fn incompatible_s3_peer(take port: Served[NetOp]) {
     let mut peer = take port
     let connect = option.unwrap(provide.next(mut peer))
     let addr = net.localhost(8080)
@@ -284,7 +284,7 @@ fn incompatible_s3_peer(take port: Served[NetOp]) waits {
 }
 
 @test
-fn s3_requires_public_web_receipt(tasks: Tasks, clock: Clock) -> Result[(), ()] waits {
+fn s3_requires_public_web_receipt(tasks: Tasks, clock: Clock) -> Result[(), ()] {
     let mut target = shaped_bucket(Shape(secure: true, long: false))
     let Error(Fatal(Malformed)) = endpoint(target, Simulator) else {
         fail("HTTPS accepted simulator trust")

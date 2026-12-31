@@ -65,7 +65,7 @@ fn pooled(
     reserve: u64,
     links: u64,
     take fault: sim.Fault,
-) -> Fixture waits {
+) -> Fixture {
     let mut faults: List[sim.Fault] = list.with_capacity(64)
     list.push(mut faults, take fault)
     while list.len(faults) < 64 {
@@ -82,7 +82,7 @@ fn pooled_on(
     links: u64,
     take faults: List[sim.Fault],
     bandwidth: Option[sim.Bandwidth],
-) -> Fixture waits {
+) -> Fixture {
     let (world, clock) = std.sim.world.new(29, 0, 1369353600000)
     let driver = task.spawn(tasks, bytes 65536, take world, run_lanes_clock)
     let address = net.localhost(8080)
@@ -152,7 +152,7 @@ fn pooled_on(
     Fixture(pool: take pool, clock, server: take server, driver: take driver)
 }
 
-fn ended_report(take f: Fixture) -> sim.Report waits {
+fn ended_report(take f: Fixture) -> sim.Report {
     let Fixture(pool: take pool, server: take server, driver: take driver, ..) = take f
     let client = finish_pool(take pool)
     let _ = take client
@@ -238,7 +238,7 @@ fn relayed_on(mut f: Fixture, take terms: LinkTerms, seed: u64) -> (LinkId, Clie
 }
 
 @test
-fn list_once_preserves_the_request_bound_over_a_link(tasks: Tasks) -> Result[(), String] waits {
+fn list_once_preserves_the_request_bound_over_a_link(tasks: Tasks) -> Result[(), String] {
     let mut f = pooled(tasks, None, 1, 0, 1, InternalError)
     let (_, client) = relayed_on(mut f, slot_terms(0), 43)
     let mut c = take client
@@ -294,7 +294,7 @@ fn hostile_call(
     calls: core.Client[LinkCall],
     inbox: Inbox[LinkReply],
     take request: LinkRequest,
-) -> Heard waits {
+) -> Heard {
     let mut heard = Heard(outcome: None, keys: list.new())
     if let Error(_) = conn.send(calls, Call(take request)) {
         return take heard
@@ -423,7 +423,7 @@ fn refusal(mut out: String, what: String, i: u64) {
 // Overlapping roots are refused when the link is served. Red when the server
 // checks the root but not the operation, or forwards a path verbatim.
 @test
-fn relayed_link_reaches_only_its_root(tasks: Tasks) -> Result[(), String] waits {
+fn relayed_link_reaches_only_its_root(tasks: Tasks) -> Result[(), String] {
     let mut f = pooled(tasks, Some(string.from("other/secret")), 1, 0, 2, Clean)
     let mut problems = string.new()
     let bad_roots: Inline[
@@ -634,7 +634,7 @@ fn key_call(op: Operation, key: String) -> LinkRequest {
 // them. The oracle is the hand-written key sets below and the bucket's own
 // record. Red when `named` is checked as a root prefix or ignored.
 @test
-fn named_grant_reaches_only_its_keys(tasks: Tasks) -> Result[(), String] waits {
+fn named_grant_reaches_only_its_keys(tasks: Tasks) -> Result[(), String] {
     let mut f = pooled(tasks, None, 1, 0, 1, Clean)
     let mut problems = string.new()
     let mut keys: List[String] = list.with_capacity(3)
@@ -730,7 +730,7 @@ fn numbered_keys(n: u64) -> List[String] {
 // controls, one key and exactly LINK_KEYS_MAX keys, are served. Red when
 // any of these checks is dropped from `grants_valid`.
 @test
-fn malformed_named_grants_are_refused(tasks: Tasks) -> Result[(), String] waits {
+fn malformed_named_grants_are_refused(tasks: Tasks) -> Result[(), String] {
     let mut f = pooled(tasks, None, 1, 0, 2, Clean)
     let mut problems = string.new()
     let mut cases: List[LinkTerms] = list.with_capacity(6)
@@ -820,7 +820,7 @@ fn slow_fetch(
     path: String,
     wait_ns: u64,
     limit: u64,
-) -> SlowRead waits {
+) -> SlowRead {
     let mut request = crafted(S3Fetch, path, "", false)
     request.wait_ns = wait_ns
     request.hi = MAX_U64
@@ -863,7 +863,7 @@ fn whole(read: SlowRead, body: Bytes) -> bool noalloc {
 // Every connection drops 20,300 bytes into a reply, so the second attempt ends
 // with a shorter unsent rest than it began with. Red when that stops the lane.
 @test
-fn link_read_goes_on_after_a_cut_reply(tasks: Tasks) -> Result[(), String] waits {
+fn link_read_goes_on_after_a_cut_reply(tasks: Tasks) -> Result[(), String] {
     let mut faults: List[sim.Fault] = list.with_capacity(1)
     list.push(mut faults, CutResponse(20300))
     let rate = sim.Bandwidth(per_conn_bytes_per_sec: 1000000, total_bytes_per_sec: 0)
@@ -901,7 +901,7 @@ fn link_read_goes_on_after_a_cut_reply(tasks: Tasks) -> Result[(), String] waits
 // pool finishes leaves the pool's only lane free. Red when the outcome of a
 // read can be lost behind its unread chunks.
 @test
-fn slow_link_reader_gets_the_whole_reply(tasks: Tasks) -> Result[(), String] waits {
+fn slow_link_reader_gets_the_whole_reply(tasks: Tasks) -> Result[(), String] {
     let mut f = pooled(tasks, None, 1, 0, 2, Clean)
     let control = pool_control(f.pool)
     let mut problems = string.new()
@@ -997,7 +997,7 @@ fn slow_link_reader_gets_the_whole_reply(tasks: Tasks) -> Result[(), String] wai
 // The oracle is the bucket's record of each PUT and the time it saw it. Red
 // when the reserve serves an ordinary ask, or a pin outlives its term.
 @test
-fn pin_and_reserve(tasks: Tasks) -> Result[(), String] waits {
+fn pin_and_reserve(tasks: Tasks) -> Result[(), String] {
     let pin_ns = 200000000u64
     let mut f = pooled(tasks, None, 2, 1, 3, Clean)
     let control = pool_control(f.pool)
@@ -1154,7 +1154,7 @@ fn run_relayed(take p: RelayProbe) -> bool {
     }
 }
 
-fn relayed_admits(tasks: Tasks, clock: Clock, take end: Option[LinkEnd], limit: u64) -> bool waits {
+fn relayed_admits(tasks: Tasks, clock: Clock, take end: Option[LinkEnd], limit: u64) -> bool {
     // The Random cell, the facts and a local link's call connection are made
     // here, so the probe holds only what the relayed unit admits.
     let calls: Option[core.Client[LinkCall]] = if option.is_some(end) {
@@ -1189,7 +1189,7 @@ fn relayed_admits(tasks: Tasks, clock: Clock, take end: Option[LinkEnd], limit: 
 // Measure local admission including the reply queue and probe both sides
 // of the socket boundary with the same relay worker.
 @test
-fn relayed_admits_its_reservation(tasks: Tasks) -> Result[(), String] waits {
+fn relayed_admits_its_reservation(tasks: Tasks) -> Result[(), String] {
     let (world, clock) = std.sim.world.new(23, 0, 1369353600000)
     let driver = task.spawn(tasks, bytes 65536, take world, run_lanes_clock)
     let reserved = option.unwrap(relayed_reservation(false))
@@ -1248,7 +1248,7 @@ type NetServe: send {
     network: Net
 }
 
-fn serve_net(take input: NetServe) waits {
+fn serve_net(take input: NetServe) {
     let NetServe(port: take port, clock, tasks, network) = take input
     let config = std.sim.net.Config(queue_bytes: 65536, fragment_bytes: 65536, latency_ns: 0)
     let mut plan = std.sim.world.plan(1)
@@ -1256,7 +1256,7 @@ fn serve_net(take input: NetServe) waits {
 }
 
 // Two connected sockets in one process, over the simulated network's listener.
-fn socket_pair(n: Net) -> ((ReadHalf, WriteHalf), (ReadHalf, WriteHalf)) waits {
+fn socket_pair(n: Net) -> ((ReadHalf, WriteHalf), (ReadHalf, WriteHalf)) {
     let (listener, address) = result.unwrap(host.listen(n, net.localhost(0), 4))
     let mut accepting = take listener
     let near = result.unwrap(host.connect(n, address, Never))
@@ -1269,7 +1269,7 @@ type Body: send {
     reads: Receiver[PutRead]
 }
 
-fn serve_body(take input: Body) waits {
+fn serve_body(take input: Body) {
     let Body(text: take text, reads: take reads) = take input
     while let Ok(take read) = channel.receive(reads) {
         let PutRead(offset, length, reply: take back) = take read
@@ -1306,7 +1306,7 @@ fn note(mut problems: String, ok: bool, what: String) {
 
 // One request of each kind the two grants admit, on a relayed client over a
 // socket. Returns what failed.
-fn run_kinds(take k: Kinds) -> String waits {
+fn run_kinds(take k: Kinds) -> String {
     let Kinds(tasks, clock, input: take input, output: take output, random) = take k
     let mut problems = string.new()
     let mut c = match relayed(
@@ -1487,7 +1487,7 @@ fn run_kinds(take k: Kinds) -> String waits {
 }
 
 @test
-fn relayed_stream_admits_its_reservation(tasks: Tasks) -> Result[(), String] waits {
+fn relayed_stream_admits_its_reservation(tasks: Tasks) -> Result[(), String] {
     let mut f = pooled(tasks, None, 1, 0, 2, Clean)
     let (network, net_task) = relay_network(tasks, f.clock)
     let reserved = option.unwrap(relayed_reservation(true))

@@ -108,7 +108,7 @@ fn batch_test_reply(
     count: u64,
     faults: bool,
     download: bool,
-) -> bool waits {
+) -> bool {
     let status = batch_test_answer(request, count, faults, download)
     let Job(
         ticket,
@@ -141,7 +141,7 @@ fn batch_test_reply(
 // the new request is pending, after the caller's initial queue drain.
 fn batch_test_peer(
     take setup: (List[Receiver[LaneMessage]], Sender[LaneEvent], u64, bool, bool),
-) waits {
+) {
     let (take inputs, take output, count, faults, download) = take setup
     let width = list.len(inputs)
     if download {
@@ -305,11 +305,11 @@ fn batch_test_upload(count: u64) -> Upload {
 }
 
 @test
-fn ranges_reorder_skip_invalid_and_ignore_cancelled_tickets(tasks: Tasks) -> Result[(), ()] waits {
+fn ranges_reorder_skip_invalid_and_ignore_cancelled_tickets(tasks: Tasks) -> Result[(), ()] {
     laws_support.holds(ranges_reorder_skip_invalid_and_ignore_cancelled_tickets_holds(tasks))
 }
 
-fn ranges_reorder_skip_invalid_and_ignore_cancelled_tickets_holds(tasks: Tasks) -> bool waits {
+fn ranges_reorder_skip_invalid_and_ignore_cancelled_tickets_holds(tasks: Tasks) -> bool {
     let (clock, hand) = provide.clock(0, 0)
     let (take requests, take inputs, take output) = batch_test_client(clock, 8)
     let peer = task.spawn(
@@ -335,11 +335,11 @@ fn ranges_reorder_skip_invalid_and_ignore_cancelled_tickets_holds(tasks: Tasks) 
 }
 
 @test
-fn multipart_uses_first_input_error_and_reports_failed_abort(tasks: Tasks) -> Result[(), ()] waits {
+fn multipart_uses_first_input_error_and_reports_failed_abort(tasks: Tasks) -> Result[(), ()] {
     laws_support.holds(multipart_uses_first_input_error_and_reports_failed_abort_holds(tasks))
 }
 
-fn multipart_uses_first_input_error_and_reports_failed_abort_holds(tasks: Tasks) -> bool waits {
+fn multipart_uses_first_input_error_and_reports_failed_abort_holds(tasks: Tasks) -> bool {
     let (clock, hand) = provide.clock(0, 0)
     let (take requests, take inputs, take output) = batch_test_client(clock, 8)
     let peer = task.spawn(
@@ -364,11 +364,11 @@ fn multipart_uses_first_input_error_and_reports_failed_abort_holds(tasks: Tasks)
 }
 
 @test
-fn multipart_download_keeps_sparse_buffers_and_first_error(tasks: Tasks) -> Result[(), ()] waits {
+fn multipart_download_keeps_sparse_buffers_and_first_error(tasks: Tasks) -> Result[(), ()] {
     laws_support.holds(multipart_download_keeps_sparse_buffers_and_first_error_holds(tasks))
 }
 
-fn multipart_download_keeps_sparse_buffers_and_first_error_holds(tasks: Tasks) -> bool waits {
+fn multipart_download_keeps_sparse_buffers_and_first_error_holds(tasks: Tasks) -> bool {
     let (clock, hand) = provide.clock(0, 0)
     let (take requests, take inputs, take output) = batch_test_client(clock, 8)
     let peer = task.spawn(
@@ -410,7 +410,7 @@ fn multipart_download_keeps_sparse_buffers_and_first_error_holds(tasks: Tasks) -
     true
 }
 
-fn batch_test_ranges_bound(take input: (Requests, List[GetRange], u64, u64)) -> bool waits {
+fn batch_test_ranges_bound(take input: (Requests, List[GetRange], u64, u64)) -> bool {
     let (take requests, take ranges, room, width) = take input
     let mut c = attach(take requests, None)
     let count = list.len(ranges)
@@ -422,7 +422,7 @@ fn batch_test_ranges_bound(take input: (Requests, List[GetRange], u64, u64)) -> 
     )
 }
 
-fn batch_test_parts_bound(take input: (Requests, Upload, List[Bytes], u64)) -> bool waits {
+fn batch_test_parts_bound(take input: (Requests, Upload, List[Bytes], u64)) -> bool {
     let (take requests, take handle, take bodies, room) = take input
     let mut c = attach(take requests, None)
     let mut u = take handle
@@ -450,7 +450,7 @@ fn batch_test_trial(
     count: u64,
     multipart: bool,
     room: u64,
-) -> bool waits {
+) -> bool {
     let (clock, hand) = provide.clock(0, 0)
     let (take requests, take inputs, take output) = batch_test_client(clock, width)
     let peer = task.spawn(
@@ -499,7 +499,7 @@ fn batch_test_output_rows(count: u64) -> u64 {
 
 // Payloads, the input lists, and multipart receipts are allocated before the
 // bound. Range results allocate their final public row array inside it.
-fn batch_test_scratch_bound(tasks: Tasks, width: u64) -> bool waits {
+fn batch_test_scratch_bound(tasks: Tasks, width: u64) -> bool {
     let room = 128 * width
     for count in [8u64, 32u64, 128u64] {
         if !batch_test_trial(tasks, width, count, false, batch_test_output_rows(count) + room)
@@ -511,24 +511,24 @@ fn batch_test_scratch_bound(tasks: Tasks, width: u64) -> bool waits {
 }
 
 @test
-fn dispatch_scratch_one_lane(tasks: Tasks) -> Result[(), ()] waits {
+fn dispatch_scratch_one_lane(tasks: Tasks) -> Result[(), ()] {
     laws_support.holds(dispatch_scratch_one_lane_holds(tasks))
 }
 
-fn dispatch_scratch_one_lane_holds(tasks: Tasks) -> bool waits {
+fn dispatch_scratch_one_lane_holds(tasks: Tasks) -> bool {
     batch_test_scratch_bound(tasks, 1)
 }
 
 @test
-fn dispatch_scratch_eight_lanes(tasks: Tasks) -> Result[(), ()] waits {
+fn dispatch_scratch_eight_lanes(tasks: Tasks) -> Result[(), ()] {
     laws_support.holds(dispatch_scratch_eight_lanes_holds(tasks))
 }
 
-fn dispatch_scratch_eight_lanes_holds(tasks: Tasks) -> bool waits {
+fn dispatch_scratch_eight_lanes_holds(tasks: Tasks) -> bool {
     batch_test_scratch_bound(tasks, 8)
 }
 
-fn opener_batch_peer(take source: (List[Receiver[LaneMessage]], u64)) waits {
+fn opener_batch_peer(take source: (List[Receiver[LaneMessage]], u64)) {
     let (take inputs, count) = take source
     let width = list.len(inputs)
     for i in 0u64 .. count {
@@ -543,11 +543,11 @@ fn opener_batch_peer(take source: (List[Receiver[LaneMessage]], u64)) waits {
 }
 
 @test
-fn opener_dispatch_scratch_is_lane_bounded(tasks: Tasks) -> Result[(), ()] waits {
+fn opener_dispatch_scratch_is_lane_bounded(tasks: Tasks) -> Result[(), ()] {
     laws_support.holds(opener_dispatch_scratch_is_lane_bounded_holds(tasks))
 }
 
-fn opener_dispatch_scratch_is_lane_bounded_holds(tasks: Tasks) -> bool waits {
+fn opener_dispatch_scratch_is_lane_bounded_holds(tasks: Tasks) -> bool {
     for width in [1u64, 8u64] {
         for count in [8u64, 128u64] {
             let (clock, hand) = provide.clock(0, 0)
@@ -573,7 +573,7 @@ fn opener_dispatch_scratch_is_lane_bounded_holds(tasks: Tasks) -> bool waits {
     true
 }
 
-fn deadline_test_peer(take setup: (Listener, sim.Loopback, Clock)) waits {
+fn deadline_test_peer(take setup: (Listener, sim.Loopback, Clock)) {
     let (take listener, take service, c) = take setup
     let mut input = take listener
     let _ = sim.serve_loopback(mut input, take service, c)
@@ -584,7 +584,7 @@ fn deadline_test_elapsed(c: Clock, deadline: u64) -> bool {
     now >= deadline && now <= deadline + 20000000
 }
 
-fn deadline_test_open(o: Opener, c: Clock) -> bool waits {
+fn deadline_test_open(o: Opener, c: Clock) -> bool {
     let deadline = opener_deadline_ms(o, 25)
     let result = open(o, "key", Whole, Latest, deadline)
     if let Error(Retriable(Deadline)) = result {
@@ -594,11 +594,11 @@ fn deadline_test_open(o: Opener, c: Clock) -> bool waits {
 }
 
 @test
-fn opener_ask_deadline(tasks: Tasks) -> Result[(), ()] waits {
+fn opener_ask_deadline(tasks: Tasks) -> Result[(), ()] {
     laws_support.on_network(tasks, opener_ask_deadline_holds)
 }
 
-fn opener_ask_deadline_holds(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+fn opener_ask_deadline_holds(n: Net, c: Clock, tasks: Tasks) -> bool {
     let access = "AKIAIOSFODNN7EXAMPLE"
     let root = result
         .unwrap(secret.seal(

@@ -88,7 +88,7 @@ fn unit_line(mut r: Run, step: String, result: Result[(), s3.Error]) {
     line(mut r, step, outcome)
 }
 
-fn input(r: Run, name: String) -> Bytes waits {
+fn input(r: Run, name: String) -> Bytes {
     let mut data: Bytes = list.new()
     if let Error(_) = std.file.read_bounded(r.inputs, mut data, name, FILE_MAX) {
         fail("missing input file")
@@ -96,7 +96,7 @@ fn input(r: Run, name: String) -> Bytes waits {
     take data
 }
 
-fn output(r: Run, name: String, data: Bytes) waits {
+fn output(r: Run, name: String, data: Bytes) {
     if let Error(_) = std.file.write(r.outputs, name, data) {
         fail("cannot write output file")
     }
@@ -124,7 +124,7 @@ fn split_parts(data: Bytes) -> List[Bytes] {
     take bodies
 }
 
-fn multipart(mut r: Run, step: String, key: String, data: Bytes, mode: s3.Mode) waits {
+fn multipart(mut r: Run, step: String, key: String, data: Bytes, mode: s3.Mode) {
     let deadline = until(r)
     let mut upload = match s3.upload(mut r.client, key, mode, deadline) {
         Ok(take u) => take u,
@@ -147,7 +147,7 @@ fn multipart(mut r: Run, step: String, key: String, data: Bytes, mode: s3.Mode) 
     created_line(mut r, step, done)
 }
 
-fn upload_case(mut r: Run) waits {
+fn upload_case(mut r: Run) {
     let small = input(r, "small.bin")
     let (stored, _) = s3.store(mut r.client, "obj/small", take small, until(r))
     meta_line(mut r, "put-small", stored)
@@ -158,7 +158,7 @@ fn upload_case(mut r: Run) waits {
     multipart(mut r, "put-multi", "obj/multi", multi, NoClobber)
 }
 
-fn read_case(mut r: Run, lo: u64, hi: u64) waits {
+fn read_case(mut r: Run, lo: u64, hi: u64) {
     let (whole, small) = s3.fetch(mut r.client, "obj/small", spare(FILE_MAX), until(r))
     meta_line(mut r, "get-small", whole)
     output(r, "small.got", small)
@@ -175,7 +175,7 @@ fn read_case(mut r: Run, lo: u64, hi: u64) waits {
     output(r, "range.got", range)
 }
 
-fn resume_case(mut r: Run) waits {
+fn resume_case(mut r: Run) {
     let monitor = s3.request_monitor(r.client)
     let (whole, body) = s3.fetch(mut r.client, "obj/resume", spare(FILE_MAX), until(r))
     meta_line(mut r, "get-resume", whole)
@@ -196,7 +196,7 @@ fn stale_tag(tag: s3.ETag) -> s3.ETag {
     stale
 }
 
-fn resume_range(mut r: Run) waits {
+fn resume_range(mut r: Run) {
     let deadline = until(r)
     let opened = s3.open(s3.opener(r.client), "obj/resume", Whole, Latest, deadline)
     let Ok(Ready(part, take stream)) = take opened else {
@@ -232,7 +232,7 @@ fn resume_range(mut r: Run) waits {
     output(r, "resume.got", body)
 }
 
-fn settings(mut r: Run) waits {
+fn settings(mut r: Run) {
     let version = s3.inspect_versioning(mut r.client, until(r))
     let state = match version {
         Enabled => string.from("Enabled"),
@@ -261,7 +261,7 @@ fn settings(mut r: Run) waits {
     }
 }
 
-fn list_case(mut r: Run) waits {
+fn list_case(mut r: Run) {
     let monitor = s3.request_monitor(r.client)
     let mut pages = 0u64
     let mut entries: List[s3.Entry] = list.new()
@@ -302,7 +302,7 @@ fn list_case(mut r: Run) waits {
     line(mut r, "list", "ok")
 }
 
-fn abort_case(mut r: Run) waits {
+fn abort_case(mut r: Run) {
     let deadline = until(r)
     let data = input(r, "multi.bin")
     let mut upload = match s3.upload(mut r.client, "obj/aborted", Overwrite, deadline) {
@@ -320,7 +320,7 @@ fn abort_case(mut r: Run) waits {
     unit_line(mut r, "abort", aborted)
 }
 
-fn conditional_case(mut r: Run) waits {
+fn conditional_case(mut r: Run) {
     let a = input(r, "cond-a.bin")
     let b = input(r, "cond-b.bin")
     let c = input(r, "cond-c.bin")
@@ -344,7 +344,7 @@ fn conditional_case(mut r: Run) waits {
     let _ = conditional_line(mut r, "if-match-current", fourth)
 }
 
-fn fault_case(mut r: Run, name: String) waits {
+fn fault_case(mut r: Run, name: String) {
     if name == "redirect" || name == "throttle-429" || name == "throttle-503" {
         let mut key = string.from("fault/")
         string.push(mut key, name)
@@ -391,7 +391,7 @@ pub fn main(
     inputs: Dir,
     outputs: Dir,
     out: Stdout,
-) -> Result[(), Exit] waits {
+) -> Result[(), Exit] {
     let case_name = arg(a, 0)
     let config = s3.Bucket(
         endpoint: required(e, "S3_TEST_ENDPOINT"),

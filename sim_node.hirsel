@@ -119,7 +119,7 @@ pub fn command(
     Some(true)
 }
 
-fn send(n: Net, verb: String, address: Addr) -> Result[(), NetError] waits {
+fn send(n: Net, verb: String, address: Addr) -> Result[(), NetError] {
     let mut text: String = clone(verb)
     match net.v4_bits(address.ip) {
         Some(bits) => {
@@ -160,18 +160,18 @@ fn send(n: Net, verb: String, address: Addr) -> Result[(), NetError] waits {
 
 /// Makes `address` a node's own way to the service on `n`, as good as the
 /// configured address.
-pub fn join(n: Net, address: Addr) -> Result[(), NetError] waits {
+pub fn join(n: Net, address: Addr) -> Result[(), NetError] {
     send(n, "0", address)
 }
 
 /// Cuts the node at `address` from the service: its new connections are
 /// reset, its open connections reset, and its requests the service holds
 /// are dropped unapplied.
-pub fn cut(n: Net, address: Addr) -> Result[(), NetError] waits {
+pub fn cut(n: Net, address: Addr) -> Result[(), NetError] {
     send(n, "1", address)
 }
 
 /// Lets the node at `address` connect again.
-pub fn restore(n: Net, address: Addr) -> Result[(), NetError] waits {
+pub fn restore(n: Net, address: Addr) -> Result[(), NetError] {
     send(n, "2", address)
 }

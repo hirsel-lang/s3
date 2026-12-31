@@ -73,7 +73,7 @@ fn blob_route(
     scratch: Region,
     mut out: std.http.Responder,
     s: Blobs,
-) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+) -> Result[std.http.Outcome, std.http.HandlerError] {
     let access: serve.Access = match (
         std.http.field(req, b"authorization"),
         std.http.capture(req, "key"),
@@ -92,7 +92,7 @@ type BlobJob: send {
     opener: s3.Opener
 }
 
-fn serve_blobs(take job: BlobJob) waits {
+fn serve_blobs(take job: BlobJob) {
     let BlobJob(listener: take l, clock: c, tasks, opener: take base) = take job
     let mut listeners: List[Listener] = list.with_capacity(1)
     list.push(mut listeners, take l)
@@ -110,7 +110,7 @@ fn serve_blobs(take job: BlobJob) waits {
             steps: None,
         ),
     ))
-    let make: scoped[view] fn() -> Blobs = fn() -> Blobs {
+    let make: scoped[view] fn() -> Blobs nowait = fn() -> Blobs {
         Blobs(opener: s3.share_opener(base))
     }
     let (err, _sink) = std.sim.io.capture_stderr(bytes 1024, None)
@@ -128,7 +128,7 @@ fn serve_blobs(take job: BlobJob) waits {
     ))
 }
 
-fn loopback_server(take input: (Listener, sim.Loopback, Clock)) waits {
+fn loopback_server(take input: (Listener, sim.Loopback, Clock)) {
     let (take listener, take bucket, clock) = take input
     let mut serving = take listener
     let _ = sim.serve_loopback(mut serving, take bucket, clock)
@@ -136,7 +136,7 @@ fn loopback_server(take input: (Listener, sim.Loopback, Clock)) waits {
 
 // A path-style client of the bucket at a loopback address: every answer
 // must carry the simulator's proof for the request (STORE §12.2).
-fn object_client(n: Net, c: Clock, tasks: Tasks, at: Addr) -> s3.Client waits {
+fn object_client(n: Net, c: Clock, tasks: Tasks, at: Addr) -> s3.Client {
     let mut endpoint = string.from("http://127.0.0.1:")
     string.push(mut endpoint, "\(at.port)")
     let bucket = s3.Bucket(
@@ -174,7 +174,7 @@ fn front(
     tasks: Tasks,
     client: s3.Client,
     mut held: List[Task[()]],
-) -> Addr waits {
+) -> Addr {
     let (listener, address) = result.unwrap(host.listen(n, net.localhost(0), 4))
     let job = BlobJob(listener: take listener, clock: c, tasks, opener: s3.opener(client))
     list.push(mut held, task.spawn(tasks, bytes 4194304, take job, serve_blobs))
@@ -183,7 +183,7 @@ fn front(
 
 // The simulated bucket holding object_bytes() at "blob", and the route in
 // front of it.
-fn harness(n: Net, c: Clock, tasks: Tasks) -> Harness waits {
+fn harness(n: Net, c: Clock, tasks: Tasks) -> Harness {
     let (listener, store_at) = result.unwrap(host.listen(n, net.localhost(0), 8))
     let bucket = sim.Loopback(
         bucket: string.from("bucket"),
@@ -207,7 +207,7 @@ fn harness(n: Net, c: Clock, tasks: Tasks) -> Harness waits {
     Harness(front: address, client: take client, tasks_held: take held)
 }
 
-fn finish(take h: Harness) waits {
+fn finish(take h: Harness) {
     let Harness(front: _, client: _, tasks_held: take held) = take h
     let mut tasks_left = take held
     while let Some(take t) = list.pop(mut tasks_left) {
@@ -218,7 +218,7 @@ fn finish(take h: Harness) waits {
 }
 
 // The sim network moves a few bytes per send; send until all are taken.
-fn send_all(mut w: WriteHalf, data: Bytes, until: Until) waits {
+fn send_all(mut w: WriteHalf, data: Bytes, until: Until) {
     let mut at = 0u64
     while at < list.len(data) {
         match host.send_pair(mut w, list.slice(data, at, list.len(data)), b"", until) {
@@ -241,7 +241,7 @@ fn request(path: String, extra: String) -> Bytes {
 }
 
 // The client's view of one exchange: the whole wire until EOF or 3 s.
-fn exchange(n: Net, c: Clock, addr: Addr, ask: Bytes) -> Bytes waits {
+fn exchange(n: Net, c: Clock, addr: Addr, ask: Bytes) -> Bytes {
     let (r, w) = net.split(result.unwrap(host.connect(n, addr, Never)))
     let mut input = take r
     let mut output = take w
@@ -361,7 +361,7 @@ type Answer {
     whole: bool
 }
 
-fn get(n: Net, c: Clock, h: Harness, path: String, extra: String) -> Answer waits {
+fn get(n: Net, c: Clock, h: Harness, path: String, extra: String) -> Answer {
     let wire = exchange(n, c, h.front, request(path, extra))
     let mut head = std.http1.head()
     if std.http1.response(wire, mut head) != Complete {
@@ -386,11 +386,11 @@ fn slice_of(first: u64, end: u64) -> Bytes {
 // is the whole object as a 200; every success names the ranges unit and the
 // stored ETag; a missing key is 404.
 @test
-fn serve_partial(tasks: Tasks) -> Result[(), ()] waits {
+fn serve_partial(tasks: Tasks) -> Result[(), ()] {
     laws_support.on_network(tasks, serve_partial_holds)
 }
 
-fn serve_partial_holds(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+fn serve_partial_holds(n: Net, c: Clock, tasks: Tasks) -> bool {
     let h = harness(n, c, tasks)
     let auth = "Authorization: Bearer reader\r\n"
     let whole = get(n, c, h, "/blob/blob", auth)
@@ -441,11 +441,11 @@ fn serve_partial_holds(n: Net, c: Clock, tasks: Tasks) -> bool waits {
 // condition is false and the whole object is a 200 (§13.1.5), and so is an
 // unsatisfiable range under a stale tag.
 @test
-fn serve_conditions(tasks: Tasks) -> Result[(), ()] waits {
+fn serve_conditions(tasks: Tasks) -> Result[(), ()] {
     laws_support.on_network(tasks, serve_conditions_holds)
 }
 
-fn serve_conditions_holds(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+fn serve_conditions_holds(n: Net, c: Clock, tasks: Tasks) -> bool {
     let h = harness(n, c, tasks)
     let auth = "Authorization: Bearer reader\r\n"
     let mut probe = string.from(auth)
@@ -497,11 +497,11 @@ fn serve_conditions_holds(n: Net, c: Clock, tasks: Tasks) -> bool waits {
 // listener is never even connected to. The same route with the token reaches
 // the store, so the listener is watched.
 @test
-fn serve_denied(tasks: Tasks) -> Result[(), ()] waits {
+fn serve_denied(tasks: Tasks) -> Result[(), ()] {
     laws_support.on_network(tasks, serve_denied_holds)
 }
 
-fn serve_denied_holds(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+fn serve_denied_holds(n: Net, c: Clock, tasks: Tasks) -> bool {
     let (listener, store_at) = result.unwrap(host.listen(n, net.localhost(0), 8))
     let mut idle = take listener
     let client = object_client(n, c, tasks, store_at)
@@ -526,7 +526,7 @@ type FloodJob: send {
 // A store that answers the GET with a 4096-byte 200 and the simulator's proof
 // for its Authorization, then sends 'x' bytes as fast as its socket takes
 // them, and reports how many it has had accepted 200 ms in.
-fn flood_store(take job: FloodJob) waits {
+fn flood_store(take job: FloodJob) {
     let FloodJob(listener: take held, clock: c, report: take report) = take job
     let mut listener = take held
     let Ok((socket, _)) = host.accept(mut listener, Never) else {
@@ -628,11 +628,11 @@ fn flood_store(take job: FloodJob) waits {
 // stalls, the store has had at most 8 + 512 + 8 = 528 body bytes accepted,
 // whatever the object's size. When the client reads, all 4096 arrive.
 @test
-fn serve_backpressure(tasks: Tasks) -> Result[(), ()] waits {
+fn serve_backpressure(tasks: Tasks) -> Result[(), ()] {
     laws_support.on_network(tasks, serve_backpressure_holds)
 }
 
-fn serve_backpressure_holds(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+fn serve_backpressure_holds(n: Net, c: Clock, tasks: Tasks) -> bool {
     let (listener, store_at) = result.unwrap(host.listen(n, net.localhost(0), 8))
     let (tx, rx): (Sender[u64], Receiver[u64]) = channel.new(1)
     let mut held: List[Task[()]] = list.with_capacity(2)

@@ -45,7 +45,7 @@ fn stored(put_id: String) -> Act {
     Answer(0, reply("200 OK", "ETag: \"e\"\r\nx-amz-meta-hirsel-put-id: \(put_id)\r\n", ""))
 }
 
-fn send_all(mut output: WriteHalf, data: Bytes, until: Until) waits {
+fn send_all(mut output: WriteHalf, data: Bytes, until: Until) {
     let mut at = 0u64
     while at < list.len(data) {
         match host.send_pair(mut output, list.slice(data, at, list.len(data)), b"", until) {
@@ -57,7 +57,7 @@ fn send_all(mut output: WriteHalf, data: Bytes, until: Until) waits {
     }
 }
 
-fn read_request(mut input: ReadHalf, until: Until) -> Option[Seen] waits {
+fn read_request(mut input: ReadHalf, until: Until) -> Option[Seen] {
     let mut wire: Bytes = list.with_capacity(65536)
     let mut head = std.http1.head()
     loop {
@@ -94,7 +94,7 @@ fn read_request(mut input: ReadHalf, until: Until) -> Option[Seen] waits {
 
 // Serves the acts in order. A request past the last act is recorded and
 // closed, so a client that sends more than the law allows is seen.
-fn serve(take job: Peer) -> List[Seen] waits {
+fn serve(take job: Peer) -> List[Seen] {
     let Peer(listener: take listener, clock, acts: take acts) = take job
     let mut incoming = take listener
     let mut seen: List[Seen] = list.new()
@@ -152,7 +152,7 @@ type Link: send {
 }
 
 // Wall time moves with the monotonic clock.
-fn run_clock(take job: (ClockHand, u64)) waits {
+fn run_clock(take job: (ClockHand, u64)) {
     let (take hand, wall_ms) = take job
     let mut h = take hand
     while let Some(at) = clock.idle(mut h) {
@@ -161,7 +161,7 @@ fn run_clock(take job: (ClockHand, u64)) waits {
     }
 }
 
-fn run_link(take job: Link) waits {
+fn run_link(take job: Link) {
     let Link(port: take port, network, clock, tasks) = take job
     let mut model = std
         .sim
@@ -179,8 +179,8 @@ fn scripted(
     tasks: Tasks,
     wall_ms: u64,
     take acts: List[Act],
-    law: scoped fn(mut s3.Client, Clock) waits,
-) -> List[Seen] waits {
+    law: scoped fn(mut s3.Client, Clock),
+) -> List[Seen] {
     scripted_at(
         tasks,
         wall_ms,
@@ -201,8 +201,8 @@ fn scripted_at(
     endpoint: String,
     style: s3.Style,
     take trust: s3.Trust,
-    law: scoped fn(mut s3.Client, Clock) waits,
-) -> List[Seen] waits {
+    law: scoped fn(mut s3.Client, Clock),
+) -> List[Seen] {
     let (time, take hand) = provide.clock(0, wall_ms)
     let driver = task.spawn(tasks, bytes 65536, (take hand, wall_ms), run_clock)
     let (network, take port) = provide.net(bytes 65536)
@@ -289,7 +289,7 @@ fn signature_holds(r: Seen) -> bool {
 // S3 does not normalize a key, so neither may the client, the HTTP layer or
 // the signature: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html
 @test
-fn signed_keys_and_bodies_arrive_unchanged(tasks: Tasks) -> Result[(), ()] waits {
+fn signed_keys_and_bodies_arrive_unchanged(tasks: Tasks) -> Result[(), ()] {
     let keys: List[
         (String, String),
     ] = [
@@ -312,7 +312,7 @@ fn signed_keys_and_bodies_arrive_unchanged(tasks: Tasks) -> Result[(), ()] waits
         tasks,
         DAY_START,
         take acts,
-        scoped fn(mut client: s3.Client, clock: Clock) waits {
+        scoped fn(mut client: s3.Client, clock: Clock) {
             for (key, _) in keys {
                 let (outcome, body) = s3.store(mut client, key, b"123456789", 5000000000)
                 assert(result.unwrap(take outcome).size == 9 && body == b"123456789")
@@ -360,7 +360,7 @@ fn signed_keys_and_bodies_arrive_unchanged(tasks: Tasks) -> Result[(), ()] waits
             endpoint,
             style,
             System,
-            scoped fn(mut client: s3.Client, clock: Clock) waits {
+            scoped fn(mut client: s3.Client, clock: Clock) {
                 let (
                     got,
                     bytes_read,
@@ -379,7 +379,7 @@ fn signed_keys_and_bodies_arrive_unchanged(tasks: Tasks) -> Result[(), ()] waits
 // RequestTimeTooSkewed as 403. The refused request was not applied, so every
 // operation may correct its clock, also when that moves it to another UTC day.
 @test
-fn clock_skew_is_corrected_across_the_day_boundary(tasks: Tasks) -> Result[(), ()] waits {
+fn clock_skew_is_corrected_across_the_day_boundary(tasks: Tasks) -> Result[(), ()] {
     for (
         local_ms,
         server_time,
@@ -398,7 +398,7 @@ fn clock_skew_is_corrected_across_the_day_boundary(tasks: Tasks) -> Result[(), (
                 Answer(0, reply("200 OK", "ETag: \"e\"\r\n", "")),
                 Answer(0, reply("200 OK", "ETag: \"e\"\r\n", "body")),
             ],
-            scoped fn(mut client: s3.Client, clock: Clock) waits {
+            scoped fn(mut client: s3.Client, clock: Clock) {
                 let (put, _) = s3.store_if(mut client, "k", Absent, b"x", 5000000000)
                 let Ok(Applied(_)) = put else {
                     fail("a skewed clock was not corrected")
@@ -420,7 +420,7 @@ fn clock_skew_is_corrected_across_the_day_boundary(tasks: Tasks) -> Result[(), (
         tasks,
         DAY_START,
         [skewed("2013-05-24T06:00:00Z"), skewed("2013-05-24T12:00:00Z")],
-        scoped fn(mut client: s3.Client, clock: Clock) waits {
+        scoped fn(mut client: s3.Client, clock: Clock) {
             let Error(Fatal(Status(403, _))) = s3.erase(mut client, "k", 5000000000) else {
                 fail("a refused erase was not reported")
             }
@@ -431,14 +431,14 @@ fn clock_skew_is_corrected_across_the_day_boundary(tasks: Tasks) -> Result[(), (
 }
 
 @test
-fn requests_after_midnight_use_the_new_day(tasks: Tasks) -> Result[(), ()] waits {
+fn requests_after_midnight_use_the_new_day(tasks: Tasks) -> Result[(), ()] {
     // The PUT leaves 5 ms before midnight and its reply is lost 1 s later. Only
     // the HEAD after midnight can tell that it was stored.
     let seen = scripted(
         tasks,
         DAY_START + 86399995,
         [Lose(1000000000), stored("{id}")],
-        scoped fn(mut client: s3.Client, clock: Clock) waits {
+        scoped fn(mut client: s3.Client, clock: Clock) {
             let (put, _) = s3.store_no_clobber(mut client, "k", b"x", 5000000000)
             let Ok(Created(_)) = put else {
                 fail("the stored object was not found after midnight")
@@ -471,7 +471,7 @@ const COMPLETED: String =
 // A completion whose reply was lost. The object at the key says whether this
 // upload was stored; success needs this upload's put-id or a fresh confirmation.
 @test
-fn lost_completion_reports_only_what_the_server_confirmed(tasks: Tasks) -> Result[(), ()] waits {
+fn lost_completion_reports_only_what_the_server_confirmed(tasks: Tasks) -> Result[(), ()] {
     let other = "00112233445566778899aabbccddeeff"
     let missing = Answer(0, reply("404 Not Found", "", ""))
     let cases: List[
@@ -527,7 +527,7 @@ fn lost_completion_reports_only_what_the_server_confirmed(tasks: Tasks) -> Resul
             tasks,
             DAY_START,
             take acts,
-            scoped fn(mut client: s3.Client, clock: Clock) waits {
+            scoped fn(mut client: s3.Client, clock: Clock) {
                 let mut upload = result.unwrap(s3.upload(mut client, "k", mode, 5000000000))
                 let (stored_part, _) = s3.parts(mut client, mut upload, [b"part"], 5000000000)
                 result.unwrap(take stored_part)
@@ -554,7 +554,7 @@ fn lost_completion_reports_only_what_the_server_confirmed(tasks: Tasks) -> Resul
             tasks,
             DAY_START,
             [clone(lost), clone(missing), code("403 Forbidden", "AccessDenied"), clone(lost)],
-            scoped fn(mut client: s3.Client, clock: Clock) waits {
+            scoped fn(mut client: s3.Client, clock: Clock) {
                 let (put, _) = s3.store_no_clobber(mut client, "k", b"x", 5000000000)
                 assert(ending(put) == Unsure)
                 let (swapped, _) = s3.store_if(mut client, "k", Absent, b"x", 5000000000)
@@ -570,7 +570,7 @@ fn lost_completion_reports_only_what_the_server_confirmed(tasks: Tasks) -> Resul
 // The completion must list the parts the server confirmed, after a part failed
 // and was sent again.
 @test
-fn completion_lists_only_confirmed_parts(tasks: Tasks) -> Result[(), ()] waits {
+fn completion_lists_only_confirmed_parts(tasks: Tasks) -> Result[(), ()] {
     let seen = scripted(
         tasks,
         DAY_START,
@@ -582,7 +582,7 @@ fn completion_lists_only_confirmed_parts(tasks: Tasks) -> Result[(), ()] waits {
             Answer(0, reply("200 OK", "ETag: \"two\"\r\n", "")),
             Answer(0, reply("200 OK", "", COMPLETED)),
         ],
-        scoped fn(mut client: s3.Client, clock: Clock) waits {
+        scoped fn(mut client: s3.Client, clock: Clock) {
             let mut upload = result.unwrap(s3.upload(mut client, "k", Overwrite, 5000000000))
             let (first, _) = s3.parts(mut client, mut upload, [b"first"], 5000000000)
             result.unwrap(take first)
@@ -624,7 +624,7 @@ fn completion_lists_only_confirmed_parts(tasks: Tasks) -> Result[(), ()] waits {
 // Each reply must fail the call without another request. A redirect names
 // another place that did nothing yet; a missing bucket holds nothing to delete.
 @test
-fn refusals_are_never_successes(tasks: Tasks) -> Result[(), ()] waits {
+fn refusals_are_never_successes(tasks: Tasks) -> Result[(), ()] {
     let wrong =
         "x-hirsel-sim-proof: 0000000000000000000000000000000000000000000000000000000000000000\r\n"
     for (require_proof, field) in [(false, ""), (true, ""), (true, wrong)] {
@@ -641,7 +641,7 @@ fn refusals_are_never_successes(tasks: Tasks) -> Result[(), ()] waits {
             "http://127.0.0.1:8080",
             Path,
             take policy,
-            scoped fn(mut client: s3.Client, clock: Clock) waits {
+            scoped fn(mut client: s3.Client, clock: Clock) {
                 assert(s3.proven(client) == require_proof)
                 let (got, data) = s3.fetch(mut client, "k", list.with_capacity(2), 5000000000)
                 if require_proof {
@@ -665,7 +665,7 @@ fn refusals_are_never_successes(tasks: Tasks) -> Result[(), ()] waits {
             code("200 OK", "InternalError"),
             Answer(0, reply("200 OK", "", "<R><UploadId>u</UploadId></R>")),
         ],
-        scoped fn(mut client: s3.Client, clock: Clock) waits {
+        scoped fn(mut client: s3.Client, clock: Clock) {
             let Error(Fatal(Status(200, _))) = s3.erase(mut client, "k", 5000000000) else {
                 fail("a refused erase was reported as done")
             }
@@ -699,7 +699,7 @@ fn refusals_are_never_successes(tasks: Tasks) -> Result[(), ()] waits {
                 Answer(0, clone(text)),
                 Answer(0, clone(text)),
             ],
-            scoped fn(mut client: s3.Client, clock: Clock) waits {
+            scoped fn(mut client: s3.Client, clock: Clock) {
                 let (put, _) = s3.store(mut client, "k", b"x", 5000000000)
                 let (got, data) = s3.fetch(mut client, "k", list.with_capacity(256), 5000000000)
                 assert(list.len(data) == 0)
@@ -807,7 +807,7 @@ fn refusals_are_never_successes(tasks: Tasks) -> Result[(), ()] waits {
             Answer(0, reply("200 OK", "", "<R><UploadId></UploadId></R>")),
             Answer(0, reply("200 OK", "", "<R><UploadId>u</UploadId>")),
         ],
-        scoped fn(mut client: s3.Client, clock: Clock) waits {
+        scoped fn(mut client: s3.Client, clock: Clock) {
             let Error(Fatal(Status(404, _))) = s3.erase(mut client, "k", 5000000000) else {
                 fail("erased from a missing bucket")
             }
@@ -828,7 +828,7 @@ fn refusals_are_never_successes(tasks: Tasks) -> Result[(), ()] waits {
 }
 
 @test
-fn slow_reads_end_whole_or_at_the_deadline(tasks: Tasks) -> Result[(), ()] waits {
+fn slow_reads_end_whole_or_at_the_deadline(tasks: Tasks) -> Result[(), ()] {
     let seen = scripted(
         tasks,
         DAY_START,
@@ -836,7 +836,7 @@ fn slow_reads_end_whole_or_at_the_deadline(tasks: Tasks) -> Result[(), ()] waits
             Drip(1000000, reply("200 OK", "ETag: \"e\"\r\n", "slowly")),
             Hang("HTTP/1.1 200 OK\r\nETag: \"e\"\r\nContent-Length: 6\r\n\r\nslo"),
         ],
-        scoped fn(mut client: s3.Client, clock: Clock) waits {
+        scoped fn(mut client: s3.Client, clock: Clock) {
             let (whole, data) = s3.fetch(mut client, "k", list.with_capacity(8), 5000000000)
             assert(result.unwrap(take whole).size == 6 && data == b"slowly")
             let deadline = host.mono_ns(clock) + 3000000000

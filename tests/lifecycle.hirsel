@@ -12,12 +12,12 @@ type NetworkJob: send {
     hostname: String
 }
 
-fn serve_clock(take world: std.sim.world.World) waits {
+fn serve_clock(take world: std.sim.world.World) {
     let mut w = take world
     std.sim.world.run(mut w)
 }
 
-fn serve_network(take job: NetworkJob) waits {
+fn serve_network(take job: NetworkJob) {
     let NetworkJob(port: take port, network, clock, tasks, hostname: take hostname) = take job
     let mut n = std
         .sim
@@ -185,7 +185,7 @@ fn authenticated_owner(
     until: Until,
     site: Site,
     verifier: Secret[Bytes],
-) -> Option[String] waits {
+) -> Option[String] {
     let mut wire: Bytes = list.with_capacity(4096)
     let mut head = std.http1.head()
     loop {
@@ -248,7 +248,7 @@ fn reply(status: String, body: String, header: String, missing: u64) -> String {
     take wire
 }
 
-fn peer(take job: PeerJob) waits {
+fn peer(take job: PeerJob) {
     let PeerJob(listener: take listener, clock, replies: take replies, site: take site) = take job
     let mut incoming = take listener
     let mut key: Bytes = list.with_capacity(32)
@@ -303,7 +303,7 @@ fn inspect(
     take site: Site,
     take expected_owner: Option[String],
     take replies: List[String],
-) -> List[s3.LifecycleOutcome] waits {
+) -> List[s3.LifecycleOutcome] {
     let (take world, clock) = std.sim.world.new(11, 0, 1369353600000)
     let time = task.spawn(tasks, bytes 65536, take world, serve_clock)
     let (network, take port) = provide.net(bytes 65536)
@@ -372,7 +372,7 @@ fn ok(rules: List[String]) -> String {
 }
 
 @test
-fn lifecycle_distinguishes_bound_absence_and_refusal(tasks: Tasks) -> Result[(), ()] waits {
+fn lifecycle_distinguishes_bound_absence_and_refusal(tasks: Tasks) -> Result[(), ()] {
     let missing = reply(
         "404 Not Found",
         "<Error><Code>NoSuchLifecycleConfiguration</Code><BucketName>enrolled-bucket</BucketName></Error>",
@@ -437,7 +437,7 @@ fn lifecycle_distinguishes_bound_absence_and_refusal(tasks: Tasks) -> Result[(),
 @test
 fn lifecycle_checks_every_rule_and_preserves_matching_actions(
     tasks: Tasks,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let sibling = rule("sibling", "Enabled", "<Prefix>archive/a&amp;bx/</Prefix>", EXPIRE)
     let disabled = rule("disabled", "Disabled", "<Filter/>", EXPIRE)
     let percent = rule("percent", "Enabled", "<Prefix>archive/a%26b/</Prefix>", EXPIRE)
@@ -581,7 +581,7 @@ fn lifecycle_checks_every_rule_and_preserves_matching_actions(
 @test
 fn lifecycle_partial_or_uninterpretable_policy_cannot_prove_absence(
     tasks: Tasks,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let disjoint = rule("disjoint", "Enabled", "<Prefix>other/</Prefix>", EXPIRE)
     let complete = policy([
         clone(disjoint),
@@ -697,7 +697,7 @@ fn lifecycle_requires_the_owner_on_aws_and_refuses_it_elsewhere(clock: Clock) ->
 }
 
 @test
-fn lifecycle_reads_a_non_aws_endpoint_without_an_owner(tasks: Tasks) -> Result[(), ()] waits {
+fn lifecycle_reads_a_non_aws_endpoint_without_an_owner(tasks: Tasks) -> Result[(), ()] {
     let results = inspect(
         tasks,
         scaleway(),
