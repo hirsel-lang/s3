@@ -776,15 +776,14 @@ fn reap(mut pool: LanePool) {
             }
         }
     }
-    let mut live: List[Serving] = list.with_capacity(pool.links)
-    for take served in replace(mut pool.servers, list.new()) {
+    let live: List[Serving] = list.with_capacity(pool.links)
+    for take served in replace(mut pool.servers, take live) {
         let Serving(link, server: take server) = take served
         match task.try_join(take server) {
             Ok(_) => {},
-            Error(take running) => list.push(mut live, Serving(link, server: take running)),
+            Error(take running) => list.push(mut pool.servers, Serving(link, server: take running)),
         }
     }
-    pool.servers = take live
 }
 
 /// Whether `link`'s server or the lane attempt it started is still running.
