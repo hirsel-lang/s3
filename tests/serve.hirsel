@@ -168,13 +168,7 @@ type Harness {
     tasks_held: List[Task[()]]
 }
 
-fn front(
-    n: Net,
-    c: Clock,
-    tasks: Tasks,
-    client: s3.Client,
-    mut held: List[Task[()]],
-) -> Addr {
+fn front(n: Net, c: Clock, tasks: Tasks, client: s3.Client, mut held: List[Task[()]]) -> Addr {
     let (listener, address) = result.unwrap(host.listen(n, net.localhost(0), 4))
     let job = BlobJob(listener: take listener, clock: c, tasks, opener: s3.opener(client))
     list.push(mut held, task.spawn(tasks, bytes 4194304, take job, serve_blobs))

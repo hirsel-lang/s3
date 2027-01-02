@@ -1112,9 +1112,7 @@ fn multipart_listing_paginates_using_both_marker_forms(tasks: Tasks) -> Result[(
 }
 
 @test
-fn multipart_listing_streams_a_page_larger_than_the_control_buffer(
-    tasks: Tasks,
-) -> Result[(), ()] {
+fn multipart_listing_streams_a_page_larger_than_the_control_buffer(tasks: Tasks) -> Result[(), ()] {
     laws_support.on_network(
         tasks,
         scoped fn(n: Net, c: Clock, net_tasks: Tasks) -> bool {
@@ -2322,9 +2320,7 @@ fn run_expiring_clock(take ticks: ClockHand) noalloc {
 }
 
 @test
-fn credential_refresh_distinguishes_local_and_remote_failures(
-    tasks: Tasks,
-) -> Result[(), ()] {
+fn credential_refresh_distinguishes_local_and_remote_failures(tasks: Tasks) -> Result[(), ()] {
     let (time, take hand) = provide.clock(0, 0)
     let driver = task.spawn(tasks, bytes 0, take hand, run_expiring_clock)
     let verdict = laws_support.on_network_with_clock(
@@ -2397,9 +2393,7 @@ fn credential_refresh_distinguishes_local_and_remote_failures(
 }
 
 @test
-fn status_text_preserves_only_the_service_code_from_wire_errors(
-    tasks: Tasks,
-) -> Result[(), ()] {
+fn status_text_preserves_only_the_service_code_from_wire_errors(tasks: Tasks) -> Result[(), ()] {
     laws_support.on_network(
         tasks,
         scoped fn(n: Net, c: Clock, net_tasks: Tasks) -> bool {
@@ -3715,9 +3709,7 @@ fn serving_range_has_a_lane_during_bulk_saturation(tasks: Tasks) -> Result[(), (
 }
 
 @test
-fn range_completions_keep_submit_order_and_absolute_deadlines(
-    tasks: Tasks,
-) -> Result[(), ()] {
+fn range_completions_keep_submit_order_and_absolute_deadlines(tasks: Tasks) -> Result[(), ()] {
     let mut holds: List[sim.Hold] = list.with_capacity(2)
     list.push(mut holds, range_hold("first", At(100)))
     list.push(mut holds, range_hold("late", At(200)))
@@ -4031,7 +4023,7 @@ fn rated_accepts(
     second: Inline[u64, 3],
 ) -> (u64, u64) {
     let (take world, clock) = std.sim.world.new(1, 0, signed_at)
-    let (n, take port) = provide.net(bytes 65536)
+    let (n, take port) = provide.net(bytes 524288)
     let driver = task.spawn(tasks, bytes 65536, take world, live_clock)
     let link = task.spawn(tasks, bytes 8388608, (take port, n, clock, tasks), rated_net)
     let end = host.mono_ns(clock) + 60000000000
@@ -4097,9 +4089,7 @@ fn rated_accepts(
 }
 
 @test
-fn a_lane_keeps_its_connection_unless_the_address_is_far_slower(
-    tasks: Tasks,
-) -> Result[(), ()] {
+fn a_lane_keeps_its_connection_unless_the_address_is_far_slower(tasks: Tasks) -> Result[(), ()] {
     let small = rated_accepts(
         tasks,
         4,
@@ -4255,7 +4245,7 @@ fn paced_halves(
     replaced: u64,
 ) -> (List[(Result[s3.Meta, s3.Error], Bytes)], u64) {
     let (take world, clock) = std.sim.world.new(1, 0, signed_at)
-    let (n, take port) = provide.net(bytes 65536)
+    let (n, take port) = provide.net(bytes 524288)
     let driver = task.spawn(tasks, bytes 65536, take world, live_clock)
     let link = task.spawn(tasks, bytes 8388608, (take port, n, clock, tasks), paced_net)
     let end = host.mono_ns(clock) + 60000000000
@@ -5279,9 +5269,7 @@ fn pinned_read(take request: (s3.Opener, s3.Revision)) -> (Result[s3.Meta, s3.Er
 }
 
 @test
-fn revision_range_retry_and_resume_keep_the_opening_condition(
-    tasks: Tasks,
-) -> Result[(), ()] {
+fn revision_range_retry_and_resume_keep_the_opening_condition(tasks: Tasks) -> Result[(), ()] {
     for cut in [false, true] {
         let mut holds: List[sim.Hold] = list.new()
         list.push(

@@ -435,9 +435,7 @@ fn lifecycle_distinguishes_bound_absence_and_refusal(tasks: Tasks) -> Result[(),
 }
 
 @test
-fn lifecycle_checks_every_rule_and_preserves_matching_actions(
-    tasks: Tasks,
-) -> Result[(), ()] {
+fn lifecycle_checks_every_rule_and_preserves_matching_actions(tasks: Tasks) -> Result[(), ()] {
     let sibling = rule("sibling", "Enabled", "<Prefix>archive/a&amp;bx/</Prefix>", EXPIRE)
     let disabled = rule("disabled", "Disabled", "<Filter/>", EXPIRE)
     let percent = rule("percent", "Enabled", "<Prefix>archive/a%26b/</Prefix>", EXPIRE)

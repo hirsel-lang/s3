@@ -3325,11 +3325,7 @@ fn retry(mut lane: Lane, mut job: Job) -> Result[Value, Error] {
     }
 }
 
-fn retry_job(
-    mut lane: Lane,
-    mut job: Job,
-    mut uncertain: Option[Reason],
-) -> Result[Value, Error] {
+fn retry_job(mut lane: Lane, mut job: Job, mut uncertain: Option[Reason]) -> Result[Value, Error] {
     let original_entries = list.len(job.entries)
     let initial_tag = if job.op == S3FetchChanged {
         wire_request.empty_tag()
@@ -3940,12 +3936,7 @@ pub fn open(
 }
 
 /// The object's metadata from a HEAD, through the opener's lanes.
-pub fn stat(
-    o: Opener,
-    key: String,
-    revision: Revision,
-    deadline_ns: u64,
-) -> Result[Meta, Error] {
+pub fn stat(o: Opener, key: String, revision: Revision, deadline_ns: u64) -> Result[Meta, Error] {
     let mut job = new_job(S3Head, request_path(o.bucket, key, false), list.new(), deadline_ns)
     bind_revision(mut job, revision)?
     as_meta(ask(o, take job))
@@ -4388,12 +4379,7 @@ fn rejected_reply(take job: Job, lane: u64, take why: Error) -> Reply noalloc {
     )
 }
 
-fn submit(
-    lane: LaneInbox,
-    index: u64,
-    take request: Job,
-    clock: Clock,
-) -> Option[Reply] noalloc {
+fn submit(lane: LaneInbox, index: u64, take request: Job, clock: Clock) -> Option[Reply] noalloc {
     match admit_lane(lane, None, take request, clock) {
         Ok(()) => None,
         Error((take returned, take why)) => Some(rejected_reply(take returned, index, take why)),
@@ -4417,13 +4403,7 @@ fn draw_tickets(mut c: Client, count: u64) -> u64 noalloc {
 }
 
 // A failure of a lane in `lane_lo .. lane_hi` may have taken a ticket's job.
-fn receive_ticket(
-    c: Client,
-    first: u64,
-    count: u64,
-    lane_lo: u64,
-    lane_hi: u64,
-) -> Reply noalloc {
+fn receive_ticket(c: Client, first: u64, count: u64, lane_lo: u64, lane_hi: u64) -> Reply noalloc {
     loop {
         if let Some(take reply) = receive_ticket_by(c, first, count, lane_lo, lane_hi, None) {
             return take reply
@@ -6267,12 +6247,7 @@ fn list_page(
     take result
 }
 
-pub fn upload(
-    mut c: Client,
-    key: String,
-    mode: Mode,
-    deadline_ns: u64,
-) -> Result[Upload, Error] {
+pub fn upload(mut c: Client, key: String, mode: Mode, deadline_ns: u64) -> Result[Upload, Error] {
     let path = request_path(c.requests.bucket, key, false)
     let mut request = new_job(S3Upload, clone(path), list.new(), deadline_ns)
     let id = wire_request.fresh_id(c.requests.random, mut c.requests.entropy)
@@ -6950,11 +6925,7 @@ pub fn complete(mut c: Client, take u: Upload, deadline_ns: u64) -> Result[Creat
 
 /// Complete an upload with caller-owned resolution of uncertain replies.
 /// The handle remains available to abort if the caller starts a new upload.
-pub fn complete_unresolved(
-    mut c: Client,
-    u: Upload,
-    deadline_ns: u64,
-) -> Result[Created, Error] {
+pub fn complete_unresolved(mut c: Client, u: Upload, deadline_ns: u64) -> Result[Created, Error] {
     complete_upload(mut c, u, clone(u.path), false, deadline_ns)
 }
 

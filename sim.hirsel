@@ -3297,11 +3297,7 @@ fn loopback_gate(take service: Loopback) -> Gate {
 /// Serves one bucket to other processes over a loopback listener until the
 /// listener fails. Each connection carries one request; the answer closes it.
 /// Every answer to an authenticated request carries `PROOF_FIELD`.
-pub fn serve_loopback(
-    mut listener: Listener,
-    take service: Loopback,
-    clock: Clock,
-) -> Report {
+pub fn serve_loopback(mut listener: Listener, take service: Loopback, clock: Clock) -> Report {
     let mut gate = loopback_gate(take service)
     let mut bucket = new_bucket()
     let mut accepted = 0u64

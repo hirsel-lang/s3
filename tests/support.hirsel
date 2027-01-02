@@ -31,10 +31,7 @@ fn law_network(take input: LawNetwork) {
 
 // A simulated network with its virtual clock, as the std contract walker gave a
 // `(network)` law: runs `law` on it, then stops the network and the clock.
-pub fn on_network(
-    tasks: Tasks,
-    law: scoped fn(Net, Clock, Tasks) -> bool,
-) -> Result[(), ()] {
+pub fn on_network(tasks: Tasks, law: scoped fn(Net, Clock, Tasks) -> bool) -> Result[(), ()] {
     let (world, time) = std.sim.world.new(1, 0, 0)
     let driver = task.spawn(tasks, bytes 65536, take world, law_clock)
     let verdict = on_network_with_clock(tasks, time, law)

@@ -139,9 +139,7 @@ fn batch_test_reply(
 
 // Reply in reverse lane order in each wave. Inject the old ticket only once
 // the new request is pending, after the caller's initial queue drain.
-fn batch_test_peer(
-    take setup: (List[Receiver[LaneMessage]], Sender[LaneEvent], u64, bool, bool),
-) {
+fn batch_test_peer(take setup: (List[Receiver[LaneMessage]], Sender[LaneEvent], u64, bool, bool)) {
     let (take inputs, take output, count, faults, download) = take setup
     let width = list.len(inputs)
     if download {
@@ -444,13 +442,7 @@ fn batch_test_parts_bound(take input: (Requests, Upload, List[Bytes], u64)) -> b
     )
 }
 
-fn batch_test_trial(
-    tasks: Tasks,
-    width: u64,
-    count: u64,
-    multipart: bool,
-    room: u64,
-) -> bool {
+fn batch_test_trial(tasks: Tasks, width: u64, count: u64, multipart: bool, room: u64) -> bool {
     let (clock, hand) = provide.clock(0, 0)
     let (take requests, take inputs, take output) = batch_test_client(clock, width)
     let peer = task.spawn(

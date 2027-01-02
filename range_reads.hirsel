@@ -14,20 +14,8 @@ pub type Range: send {
 }
 
 pub fn content_range(b: Bytes) -> Result[Range, s3.Error] noalloc {
-    if list.len(b) < 11 || list.slice(b, 0, 6) != string.as_bytes("bytes ") {
-        return Error(Fatal(Malformed))
+    match std.http_range.parse_content_range(b) {
+        Some(BytesRange(lo, hi, Some(size))) => Ok(Range(lo, hi, size)),
+        Some(BytesRange(_, _, None)) | Some(Unsatisfied(_)) | None => Error(Fatal(Malformed)),
     }
-    let Some(dash) = list.find_byte(b, 6, list.len(b), b'-') else {
-        return Error(Fatal(Malformed))
-    }
-    let Some(slash) = list.find_byte(b, dash + 1, list.len(b), b'/') else {
-        return Error(Fatal(Malformed))
-    }
-    let lo = decimal(b, 6, dash)?
-    let last = decimal(b, dash + 1, slash)?
-    let size = decimal(b, slash + 1, list.len(b))?
-    if lo > last || last >= size {
-        return Error(Fatal(Malformed))
-    }
-    Ok(Range(lo, hi: last + 1, size))
 }
