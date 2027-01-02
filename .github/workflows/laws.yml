@@ -20,8 +20,8 @@ jobs:
   laws:
     uses: hirsel-lang/.github/.github/workflows/package-laws.yml@2539bbe784d09a2adb3938eebacefaf711d8a0f7
     with:
-      seed: bootstrap-5683294f
-      seed-sha256: d948ca994e851081428606a76802daf3e5e62cc25d5bd78cb34c2663e32287f9
+      seed: bootstrap-de549aea
+      seed-sha256: f5fd260944fcc4983cb5f7dc2e37b1dd50940adbcf2d210cf785aa9cec512a1c
       tests: |-
         . --grant Clock --grant Tasks --grant 'Cred:credential=sealed:reservation kdf'
       required: |-
